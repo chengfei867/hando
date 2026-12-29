@@ -1,18 +1,23 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { HarnessRegistry } from "@hando/adapters";
+import { StringDecoder } from "node:string_decoder";
+import { stripAnsi, type HarnessAdapter, type HarnessRegistry } from "@hando/adapters";
 import type {
   ChatAttachment,
+  HarnessDetectionResult,
   HarnessId,
+  PlanStepItem,
   QueuedPromptItem,
   TaskWorkspace,
   UnifiedEvent,
 } from "@hando/protocol";
 import { extractPlanStepsFromTool } from "./session-importer.js";
 import type { StateStore } from "./store.js";
+
+const MAX_STDERR_CHARS = 16 * 1024;
 
 export interface AssistantPatchPayload {
   content: string;
@@ -30,12 +35,33 @@ export interface RunnerCallbacks {
   onRunFinished?: (taskId: string) => void;
 }
 
+export interface HarnessRunnerOptions {
+  sigkillGraceMs?: number;
+  interruptGraceMs?: number;
+  detectCacheTtlMs?: number;
+  agyPollIntervalMs?: number;
+  agyBrainRoots?: string[];
+}
+
 interface ActiveRun {
   taskId: string;
   harnessId: HarnessId;
-  proc: ChildProcess;
+  proc?: ChildProcess;
+  killTimer?: NodeJS.Timeout;
   cancelled: boolean;
   interruptedForSteer: boolean;
+}
+
+interface AgyTranscriptCursor {
+  conversationId?: string;
+  filePath?: string;
+  isPreExistingSession: boolean;
+  initialized: boolean;
+  byteOffset: number;
+  partialLine: string;
+  decoder: StringDecoder;
+  baselineStepIndex: number;
+  seenSteps: Set<number>;
 }
 
 function summarize(value: unknown, maxLen = 280): string {
@@ -73,72 +99,143 @@ function summarizeToolParams(value: unknown): string {
   return summarize(value, 240);
 }
 
-function findAgyTranscriptPath(conversationId: string): string | undefined {
+function findAgyTranscriptPath(conversationId: string, customRoots?: string[]): string | undefined {
   if (!conversationId) return undefined;
   const home = homedir();
-  const candidates = [
-    join(home, ".duagy", "gemini", "antigravity-cli", "brain", conversationId, ".system_generated", "logs", "transcript.jsonl"),
-    join(home, ".gemini", "antigravity", "brain", conversationId, ".system_generated", "logs", "transcript.jsonl"),
+  const roots = customRoots ?? [
+    join(home, ".duagy", "gemini", "antigravity-cli", "brain"),
+    join(home, ".gemini", "antigravity", "brain"),
   ];
+  const candidates = roots.map((root) =>
+    join(root, conversationId, ".system_generated", "logs", "transcript.jsonl"),
+  );
   return candidates.find((p) => existsSync(p));
 }
 
-function getAgyMaxStepIndex(conversationId: string): number {
-  const filePath = findAgyTranscriptPath(conversationId);
-  if (!filePath) return -1;
+function inspectTailMaxStepIndex(filePath: string): { size: number; maxStepIndex: number } {
   try {
-    const raw = readFileSync(filePath, "utf-8");
+    const st = statSync(filePath);
+    if (st.size === 0) return { size: 0, maxStepIndex: -1 };
+    const readLen = Math.min(st.size, 32 * 1024);
+    const startOffset = Math.max(0, st.size - readLen);
+    const fd = openSync(filePath, "r");
+    let raw = "";
+    try {
+      const buf = Buffer.allocUnsafe(readLen);
+      const bytesRead = readSync(fd, buf, 0, readLen, startOffset);
+      raw = buf.subarray(0, bytesRead).toString("utf-8");
+    } finally {
+      closeSync(fd);
+    }
     const lines = raw.trim().split(/\r?\n/);
-    for (let i = lines.length - 1; i >= Math.max(0, lines.length - 30); i--) {
+    for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i];
       if (!line) continue;
       try {
         const obj = JSON.parse(line) as { step_index?: unknown };
         if (typeof obj.step_index === "number" && Number.isFinite(obj.step_index)) {
-          return obj.step_index;
+          return { size: st.size, maxStepIndex: obj.step_index };
         }
       } catch {
         // ignore partial line
       }
     }
+    return { size: st.size, maxStepIndex: -1 };
   } catch {
-    // ignore read error
+    return { size: 0, maxStepIndex: -1 };
   }
-  return -1;
 }
 
-function readNewAgyThinkingsFromDisk(
+function readIncrementalAgyThinkings(
+  cursor: AgyTranscriptCursor,
   conversationId: string,
-  afterStepIndex: number,
-  seenSteps: Set<number>,
+  customRoots?: string[],
 ): Array<{ stepIndex: number; thinking: string }> {
-  const filePath = findAgyTranscriptPath(conversationId);
-  if (!filePath) return [];
-  const found: Array<{ stepIndex: number; thinking: string }> = [];
-  try {
-    const raw = readFileSync(filePath, "utf-8");
-    const lines = raw.trim().split(/\r?\n/);
-    for (let i = Math.max(0, lines.length - 40); i < lines.length; i++) {
-      const line = lines[i];
-      if (!line || !line.includes('"PLANNER_RESPONSE"')) continue;
-      try {
-        const obj = JSON.parse(line) as { step_index?: unknown; thinking?: unknown };
-        if (
-          typeof obj.step_index === "number" &&
-          obj.step_index > afterStepIndex &&
-          !seenSteps.has(obj.step_index) &&
-          typeof obj.thinking === "string" &&
-          obj.thinking.trim()
-        ) {
-          seenSteps.add(obj.step_index);
-          found.push({ stepIndex: obj.step_index, thinking: obj.thinking.trim() });
-        }
-      } catch {
-        // ignore partial line
+  if (!conversationId) return [];
+  if (!cursor.filePath || cursor.conversationId !== conversationId) {
+    const resolved = findAgyTranscriptPath(conversationId, customRoots);
+    if (!resolved) return [];
+    cursor.conversationId = conversationId;
+    cursor.filePath = resolved;
+    if (!cursor.initialized) {
+      cursor.initialized = true;
+      if (cursor.isPreExistingSession) {
+        const tail = inspectTailMaxStepIndex(resolved);
+        cursor.baselineStepIndex = tail.maxStepIndex;
+        cursor.byteOffset = tail.size;
+      } else {
+        cursor.baselineStepIndex = -1;
+        cursor.byteOffset = 0;
       }
     }
+  }
+
+  const filePath = cursor.filePath;
+  if (!filePath) return [];
+
+  let fileSize = 0;
+  try {
+    fileSize = statSync(filePath).size;
   } catch {
-    // ignore read races
+    return [];
+  }
+
+  if (fileSize < cursor.byteOffset) {
+    // Handle atomic truncation/rewrite
+    cursor.byteOffset = 0;
+    cursor.partialLine = "";
+    cursor.decoder = new StringDecoder("utf-8");
+  }
+  if (fileSize === cursor.byteOffset) {
+    return [];
+  }
+
+  let chunkText = "";
+  const bytesToRead = fileSize - cursor.byteOffset;
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(bytesToRead);
+    const bytesRead = readSync(fd, buf, 0, bytesToRead, cursor.byteOffset);
+    if (bytesRead <= 0) return [];
+    cursor.byteOffset += bytesRead;
+    chunkText = cursor.decoder.write(buf.subarray(0, bytesRead));
+  } catch {
+    return [];
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const combined = `${cursor.partialLine}${chunkText}`;
+  const parts = combined.split("\n");
+  cursor.partialLine = parts.pop() ?? "";
+
+  const found: Array<{ stepIndex: number; thinking: string }> = [];
+  for (const rawLine of parts) {
+    const line = rawLine.trim();
+    if (!line || !line.includes('"PLANNER_RESPONSE"')) continue;
+    try {
+      const obj = JSON.parse(line) as { type?: unknown; step_index?: unknown; thinking?: unknown };
+      if (
+        obj.type === "PLANNER_RESPONSE" &&
+        typeof obj.step_index === "number" &&
+        obj.step_index > cursor.baselineStepIndex &&
+        !cursor.seenSteps.has(obj.step_index) &&
+        typeof obj.thinking === "string" &&
+        obj.thinking.trim()
+      ) {
+        cursor.seenSteps.add(obj.step_index);
+        found.push({ stepIndex: obj.step_index, thinking: obj.thinking.trim() });
+      }
+    } catch {
+      // ignore malformed line
+    }
   }
   return found;
 }
@@ -162,17 +259,82 @@ function extractReasoningText(item: Record<string, unknown>): string {
   return "";
 }
 
+function normalizeTodoStatus(entry: Record<string, unknown>): PlanStepItem["status"] {
+  if (typeof entry.status === "string") {
+    const s = entry.status.toLowerCase().trim();
+    if (s === "done" || s === "completed") return "done";
+    if (s === "in_progress" || s === "running" || s === "active") return "in_progress";
+    if (s === "skipped") return "skipped";
+    if (s === "failed" || s === "error") return "failed";
+    return "pending";
+  }
+  if (typeof entry.completed === "boolean") {
+    return entry.completed ? "done" : "pending";
+  }
+  return "pending";
+}
+
+function extractCodexTodoSteps(item: Record<string, unknown>): PlanStepItem[] | null {
+  const rawList = Array.isArray(item.items)
+    ? item.items
+    : Array.isArray(item.todos)
+      ? item.todos
+      : Array.isArray(item.steps)
+        ? item.steps
+        : null;
+  if (!rawList || rawList.length === 0) return null;
+
+  const steps: PlanStepItem[] = [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== "object") continue;
+    const rec = raw as Record<string, unknown>;
+    const title =
+      typeof rec.text === "string"
+        ? rec.text.trim()
+        : typeof rec.title === "string"
+          ? rec.title.trim()
+          : typeof rec.content === "string"
+            ? rec.content.trim()
+            : typeof rec.step === "string"
+              ? rec.step.trim()
+              : "";
+    if (!title) continue;
+    steps.push({
+      title,
+      status: normalizeTodoStatus(rec),
+    });
+  }
+  return steps.length > 0 ? steps : null;
+}
+
 export class HarnessRunner {
   private readonly activeRuns = new Map<string, ActiveRun>();
   private readonly queuedPrompts = new Map<string, QueuedPromptItem[]>();
   private readonly pendingInterrupts = new Map<string, QueuedPromptItem>();
   private readonly mcpConfigByTask = new Map<string, string | undefined>();
+  private readonly detectionCache = new Map<
+    HarnessId,
+    { result: HarnessDetectionResult; expiresAt: number }
+  >();
+  private readonly detectInFlight = new Map<HarnessId, Promise<HarnessDetectionResult>>();
+  private readonly sigkillGraceMs: number;
+  private readonly interruptGraceMs: number;
+  private readonly detectCacheTtlMs: number;
+  private readonly agyPollIntervalMs: number;
+  private readonly agyBrainRoots?: string[];
 
   constructor(
     private readonly registry: HarnessRegistry,
     private readonly store: StateStore,
     private readonly callbacks: RunnerCallbacks,
-  ) {}
+    options?: HarnessRunnerOptions,
+  ) {
+    this.sigkillGraceMs = options?.sigkillGraceMs ?? 2000;
+    this.interruptGraceMs = options?.interruptGraceMs ?? 1800;
+    this.detectCacheTtlMs = options?.detectCacheTtlMs ?? 20_000;
+    this.agyPollIntervalMs = options?.agyPollIntervalMs ?? 650;
+    this.agyBrainRoots = options?.agyBrainRoots;
+  }
 
   isRunning(taskId: string): boolean {
     return this.activeRuns.has(taskId);
@@ -210,6 +372,67 @@ export class HarnessRunner {
     }
   }
 
+  private async detectCached(adapter: HarnessAdapter): Promise<HarnessDetectionResult> {
+    const id = adapter.descriptor.id;
+    const now = Date.now();
+    const cached = this.detectionCache.get(id);
+    if (cached && cached.expiresAt > now) {
+      return cached.result;
+    }
+
+    const existingFlight = this.detectInFlight.get(id);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const flight = adapter
+      .detect()
+      .then((result) => {
+        if (this.detectCacheTtlMs > 0) {
+          this.detectionCache.set(id, {
+            result,
+            expiresAt: Date.now() + this.detectCacheTtlMs,
+          });
+        }
+        return result;
+      })
+      .finally(() => {
+        if (this.detectInFlight.get(id) === flight) {
+          this.detectInFlight.delete(id);
+        }
+      });
+
+    this.detectInFlight.set(id, flight);
+    return flight;
+  }
+
+  private terminateRunProcess(run: ActiveRun, graceMs: number): void {
+    if (run.killTimer) {
+      clearTimeout(run.killTimer);
+      run.killTimer = undefined;
+    }
+    const proc = run.proc;
+    if (!proc) return;
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    const timer = setTimeout(() => {
+      run.killTimer = undefined;
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }, graceMs);
+    timer.unref?.();
+    run.killTimer = timer;
+  }
+
   async sendQueuedNow(
     task: TaskWorkspace,
     queueId: string,
@@ -233,6 +456,9 @@ export class HarnessRunner {
       harnessId: target.harnessId ?? task.activeHarnessId,
       model: target.model,
       mcpConfigPath: mcpConfigPath ?? this.mcpConfigByTask.get(task.id),
+      additionalDirs: target.additionalDirs,
+      isHandoffPayload: target.isHandoffPayload,
+      handoffPacketId: target.handoffPacketId,
       deliveryMode: "interrupt",
     });
     return {
@@ -247,17 +473,9 @@ export class HarnessRunner {
     const run = this.activeRuns.get(taskId);
     if (!run) return false;
     run.cancelled = true;
+    run.interruptedForSteer = false;
     this.pendingInterrupts.delete(taskId);
-    try {
-      run.proc.kill("SIGTERM");
-      setTimeout(() => {
-        if (!run.proc.killed) {
-          run.proc.kill("SIGKILL");
-        }
-      }, 2000);
-    } catch {
-      // ignore
-    }
+    this.terminateRunProcess(run, this.sigkillGraceMs);
     return true;
   }
 
@@ -266,6 +484,49 @@ export class HarnessRunner {
       this.stop(taskId);
     }
     this.pendingInterrupts.clear();
+  }
+
+  private dispatchNextAfterEarlyRelease(task: TaskWorkspace, wasCancelled: boolean): void {
+    const steerItem = this.pendingInterrupts.get(task.id);
+    if (steerItem) {
+      this.pendingInterrupts.delete(task.id);
+      void this.runPrompt({
+        task,
+        prompt: steerItem.prompt,
+        attachments: steerItem.attachments,
+        harnessId: steerItem.harnessId ?? task.activeHarnessId,
+        model: steerItem.model,
+        mcpConfigPath: this.mcpConfigByTask.get(task.id),
+        additionalDirs: steerItem.additionalDirs,
+        isHandoffPayload: steerItem.isHandoffPayload,
+        handoffPacketId: steerItem.handoffPacketId,
+      });
+      return;
+    }
+
+    if (!wasCancelled) {
+      const queued = this.queuedPrompts.get(task.id);
+      if (queued && queued.length > 0) {
+        const [nextItem, ...rest] = queued;
+        if (rest.length > 0) {
+          this.queuedPrompts.set(task.id, rest);
+        } else {
+          this.queuedPrompts.delete(task.id);
+        }
+        this.callbacks.onQueueUpdated?.(task.id, [...rest]);
+        void this.runPrompt({
+          task,
+          prompt: nextItem.prompt,
+          attachments: nextItem.attachments,
+          harnessId: nextItem.harnessId ?? task.activeHarnessId,
+          model: nextItem.model,
+          mcpConfigPath: this.mcpConfigByTask.get(task.id),
+          additionalDirs: nextItem.additionalDirs,
+          isHandoffPayload: nextItem.isHandoffPayload,
+          handoffPacketId: nextItem.handoffPacketId,
+        });
+      }
+    }
   }
 
   async runPrompt(options: {
@@ -304,24 +565,17 @@ export class HarnessRunner {
         attachments,
         harnessId,
         model: options.model,
+        additionalDirs: options.additionalDirs,
+        isHandoffPayload: options.isHandoffPayload,
+        handoffPacketId: options.handoffPacketId,
         createdAt: new Date().toISOString(),
       };
 
       if (options.deliveryMode === "interrupt") {
-        // Interrupt current run gracefully and immediately follow up with this supplemental prompt
         this.pendingInterrupts.set(task.id, item);
         activeRun.interruptedForSteer = true;
         activeRun.cancelled = false;
-        try {
-          activeRun.proc.kill("SIGTERM");
-          setTimeout(() => {
-            if (!activeRun.proc.killed) {
-              activeRun.proc.kill("SIGKILL");
-            }
-          }, 1800);
-        } catch {
-          // ignore
-        }
+        this.terminateRunProcess(activeRun, this.interruptGraceMs);
         return {
           started: false,
           interrupted: true,
@@ -345,8 +599,48 @@ export class HarnessRunner {
       return { started: false, error: `未找到 Harness 适配器：${harnessId}` };
     }
 
-    const detection = await adapter.detect();
+    // Synchronously reserve activeRuns slot BEFORE the first await to eliminate TOCTOU races!
+    const run: ActiveRun = {
+      taskId: task.id,
+      harnessId,
+      proc: undefined,
+      cancelled: false,
+      interruptedForSteer: false,
+    };
+    this.activeRuns.set(task.id, run);
+
+    const releasePlaceholderRun = (): boolean => {
+      if (this.activeRuns.get(task.id) === run) {
+        if (run.killTimer) {
+          clearTimeout(run.killTimer);
+          run.killTimer = undefined;
+        }
+        this.activeRuns.delete(task.id);
+        return true;
+      }
+      return false;
+    };
+
+    let detection: HarnessDetectionResult;
+    try {
+      detection = await this.detectCached(adapter);
+    } catch (err) {
+      releasePlaceholderRun();
+      this.dispatchNextAfterEarlyRelease(task, run.cancelled);
+      return {
+        started: false,
+        error: err instanceof Error ? err.message : "Failed to detect harness",
+      };
+    }
+
+    if (run.cancelled || run.interruptedForSteer) {
+      releasePlaceholderRun();
+      this.dispatchNextAfterEarlyRelease(task, run.cancelled);
+      return { started: false };
+    }
+
     if (!detection.installed) {
+      releasePlaceholderRun();
       this.emitEvent(task.id, {
         id: `evt_${randomUUID().slice(0, 8)}`,
         taskId: task.id,
@@ -356,6 +650,7 @@ export class HarnessRunner {
         level: "warn",
         message: `本机未检测到 ${adapter.descriptor.displayName}（期望命令：${adapter.descriptor.binaries.join(" / ")}）。请安装后刷新探测，或切换到已安装的 Harness。`,
       });
+      this.dispatchNextAfterEarlyRelease(task, false);
       return { started: false, error: `${adapter.descriptor.displayName} 未安装` };
     }
 
@@ -372,6 +667,7 @@ export class HarnessRunner {
     });
 
     if (harnessId === "dsh") {
+      releasePlaceholderRun();
       this.emitEvent(task.id, {
         id: `evt_${randomUUID().slice(0, 8)}`,
         taskId: task.id,
@@ -381,26 +677,90 @@ export class HarnessRunner {
         level: "info",
         message: `${adapter.descriptor.displayName} 为交互式 TUI Harness，请点击右侧「交互终端」启动原生会话；你刚刚输入的指令已记录到时间线，交接时会自动保留。`,
       });
+      this.dispatchNextAfterEarlyRelease(task, false);
       return { started: false };
     }
 
     const cwd = task.worktreePath || task.repoPath;
     const existingSessionId = task.harnessSessions?.[harnessId];
     const transport =
-      harnessId === "claude-code" || harnessId === "codex" || harnessId === "agy"
+      harnessId === "claude-code" ||
+      harnessId === "codex" ||
+      harnessId === "agy" ||
+      harnessId === "opencode"
         ? "stream-json"
         : "pty";
 
-    const plan = await adapter.buildLaunchPlan({
-      cwd,
-      prompt: effectiveCliPrompt,
-      model: configuredModel,
-      transport,
-      sessionId: existingSessionId,
-      mcpConfigPath: harnessId === "claude-code" ? mcpConfigPath : undefined,
-      images: attachments?.map((a) => a.filePath),
-      additionalDirs: options.additionalDirs,
-    });
+    let plan;
+    try {
+      plan = await adapter.buildLaunchPlan({
+        cwd,
+        prompt: effectiveCliPrompt,
+        model: configuredModel,
+        transport,
+        sessionId: existingSessionId,
+        mcpConfigPath: harnessId === "claude-code" ? mcpConfigPath : undefined,
+        images: attachments?.map((a) => a.filePath),
+        additionalDirs: options.additionalDirs,
+      });
+    } catch (err) {
+      releasePlaceholderRun();
+      this.dispatchNextAfterEarlyRelease(task, run.cancelled);
+      return {
+        started: false,
+        error: err instanceof Error ? err.message : "Failed to build launch plan",
+      };
+    }
+
+    if (run.cancelled || run.interruptedForSteer) {
+      releasePlaceholderRun();
+      if (run.interruptedForSteer) {
+        this.emitEvent(task.id, {
+          id: `evt_${randomUUID().slice(0, 8)}`,
+          taskId: task.id,
+          harnessId,
+          timestamp: new Date().toISOString(),
+          type: "system_notice",
+          level: "info",
+          message: "已打断上一轮执行，正在立即处理你补充的新指令…",
+        });
+      } else if (run.cancelled) {
+        this.emitEvent(task.id, {
+          id: `evt_${randomUUID().slice(0, 8)}`,
+          taskId: task.id,
+          harnessId,
+          timestamp: new Date().toISOString(),
+          type: "system_notice",
+          level: "warn",
+          message: "已手动停止当前 Agent 执行。",
+        });
+      }
+      this.dispatchNextAfterEarlyRelease(task, run.cancelled);
+      return { started: false };
+    }
+
+    const agyCursor: AgyTranscriptCursor = {
+      conversationId: undefined,
+      filePath: undefined,
+      isPreExistingSession: Boolean(existingSessionId),
+      initialized: false,
+      byteOffset: 0,
+      partialLine: "",
+      decoder: new StringDecoder("utf-8"),
+      baselineStepIndex: -1,
+      seenSteps: new Set<number>(),
+    };
+    if (harnessId === "agy" && existingSessionId) {
+      const prePath = findAgyTranscriptPath(existingSessionId, this.agyBrainRoots);
+      if (prePath) {
+        const tail = inspectTailMaxStepIndex(prePath);
+        agyCursor.conversationId = existingSessionId;
+        agyCursor.filePath = prePath;
+        agyCursor.initialized = true;
+        agyCursor.baselineStepIndex = tail.maxStepIndex;
+        agyCursor.byteOffset = tail.size;
+      }
+    }
 
     const commandPath =
       detection.binaryPath && detection.binaryName === plan.command
@@ -418,15 +778,7 @@ export class HarnessRunner {
       env: { ...process.env, ...plan.env, FORCE_COLOR: "0" },
       stdio: ["ignore", "pipe", "pipe"],
     });
-
-    const run: ActiveRun = {
-      taskId: task.id,
-      harnessId,
-      proc,
-      cancelled: false,
-      interruptedForSteer: false,
-    };
-    this.activeRuns.set(task.id, run);
+    run.proc = proc;
 
     let assistantEventId: string | null = null;
     let assistantContent = "";
@@ -435,13 +787,15 @@ export class HarnessRunner {
     let resolvedModel = configuredModel;
     let usedPartialTextDeltas = false;
     let usedPartialThinkingDeltas = false;
+    let receivedStdoutThinkingDelta = false;
     let stdoutRemainder = "";
     let stderrBuffer = "";
     let emittedStreamError = false;
+    let currentCodexMessageItemId: string | null = null;
+    let lastCodexPlanSig = "";
+    let lastCodexErrorMsg = "";
+    const claudeToolUseMap = new Map<string, { name: string; isPlan: boolean }>();
 
-    const agyBaselineStepIndex =
-      harnessId === "agy" && existingSessionId ? getAgyMaxStepIndex(existingSessionId) : -1;
-    const emittedAgyThinkingSteps = new Set<number>();
     let agyThinkingTimer: NodeJS.Timeout | undefined;
 
     const ensureAssistantMessage = (streaming = true) => {
@@ -472,58 +826,21 @@ export class HarnessRunner {
       }
     };
 
-    // Immediately emit a live streaming assistant turn placeholder so the user gets
-    // instant visual feedback ("正在思考 / 执行中…") at +0ms instead of silence!
+    // Immediately emit a live streaming assistant turn placeholder for instant visual feedback
     ensureAssistantMessage(true);
 
-    const pollAgyThinking = () => {
-      if (
-        harnessId !== "agy" ||
-        !this.activeRuns.has(task.id) ||
-        run.cancelled ||
-        run.interruptedForSteer
-      ) {
-        return;
-      }
-      const cid = task.harnessSessions?.agy ?? existingSessionId ?? "";
-      if (!cid) return;
-      const newThinkings = readNewAgyThinkingsFromDisk(
-        cid,
-        agyBaselineStepIndex,
-        emittedAgyThinkingSteps,
-      );
-      for (const item of newThinkings) {
-        this.emitEvent(task.id, {
-          id: `evt_${randomUUID().slice(0, 8)}`,
-          taskId: task.id,
-          harnessId: "agy",
-          timestamp: new Date().toISOString(),
-          type: "assistant_message",
-          content: "",
-          thinking: item.thinking,
-          thinkingStreaming: false,
-          model: resolvedModel,
-          streaming: false,
-        });
-      }
-    };
-
-    if (harnessId === "agy") {
-      agyThinkingTimer = setInterval(pollAgyThinking, 650);
-      agyThinkingTimer.unref?.();
-    }
-
     const finishCurrentAssistantSegment = () => {
+      currentCodexMessageItemId = null;
       if (assistantEventId) {
         thinkingStreaming = false;
         ensureAssistantMessage(false);
-        // Only split into a new segment if the current segment already had content or thinking
         if (assistantContent.trim() || assistantThinking.trim()) {
           assistantEventId = null;
           assistantContent = "";
           assistantThinking = "";
           usedPartialTextDeltas = false;
           usedPartialThinkingDeltas = false;
+          receivedStdoutThinkingDelta = false;
         }
       }
     };
@@ -555,17 +872,52 @@ export class HarnessRunner {
       }
     };
 
-    const handleJsonLine = (line: string) => {
+    const pollAgyThinking = () => {
+      if (
+        harnessId !== "agy" ||
+        this.activeRuns.get(task.id) !== run ||
+        run.cancelled ||
+        run.interruptedForSteer
+      ) {
+        return;
+      }
+      const cid = task.harnessSessions?.agy ?? existingSessionId ?? "";
+      if (!cid) return;
+      const newThinkings = readIncrementalAgyThinkings(agyCursor, cid, this.agyBrainRoots);
+      if (newThinkings.length === 0) return;
+
+      if (!receivedStdoutThinkingDelta) {
+        for (const item of newThinkings) {
+          const prefix = assistantThinking.trim() ? "\n\n" : "";
+          appendThinking(`${prefix}${item.thinking}`);
+        }
+        if (assistantContent.trim()) {
+          // If text was already streamed into this unclosed bubble, keep thinkingStreaming closed
+          thinkingStreaming = false;
+          ensureAssistantMessage(true);
+        }
+      }
+    };
+
+    if (harnessId === "agy") {
+      agyThinkingTimer = setInterval(pollAgyThinking, this.agyPollIntervalMs);
+      agyThinkingTimer.unref?.();
+    }
+
+    const handleJsonLine = (rawLine: string) => {
+      const cleanLine = stripAnsi(rawLine).replace(/\r/g, "").trim();
+      if (!cleanLine) return;
+
       let obj: Record<string, unknown>;
       try {
-        obj = JSON.parse(line) as Record<string, unknown>;
+        obj = JSON.parse(cleanLine) as Record<string, unknown>;
       } catch {
-        appendText(`${assistantContent ? "\n" : ""}${line}`);
+        appendText(`${assistantContent ? "\n" : ""}${cleanLine}`);
         return;
       }
 
       if (harnessId === "claude-code") {
-        this.handleClaudeStreamEvent(task, obj, {
+        this.handleClaudeStreamEvent(task, obj, claudeToolUseMap, {
           appendText,
           appendThinking,
           setModel,
@@ -584,18 +936,54 @@ export class HarnessRunner {
               if (assistantEventId) ensureAssistantMessage(true);
             }
           },
+          isAborting: () => run.cancelled || run.interruptedForSteer,
+          onStreamError: () => {
+            emittedStreamError = true;
+          },
         });
       } else if (harnessId === "codex") {
-        this.handleCodexStreamEvent(task, obj, {
-          appendText,
-          appendThinking,
-          setModel,
-          onBeforeTool: finishCurrentAssistantSegment,
-        });
+        this.handleCodexStreamEvent(
+          task,
+          obj,
+          {
+            getCurrentMessageItemId: () => currentCodexMessageItemId,
+            setCurrentMessageItemId: (id) => {
+              currentCodexMessageItemId = id;
+            },
+            getLastPlanSig: () => lastCodexPlanSig,
+            setLastPlanSig: (sig) => {
+              lastCodexPlanSig = sig;
+            },
+            getLastErrorMsg: () => lastCodexErrorMsg,
+            setLastErrorMsg: (msg) => {
+              lastCodexErrorMsg = msg;
+            },
+          },
+          {
+            appendText,
+            appendThinking,
+            setModel,
+            onBeforeTool: finishCurrentAssistantSegment,
+            onNewSegment: finishCurrentAssistantSegment,
+            stopThinking: () => {
+              if (thinkingStreaming) {
+                thinkingStreaming = false;
+                if (assistantEventId) ensureAssistantMessage(true);
+              }
+            },
+            isAborting: () => run.cancelled || run.interruptedForSteer,
+            onStreamError: () => {
+              emittedStreamError = true;
+            },
+          },
+        );
       } else if (harnessId === "agy") {
         this.handleAgyStreamEvent(task, obj, {
           appendText,
-          appendThinking,
+          appendThinking: (chunk, replace) => {
+            receivedStdoutThinkingDelta = true;
+            appendThinking(chunk, replace);
+          },
           setModel,
           onBeforeTool: () => {
             pollAgyThinking();
@@ -617,8 +1005,25 @@ export class HarnessRunner {
             emittedStreamError = true;
           },
         });
+      } else if (harnessId === "opencode") {
+        this.handleOpenCodeStreamEvent(task, obj, {
+          appendText,
+          appendThinking,
+          setModel,
+          onBeforeTool: finishCurrentAssistantSegment,
+          stopThinking: () => {
+            if (thinkingStreaming) {
+              thinkingStreaming = false;
+              if (assistantEventId) ensureAssistantMessage(true);
+            }
+          },
+          isAborting: () => run.cancelled || run.interruptedForSteer,
+          onStreamError: () => {
+            emittedStreamError = true;
+          },
+        });
       } else {
-        appendText(`${assistantContent ? "\n" : ""}${line}`);
+        appendText(`${assistantContent ? "\n" : ""}${cleanLine}`);
       }
     };
 
@@ -635,12 +1040,15 @@ export class HarnessRunner {
           nl = stdoutRemainder.indexOf("\n");
         }
       } else {
-        appendText(text);
+        appendText(stripAnsi(text));
       }
     });
 
     proc.stderr?.on("data", (buf: Buffer) => {
       stderrBuffer += buf.toString("utf-8");
+      if (stderrBuffer.length > MAX_STDERR_CHARS) {
+        stderrBuffer = stderrBuffer.slice(-MAX_STDERR_CHARS);
+      }
     });
 
     const finalize = (exitCode: number | null, errMessage?: string) => {
@@ -648,11 +1056,11 @@ export class HarnessRunner {
         clearInterval(agyThinkingTimer);
         agyThinkingTimer = undefined;
       }
-      if (!this.activeRuns.has(task.id)) return;
-      if (!run.cancelled && !run.interruptedForSteer) {
-        pollAgyThinking();
+      if (run.killTimer) {
+        clearTimeout(run.killTimer);
+        run.killTimer = undefined;
       }
-      this.activeRuns.delete(task.id);
+      if (this.activeRuns.get(task.id) !== run) return;
 
       if (
         !run.cancelled &&
@@ -662,6 +1070,11 @@ export class HarnessRunner {
       ) {
         handleJsonLine(stdoutRemainder.trim());
       }
+
+      if (!run.cancelled && !run.interruptedForSteer) {
+        pollAgyThinking();
+      }
+      this.activeRuns.delete(task.id);
 
       if (assistantEventId) {
         thinkingStreaming = false;
@@ -690,10 +1103,11 @@ export class HarnessRunner {
           level: "warn",
           message: "已手动停止当前 Agent 执行。",
         });
-      } else if (errMessage || (exitCode !== null && exitCode !== 0)) {
+      } else if (errMessage || (exitCode !== null && exitCode !== 0) || emittedStreamError) {
         task.status = "failed";
         if (!emittedStreamError) {
-          const errDetail = errMessage || stderrBuffer.trim().slice(-600) || `退出码 ${exitCode}`;
+          const errDetail =
+            errMessage || stripAnsi(stderrBuffer).trim().slice(-600) || `退出码 ${exitCode}`;
           this.emitEvent(task.id, {
             id: `evt_${randomUUID().slice(0, 8)}`,
             taskId: task.id,
@@ -723,6 +1137,9 @@ export class HarnessRunner {
           harnessId: steerItem.harnessId ?? task.activeHarnessId,
           model: steerItem.model,
           mcpConfigPath: this.mcpConfigByTask.get(task.id),
+          additionalDirs: steerItem.additionalDirs,
+          isHandoffPayload: steerItem.isHandoffPayload,
+          handoffPacketId: steerItem.handoffPacketId,
         });
         return;
       }
@@ -745,6 +1162,9 @@ export class HarnessRunner {
             harnessId: nextItem.harnessId ?? task.activeHarnessId,
             model: nextItem.model,
             mcpConfigPath: this.mcpConfigByTask.get(task.id),
+            additionalDirs: nextItem.additionalDirs,
+            isHandoffPayload: nextItem.isHandoffPayload,
+            handoffPacketId: nextItem.handoffPacketId,
           });
           return;
         }
@@ -762,6 +1182,7 @@ export class HarnessRunner {
   private handleClaudeStreamEvent(
     task: TaskWorkspace,
     obj: Record<string, unknown>,
+    toolUseMap: Map<string, { name: string; isPlan: boolean }>,
     hooks: {
       appendText: (text: string, replace?: boolean) => void;
       appendThinking: (text: string, replace?: boolean) => void;
@@ -772,13 +1193,15 @@ export class HarnessRunner {
       hasPartialText: () => boolean;
       hasPartialThinking: () => boolean;
       stopThinking: () => void;
+      isAborting: () => boolean;
+      onStreamError: () => void;
     },
   ): void {
     const type = obj.type;
 
     if (type === "system") {
-      if (typeof obj.session_id === "string") {
-        task.harnessSessions = { ...task.harnessSessions, "claude-code": obj.session_id };
+      if (typeof obj.session_id === "string" && obj.session_id.trim()) {
+        task.harnessSessions = { ...task.harnessSessions, "claude-code": obj.session_id.trim() };
         this.store.markDirty();
       }
       if (typeof obj.model === "string") {
@@ -793,6 +1216,17 @@ export class HarnessRunner {
       if (ev.type === "message_start" && ev.message && typeof ev.message === "object") {
         const model = (ev.message as { model?: unknown }).model;
         if (typeof model === "string") hooks.setModel(model);
+      } else if (
+        ev.type === "content_block_start" &&
+        ev.content_block &&
+        typeof ev.content_block === "object"
+      ) {
+        const cb = ev.content_block as Record<string, unknown>;
+        if (cb.type === "tool_use" && typeof cb.id === "string" && typeof cb.name === "string") {
+          if (!toolUseMap.has(cb.id)) {
+            toolUseMap.set(cb.id, { name: cb.name, isPlan: false });
+          }
+        }
       } else if (ev.type === "content_block_delta" && ev.delta && typeof ev.delta === "object") {
         const delta = ev.delta as Record<string, unknown>;
         if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
@@ -825,6 +1259,10 @@ export class HarnessRunner {
         } else if (block.type === "tool_use" && typeof block.name === "string") {
           hooks.onBeforeTool();
           const planSteps = extractPlanStepsFromTool(block.name, block.input);
+          const isPlan = Boolean(planSteps);
+          if (typeof block.id === "string" && block.id) {
+            toolUseMap.set(block.id, { name: block.name, isPlan });
+          }
           if (planSteps) {
             this.emitEvent(task.id, {
               id: `evt_${randomUUID().slice(0, 8)}`,
@@ -854,13 +1292,18 @@ export class HarnessRunner {
       const msg = obj.message as { content?: Array<Record<string, unknown>> };
       for (const block of msg.content ?? []) {
         if (block.type === "tool_result") {
+          const toolUseId = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+          const mapped = toolUseId ? toolUseMap.get(toolUseId) : undefined;
+          if (mapped?.isPlan) {
+            continue;
+          }
           this.emitEvent(task.id, {
             id: `evt_${randomUUID().slice(0, 8)}`,
             taskId: task.id,
             harnessId: "claude-code",
             timestamp: new Date().toISOString(),
             type: "tool_result",
-            toolName: typeof block.tool_use_id === "string" ? block.tool_use_id : "tool",
+            toolName: mapped?.name || toolUseId || "tool",
             ok: !block.is_error,
             outputSummary: summarize(block.content),
           });
@@ -869,20 +1312,61 @@ export class HarnessRunner {
       return;
     }
 
-    if (type === "result" && typeof obj.result === "string" && obj.result.trim()) {
+    if (type === "result") {
       hooks.stopThinking();
-      hooks.appendText(obj.result, true);
+      if (typeof obj.session_id === "string" && obj.session_id.trim()) {
+        task.harnessSessions = { ...task.harnessSessions, "claude-code": obj.session_id.trim() };
+        this.store.markDirty();
+      }
+      if (obj.is_error === true) {
+        if (!hooks.isAborting()) {
+          const errDetail =
+            (typeof obj.result === "string" && obj.result.trim()) ||
+            (Array.isArray(obj.errors) &&
+              obj.errors
+                .filter((e): e is string => typeof e === "string" && Boolean(e.trim()))
+                .join("; ")) ||
+            (typeof obj.error === "string" && obj.error.trim()) ||
+            "执行返回错误结果";
+          hooks.onStreamError();
+          this.emitEvent(task.id, {
+            id: `evt_${randomUUID().slice(0, 8)}`,
+            taskId: task.id,
+            harnessId: "claude-code",
+            timestamp: new Date().toISOString(),
+            type: "system_notice",
+            level: "error",
+            message: `Claude Code 执行出错：${errDetail}`,
+          });
+        }
+        return;
+      }
+      if (typeof obj.result === "string" && obj.result.trim() && !hooks.hasPartialText()) {
+        hooks.appendText(obj.result, true);
+      }
     }
   }
 
   private handleCodexStreamEvent(
     task: TaskWorkspace,
     obj: Record<string, unknown>,
+    codexState: {
+      getCurrentMessageItemId: () => string | null;
+      setCurrentMessageItemId: (id: string | null) => void;
+      getLastPlanSig: () => string;
+      setLastPlanSig: (sig: string) => void;
+      getLastErrorMsg: () => string;
+      setLastErrorMsg: (msg: string) => void;
+    },
     hooks: {
       appendText: (text: string, replace?: boolean) => void;
       appendThinking: (text: string, replace?: boolean) => void;
       setModel: (model?: string) => void;
       onBeforeTool: () => void;
+      onNewSegment: () => void;
+      stopThinking: () => void;
+      isAborting: () => boolean;
+      onStreamError: () => void;
     },
   ): void {
     const type = obj.type;
@@ -896,6 +1380,40 @@ export class HarnessRunner {
       hooks.setModel(obj.model);
     }
 
+    if (type === "turn.failed" || type === "error") {
+      if (!hooks.isAborting()) {
+        const rawErr = obj.error;
+        const errMsg =
+          typeof obj.message === "string" && obj.message.trim()
+            ? obj.message.trim()
+            : typeof rawErr === "string" && rawErr.trim()
+              ? rawErr.trim()
+              : rawErr &&
+                  typeof rawErr === "object" &&
+                  typeof (rawErr as { message?: unknown }).message === "string" &&
+                  (rawErr as { message: string }).message.trim()
+                ? (rawErr as { message: string }).message.trim()
+                : type === "turn.failed"
+                  ? "Codex turn failed"
+                  : "";
+        if (errMsg && errMsg !== codexState.getLastErrorMsg()) {
+          codexState.setLastErrorMsg(errMsg);
+          hooks.stopThinking();
+          hooks.onStreamError();
+          this.emitEvent(task.id, {
+            id: `evt_${randomUUID().slice(0, 8)}`,
+            taskId: task.id,
+            harnessId: "codex",
+            timestamp: new Date().toISOString(),
+            type: "system_notice",
+            level: "error",
+            message: `Codex 执行出错：${errMsg}`,
+          });
+        }
+      }
+      return;
+    }
+
     if (
       (type === "item.completed" || type === "item.started" || type === "item.updated") &&
       obj.item &&
@@ -905,6 +1423,10 @@ export class HarnessRunner {
       const itemType = item.type;
 
       if (itemType === "reasoning") {
+        // If current segment already streamed final message text for a previous item, split first
+        if (codexState.getCurrentMessageItemId() !== null) {
+          hooks.onNewSegment();
+        }
         const text = extractReasoningText(item);
         if (text) {
           hooks.appendThinking(text, type === "item.completed");
@@ -912,12 +1434,87 @@ export class HarnessRunner {
         return;
       }
 
-      if (
-        (type === "item.completed" || type === "item.updated") &&
-        itemType === "agent_message" &&
-        typeof item.text === "string"
-      ) {
-        hooks.appendText(item.text, true);
+      if (itemType === "agent_message") {
+        const itemId = typeof item.id === "string" && item.id.trim() ? item.id.trim() : null;
+        const prevItemId = codexState.getCurrentMessageItemId();
+        if (itemId && prevItemId && itemId !== prevItemId) {
+          hooks.onNewSegment();
+        }
+        if (itemId) {
+          codexState.setCurrentMessageItemId(itemId);
+        }
+        if (
+          (type === "item.completed" || type === "item.updated" || type === "item.started") &&
+          typeof item.text === "string" &&
+          item.text.length > 0
+        ) {
+          hooks.appendText(item.text, true);
+        }
+        return;
+      }
+
+      if (itemType === "todo_list") {
+        const steps = extractCodexTodoSteps(item);
+        if (steps) {
+          const sig = JSON.stringify(steps);
+          if (sig !== codexState.getLastPlanSig()) {
+            codexState.setLastPlanSig(sig);
+            hooks.onBeforeTool();
+            this.emitEvent(task.id, {
+              id: `evt_${randomUUID().slice(0, 8)}`,
+              taskId: task.id,
+              harnessId: "codex",
+              timestamp: new Date().toISOString(),
+              type: "plan_steps",
+              steps,
+            });
+          }
+        }
+        return;
+      }
+
+      if (itemType === "mcp_tool_call") {
+        const server = typeof item.server === "string" && item.server.trim() ? item.server.trim() : "";
+        const tool =
+          typeof item.tool === "string" && item.tool.trim()
+            ? item.tool.trim()
+            : typeof item.name === "string" && item.name.trim()
+              ? item.name.trim()
+              : "mcp_tool";
+        const toolName = server ? `${server}/${tool}` : tool;
+
+        if (type === "item.started") {
+          hooks.onBeforeTool();
+          this.emitEvent(task.id, {
+            id: `evt_${randomUUID().slice(0, 8)}`,
+            taskId: task.id,
+            harnessId: "codex",
+            timestamp: new Date().toISOString(),
+            type: "tool_call",
+            toolName,
+            inputSummary: summarizeToolParams(item.arguments ?? item.input ?? ""),
+          });
+        } else if (type === "item.completed") {
+          const hasError = item.status === "failed" || Boolean(item.error);
+          const errDetail =
+            item.error &&
+            typeof item.error === "object" &&
+            typeof (item.error as { message?: unknown }).message === "string"
+              ? (item.error as { message: string }).message
+              : item.error;
+          this.emitEvent(task.id, {
+            id: `evt_${randomUUID().slice(0, 8)}`,
+            taskId: task.id,
+            harnessId: "codex",
+            timestamp: new Date().toISOString(),
+            type: "tool_result",
+            toolName,
+            ok: !hasError,
+            outputSummary: summarize(
+              hasError ? (errDetail ?? "MCP tool failed") : (item.result ?? item.output ?? ""),
+            ),
+          });
+        }
         return;
       }
 
@@ -960,6 +1557,164 @@ export class HarnessRunner {
           outputSummary: summarize(item.changes ?? item),
         });
       }
+    }
+  }
+
+  private handleOpenCodeStreamEvent(
+    task: TaskWorkspace,
+    obj: Record<string, unknown>,
+    hooks: {
+      appendText: (text: string, replace?: boolean) => void;
+      appendThinking: (text: string, replace?: boolean) => void;
+      setModel: (model?: string) => void;
+      onBeforeTool: () => void;
+      stopThinking: () => void;
+      isAborting: () => boolean;
+      onStreamError: () => void;
+    },
+  ): void {
+    const sid =
+      typeof obj.sessionID === "string"
+        ? obj.sessionID.trim()
+        : typeof obj.session_id === "string"
+          ? obj.session_id.trim()
+          : "";
+    if (sid && task.harnessSessions?.opencode !== sid) {
+      task.harnessSessions = { ...task.harnessSessions, opencode: sid };
+      this.store.markDirty();
+    }
+
+    if (typeof obj.model === "string") {
+      hooks.setModel(obj.model);
+    }
+
+    const type = obj.type;
+    const part =
+      obj.part && typeof obj.part === "object" ? (obj.part as Record<string, unknown>) : undefined;
+
+    if (part && typeof part.sessionID === "string" && part.sessionID.trim()) {
+      const partSid = part.sessionID.trim();
+      if (task.harnessSessions?.opencode !== partSid) {
+        task.harnessSessions = { ...task.harnessSessions, opencode: partSid };
+        this.store.markDirty();
+      }
+    }
+    if (part && typeof part.model === "string") {
+      hooks.setModel(part.model);
+    }
+
+    if (type === "reasoning" || part?.type === "reasoning") {
+      const text =
+        typeof part?.text === "string"
+          ? part.text
+          : typeof obj.text === "string"
+            ? obj.text
+            : "";
+      if (text) hooks.appendThinking(text);
+      return;
+    }
+
+    if (type === "text" || part?.type === "text") {
+      const text =
+        typeof part?.text === "string"
+          ? part.text
+          : typeof obj.text === "string"
+            ? obj.text
+            : typeof obj.content === "string"
+              ? obj.content
+              : "";
+      if (text) hooks.appendText(text);
+      return;
+    }
+
+    if (type === "tool_use" || part?.type === "tool") {
+      const toolName =
+        typeof part?.tool === "string" && part.tool.trim()
+          ? part.tool.trim()
+          : typeof part?.name === "string" && part.name.trim()
+            ? part.name.trim()
+            : typeof obj.tool === "string" && obj.tool.trim()
+              ? obj.tool.trim()
+              : "tool";
+      const state =
+        part?.state && typeof part.state === "object"
+          ? (part.state as Record<string, unknown>)
+          : undefined;
+      const input = state?.input ?? part?.input ?? obj.input ?? "";
+      const status = typeof state?.status === "string" ? state.status : "";
+
+      hooks.onBeforeTool();
+      const planSteps = extractPlanStepsFromTool(toolName, input);
+      if (planSteps) {
+        this.emitEvent(task.id, {
+          id: `evt_${randomUUID().slice(0, 8)}`,
+          taskId: task.id,
+          harnessId: "opencode",
+          timestamp: new Date().toISOString(),
+          type: "plan_steps",
+          steps: planSteps,
+        });
+        return;
+      }
+
+      this.emitEvent(task.id, {
+        id: `evt_${randomUUID().slice(0, 8)}`,
+        taskId: task.id,
+        harnessId: "opencode",
+        timestamp: new Date().toISOString(),
+        type: "tool_call",
+        toolName,
+        inputSummary: summarizeToolParams(input),
+      });
+
+      if (status === "completed" || status === "error" || state?.output !== undefined || state?.error !== undefined) {
+        const hasError = status === "error" || Boolean(state?.error);
+        this.emitEvent(task.id, {
+          id: `evt_${randomUUID().slice(0, 8)}`,
+          taskId: task.id,
+          harnessId: "opencode",
+          timestamp: new Date().toISOString(),
+          type: "tool_result",
+          toolName,
+          ok: !hasError,
+          outputSummary: summarize(hasError ? state?.error : (state?.output ?? part?.output ?? "")),
+        });
+      }
+      return;
+    }
+
+    if (type === "step_finish") {
+      hooks.stopThinking();
+      return;
+    }
+
+    if (type === "error" && !hooks.isAborting()) {
+      const rawErr = obj.error;
+      const errData =
+        rawErr && typeof rawErr === "object"
+          ? ((rawErr as { data?: { message?: unknown }; message?: unknown }))
+          : undefined;
+      const errMsg =
+        typeof errData?.data?.message === "string"
+          ? errData.data.message
+          : typeof errData?.message === "string"
+            ? errData.message
+            : typeof rawErr === "string"
+              ? rawErr
+              : typeof obj.message === "string"
+                ? obj.message
+                : "OpenCode error";
+      hooks.stopThinking();
+      hooks.onStreamError();
+      this.emitEvent(task.id, {
+        id: `evt_${randomUUID().slice(0, 8)}`,
+        taskId: task.id,
+        harnessId: "opencode",
+        timestamp: new Date().toISOString(),
+        type: "system_notice",
+        level: "error",
+        message: `OpenCode 执行出错：${errMsg}`,
+      });
     }
   }
 
@@ -1021,8 +1776,6 @@ export class HarnessRunner {
         hooks.appendText(su.text_delta);
       }
 
-      // Antigravity stream-json omits thinking_delta on stdout, but writes the step's thinking
-      // to transcript.jsonl asynchronously. Trigger a poll now and let the 650ms poller catch async flushes!
       if (su.step_type === "agent_response" && su.state === "DONE") {
         hooks.onStepDone?.();
         hooks.stopThinking();
@@ -1070,7 +1823,6 @@ export class HarnessRunner {
             });
           }
         } else if (su.state === "DONE") {
-          // Skip tool_result for update_steps since it's already rendered as live plan_steps
           if (extractPlanStepsFromTool(toolName, rawArgs)) {
             return;
           }

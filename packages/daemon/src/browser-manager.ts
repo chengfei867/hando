@@ -127,6 +127,7 @@ export class BrowserManager {
   private context: BrowserContext | null = null;
   private page: Page | null = null;
   private cdp: CDPSession | null = null;
+  private startingPromise: Promise<BrowserStageState> | null = null;
   private lastFrame: { data: string; width: number; height: number } | null = null;
 
   private state: BrowserStageState;
@@ -181,10 +182,37 @@ export class BrowserManager {
       return this.state;
     }
 
+    if (this.startingPromise) {
+      const state = await this.startingPromise;
+      if (
+        initialUrl &&
+        this.context &&
+        this.page &&
+        this.state.status === "running" &&
+        this.state.currentUrl !== initialUrl
+      ) {
+        return this.navigate(initialUrl);
+      }
+      return state;
+    }
+
+    const pending = this.doStart(initialUrl);
+    this.startingPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.startingPromise === pending) {
+        this.startingPromise = null;
+      }
+    }
+  }
+
+  private async doStart(initialUrl?: string): Promise<BrowserStageState> {
     this.state.status = "starting";
     this.state.lastError = undefined;
     this.emitState();
 
+    let localContext: BrowserContext | null = null;
     try {
       mkdirSync(this.profileDir, { recursive: true });
       const executablePath = findBrowserExecutable();
@@ -199,11 +227,13 @@ export class BrowserManager {
         },
         args: [
           `--remote-debugging-port=${this.cdpPort}`,
+          "--remote-debugging-address=127.0.0.1",
           "--no-first-run",
           "--no-default-browser-check",
           "--disable-blink-features=AutomationControlled",
         ],
       });
+      localContext = context;
 
       const page = context.pages()[0] ?? (await context.newPage());
       await context.addInitScript(() => {
@@ -281,6 +311,12 @@ export class BrowserManager {
 
       return this.state;
     } catch (err) {
+      if (localContext) {
+        await localContext.close().catch(() => {});
+      }
+      this.context = null;
+      this.page = null;
+      this.cdp = null;
       this.state.status = "error";
       this.state.lastError = err instanceof Error ? err.message : String(err);
       this.emitState();
@@ -289,6 +325,9 @@ export class BrowserManager {
   }
 
   async stop(): Promise<BrowserStageState> {
+    if (this.startingPromise) {
+      await this.startingPromise.catch(() => {});
+    }
     if (this.cdp) {
       await this.cdp.send("Page.stopScreencast").catch(() => {});
       this.cdp = null;

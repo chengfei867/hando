@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   Avatar,
@@ -32,6 +32,8 @@ import HistoryEduRoundedIcon from "@mui/icons-material/HistoryEduRounded";
 import BoltRoundedIcon from "@mui/icons-material/BoltRounded";
 import CheckCircleOutlineRoundedIcon from "@mui/icons-material/CheckCircleOutlineRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
+import StopRoundedIcon from "@mui/icons-material/StopRounded";
+import RestartAltRoundedIcon from "@mui/icons-material/RestartAltRounded";
 import type {
   HandoffContextStrategy,
   HandoffLocale,
@@ -68,6 +70,19 @@ function formatKb(chars?: number): string {
   return chars >= 1024 ? `${(chars / 1024).toFixed(1)} KB` : `${chars} B`;
 }
 
+function buildPreviewSignature(params: {
+  taskId: string;
+  sourceHarnessId?: HarnessId;
+  targetHarness: HarnessId;
+  handoffMode: HandoffTransferMode;
+  strategy: HandoffContextStrategy;
+  summaryMarkdown?: string;
+  note: string;
+  locale: HandoffLocale;
+}): string {
+  return JSON.stringify(params);
+}
+
 export function HandoffDialog({
   open,
   task,
@@ -85,6 +100,11 @@ export function HandoffDialog({
   const [useWorktree, setUseWorktree] = useState(false);
   const [handoffNote, setHandoffNote] = useState("");
   const [previewMarkdown, setPreviewMarkdown] = useState("");
+  const [latestAutoMarkdown, setLatestAutoMarkdown] = useState("");
+  const [userEditedPreview, setUserEditedPreview] = useState(false);
+  const userEditedPreviewRef = useRef(false);
+  userEditedPreviewRef.current = userEditedPreview;
+
   const [historyMeta, setHistoryMeta] = useState<{
     filePath?: string;
     turnCount?: number;
@@ -99,19 +119,40 @@ export function HandoffDialog({
   const [summarizing, setSummarizing] = useState(false);
   const [summarizeElapsedSec, setSummarizeElapsedSec] = useState(0);
   const [summarizeError, setSummarizeError] = useState<string | null>(null);
+  const [commitError, setCommitError] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
   const initializedForRef = useRef<string>("");
+  const summarizeAbortRef = useRef<AbortController | null>(null);
+  const lastFetchedPreviewSigRef = useRef<string>("");
 
   const taskId = task?.id ?? "";
   const sourceHarnessId = task?.activeHarnessId;
   const sourceLabel = sourceHarnessId ? getHarnessLabel(sourceHarnessId) : "-";
 
+  const abortRunningSummary = useCallback(() => {
+    if (summarizeAbortRef.current) {
+      summarizeAbortRef.current.abort();
+      summarizeAbortRef.current = null;
+    }
+  }, []);
+
+  // Abort any in-flight source summary whenever dialog closes
+  useEffect(() => {
+    if (!open) {
+      abortRunningSummary();
+      initializedForRef.current = "";
+    }
+  }, [open, abortRunningSummary]);
+
+  // Cleanup on unmount
+  useEffect(() => () => abortRunningSummary(), [abortRunningSummary]);
+
   // Initialize form defaults ONLY when opening or switching to a different task,
   // preserving all user selections while background task_updated events arrive.
   useEffect(() => {
     if (!open || !taskId || !sourceHarnessId) {
-      initializedForRef.current = "";
       return;
     }
     if (initializedForRef.current === taskId) return;
@@ -127,7 +168,11 @@ export function HandoffDialog({
     setHandoffNote("");
     setSourceSummary(null);
     setSummarizeError(null);
+    setCommitError(null);
     setHistoryMeta({});
+    setUserEditedPreview(false);
+    userEditedPreviewRef.current = false;
+    lastFetchedPreviewSigRef.current = "";
   }, [open, taskId, sourceHarnessId, harnesses]);
 
   // Live elapsed timer while Source Agent is generating a deep handoff summary
@@ -143,24 +188,43 @@ export function HandoffDialog({
     return () => window.clearInterval(timer);
   }, [summarizing]);
 
-  // Refresh handoff markdown preview whenever key parameters change
+  // Refresh handoff markdown preview whenever key parameters change,
+  // skipping duplicate calls after /api/handoff/summarize and protecting user manual edits.
   useEffect(() => {
     if (!open || !taskId || !sourceHarnessId) return;
+
+    const summaryMd = strategy === "source_summary" ? sourceSummary?.markdown : undefined;
+    const sig = buildPreviewSignature({
+      taskId,
+      sourceHarnessId,
+      targetHarness,
+      handoffMode,
+      strategy,
+      summaryMarkdown: summaryMd,
+      note: handoffNote.trim(),
+      locale,
+    });
+
+    if (sig === lastFetchedPreviewSigRef.current) {
+      return;
+    }
+
     let active = true;
+    const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       setLoadingPreview(true);
       try {
         const res = await fetch("/api/handoff/preview", {
           method: "POST",
           headers: { "content-type": "application/json" },
+          signal: controller.signal,
           body: JSON.stringify({
             taskId,
             fromHarnessId: sourceHarnessId,
             toHarnessId: targetHarness,
             handoffMode,
             strategy,
-            sourceSummaryMarkdown:
-              strategy === "source_summary" ? sourceSummary?.markdown : undefined,
+            sourceSummaryMarkdown: summaryMd,
             handoffNote: handoffNote.trim() || undefined,
             locale,
             commit: false,
@@ -173,13 +237,19 @@ export function HandoffDialog({
             historyTurnCount?: number;
             historyCharCount?: number;
           };
-          setPreviewMarkdown(data.markdown);
+          lastFetchedPreviewSigRef.current = sig;
+          setLatestAutoMarkdown(data.markdown);
+          if (!userEditedPreviewRef.current) {
+            setPreviewMarkdown(data.markdown);
+          }
           setHistoryMeta({
             filePath: data.historyFilePath,
             turnCount: data.historyTurnCount,
             charCount: data.historyCharCount,
           });
         }
+      } catch {
+        // ignore aborted preview fetch
       } finally {
         if (active) setLoadingPreview(false);
       }
@@ -188,6 +258,7 @@ export function HandoffDialog({
     return () => {
       active = false;
       window.clearTimeout(timer);
+      controller.abort();
     };
   }, [
     open,
@@ -201,18 +272,30 @@ export function HandoffDialog({
     locale,
   ]);
 
-  async function runSourceSummary(): Promise<{ ok: boolean; markdown?: string }> {
+  async function runSourceSummary(): Promise<{
+    ok: boolean;
+    aborted?: boolean;
+    markdown?: string;
+    summaryMarkdown?: string;
+  }> {
     if (!taskId || !sourceHarnessId) return { ok: false };
+    abortRunningSummary();
+    const controller = new AbortController();
+    summarizeAbortRef.current = controller;
+
     setSummarizing(true);
     setSummarizeError(null);
+    setCommitError(null);
     try {
       const res = await fetch("/api/handoff/summarize", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           taskId,
           fromHarnessId: sourceHarnessId,
           toHarnessId: targetHarness,
+          handoffMode,
           handoffNote: handoffNote.trim() || undefined,
           locale,
         }),
@@ -229,6 +312,9 @@ export function HandoffDialog({
         historyCharCount?: number;
         error?: string;
       };
+      if (controller.signal.aborted) {
+        return { ok: false, aborted: true };
+      }
       if (data.historyFilePath) {
         setHistoryMeta({
           filePath: data.historyFilePath,
@@ -245,17 +331,43 @@ export function HandoffDialog({
         );
         return { ok: false };
       }
+
+      if (data.markdown) {
+        // Record signature BEFORE setSourceSummary so the preview useEffect skips a redundant request!
+        lastFetchedPreviewSigRef.current = buildPreviewSignature({
+          taskId,
+          sourceHarnessId,
+          targetHarness,
+          handoffMode,
+          strategy: "source_summary",
+          summaryMarkdown: data.summaryMarkdown,
+          note: handoffNote.trim(),
+          locale,
+        });
+        setLatestAutoMarkdown(data.markdown);
+        if (!userEditedPreviewRef.current) {
+          setPreviewMarkdown(data.markdown);
+        }
+      }
+
       setSourceSummary({
         markdown: data.summaryMarkdown,
         durationMs: data.durationMs ?? 0,
         usedNativeSession: Boolean(data.usedNativeSession),
         model: data.model,
       });
-      if (data.markdown) {
-        setPreviewMarkdown(data.markdown);
-      }
-      return { ok: true, markdown: data.markdown };
+      return {
+        ok: true,
+        markdown: data.markdown,
+        summaryMarkdown: data.summaryMarkdown,
+      };
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return { ok: false, aborted: true };
+      }
       setSummarizeError(
         err instanceof Error
           ? err.message
@@ -265,6 +377,9 @@ export function HandoffDialog({
       );
       return { ok: false };
     } finally {
+      if (summarizeAbortRef.current === controller) {
+        summarizeAbortRef.current = null;
+      }
       setSummarizing(false);
     }
   }
@@ -272,18 +387,20 @@ export function HandoffDialog({
   async function commitHandoff(autoRun: boolean) {
     if (!task) return;
     setSubmitting(true);
+    setCommitError(null);
     try {
       let effectiveMarkdown = previewMarkdown;
       let effectiveSummary = strategy === "source_summary" ? sourceSummary?.markdown : undefined;
 
       // If user chose "Source Agent Summary" and clicked commit directly without clicking
-      // "Generate Summary" first, automatically generate the deep summary before handing off!
-      if (strategy === "source_summary" && !effectiveSummary) {
+      // "Generate Summary" first (and did not hand-author their own override), generate the summary first.
+      if (strategy === "source_summary" && !effectiveSummary && !userEditedPreviewRef.current) {
         const gen = await runSourceSummary();
         if (!gen.ok) {
           return;
         }
-        if (gen.markdown) {
+        effectiveSummary = gen.summaryMarkdown;
+        if (gen.markdown && !userEditedPreviewRef.current) {
           effectiveMarkdown = gen.markdown;
         }
       }
@@ -306,28 +423,56 @@ export function HandoffDialog({
           autoRun,
         }),
       });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          packet: HandoffPacket;
-          markdown: string;
-          mode: HandoffTransferMode;
-          targetTask?: TaskWorkspace;
-          targetEvents?: UnifiedEvent[];
-        };
-        onCommitted({
-          packet: data.packet,
-          markdown: data.markdown,
-          mode: data.mode,
-          toHarnessId: targetHarness,
-          targetTask: data.targetTask,
-          targetEvents: data.targetEvents,
-          autoRun,
-        });
-        onClose();
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setCommitError(
+          err.error || (isZh ? "执行交接失败，请稍后重试。" : "Handoff failed. Please retry."),
+        );
+        return;
       }
+      const data = (await res.json()) as {
+        packet: HandoffPacket;
+        markdown: string;
+        mode: HandoffTransferMode;
+        targetTask?: TaskWorkspace;
+        targetEvents?: UnifiedEvent[];
+      };
+      onCommitted({
+        packet: data.packet,
+        markdown: data.markdown,
+        mode: data.mode,
+        toHarnessId: targetHarness,
+        targetTask: data.targetTask,
+        targetEvents: data.targetEvents,
+        autoRun,
+      });
+      onClose();
+    } catch (err) {
+      setCommitError(
+        err instanceof Error
+          ? err.message
+          : isZh
+            ? "执行交接失败，请检查守护进程连接。"
+            : "Handoff failed. Please check daemon connection.",
+      );
     } finally {
       setSubmitting(false);
     }
+  }
+
+  function handleSelectStrategy(nextStrategy: HandoffContextStrategy) {
+    if (submitting) return;
+    if (summarizing && nextStrategy !== "source_summary") {
+      abortRunningSummary();
+    }
+    setStrategy(nextStrategy);
+    setSummarizeError(null);
+  }
+
+  function handleDialogClose() {
+    if (submitting) return;
+    abortRunningSummary();
+    onClose();
   }
 
   const strategyCards: Array<{
@@ -369,12 +514,18 @@ export function HandoffDialog({
   const busy = submitting || summarizing;
 
   return (
-    <Dialog open={open} onClose={busy ? undefined : onClose} fullWidth maxWidth="md">
+    <Dialog open={open} onClose={submitting ? undefined : handleDialogClose} fullWidth maxWidth="md">
       <DialogTitle sx={{ fontWeight: 600 }}>
         {isZh ? "跨 Agent 交接" : "Cross-Agent Handoff"}
       </DialogTitle>
       <DialogContent>
         <Stack spacing={2} sx={{ mt: 0.75 }}>
+          {commitError && (
+            <Alert severity="error" variant="outlined" sx={{ borderRadius: "12px", fontSize: 12.5 }}>
+              {commitError}
+            </Alert>
+          )}
+
           {/* Source -> Target */}
           <Paper
             variant="outlined"
@@ -497,15 +648,11 @@ export function HandoffDialog({
                   <Paper
                     key={card.id}
                     variant="outlined"
-                    onClick={() => {
-                      if (busy) return;
-                      setStrategy(card.id);
-                      setSummarizeError(null);
-                    }}
+                    onClick={() => handleSelectStrategy(card.id)}
                     sx={{
                       p: 1.4,
                       borderRadius: "13px",
-                      cursor: busy ? "default" : "pointer",
+                      cursor: submitting ? "default" : "pointer",
                       borderWidth: active ? 2 : 1,
                       borderColor: active ? "primary.main" : "divider",
                       bgcolor: active
@@ -709,27 +856,42 @@ export function HandoffDialog({
                   </Typography>
                 </Stack>
 
-                <Button
-                  size="small"
-                  variant={sourceSummary ? "outlined" : "contained"}
-                  disableElevation
-                  disabled={busy}
-                  startIcon={sourceSummary ? <RefreshRoundedIcon /> : <AutoAwesomeRoundedIcon />}
-                  onClick={() => void runSourceSummary()}
-                  sx={{ borderRadius: "999px", whiteSpace: "nowrap", fontSize: 12 }}
-                >
-                  {summarizing
-                    ? isZh
-                      ? "生成中…"
-                      : "Generating…"
-                    : sourceSummary
+                {summarizing ? (
+                  <Button
+                    size="small"
+                    color="error"
+                    variant="outlined"
+                    disabled={submitting}
+                    startIcon={<StopRoundedIcon sx={{ fontSize: 15 }} />}
+                    onClick={abortRunningSummary}
+                    sx={{ borderRadius: "999px", whiteSpace: "nowrap", fontSize: 12 }}
+                  >
+                    {isZh ? "取消总结" : "Cancel"}
+                  </Button>
+                ) : (
+                  <Button
+                    size="small"
+                    variant={sourceSummary ? "outlined" : "contained"}
+                    disableElevation
+                    disabled={busy}
+                    startIcon={sourceSummary ? <RefreshRoundedIcon /> : <AutoAwesomeRoundedIcon />}
+                    onClick={() => {
+                      // Explicit user regeneration resets manual edit lock so fresh summary populates preview
+                      setUserEditedPreview(false);
+                      userEditedPreviewRef.current = false;
+                      void runSourceSummary();
+                    }}
+                    sx={{ borderRadius: "999px", whiteSpace: "nowrap", fontSize: 12 }}
+                  >
+                    {sourceSummary
                       ? isZh
                         ? "重新总结"
                         : "Regenerate"
                       : isZh
                         ? `由 ${sourceLabel} 生成总结`
                         : `Summarize with ${sourceLabel}`}
-                </Button>
+                  </Button>
+                )}
               </Stack>
               {summarizing && <LinearProgress sx={{ mt: 1, borderRadius: 2, height: 3 }} />}
             </Paper>
@@ -744,10 +906,7 @@ export function HandoffDialog({
                 <Button
                   size="small"
                   color="inherit"
-                  onClick={() => {
-                    setStrategy("target_digest");
-                    setSummarizeError(null);
-                  }}
+                  onClick={() => handleSelectStrategy("target_digest")}
                   sx={{ whiteSpace: "nowrap", fontWeight: 600 }}
                 >
                   {isZh ? "改用新 Agent 消化历史" : "Switch to Self-Digest"}
@@ -784,6 +943,23 @@ export function HandoffDialog({
                         : "Live Git + Browser"
                   }
                 />
+                {userEditedPreview && (
+                  <Chip
+                    size="small"
+                    color="primary"
+                    variant="outlined"
+                    icon={<RestartAltRoundedIcon sx={{ fontSize: "14px !important" }} />}
+                    label={isZh ? "已手动修改（点击恢复自动预览）" : "Edited (Click to reset)"}
+                    onClick={() => {
+                      setUserEditedPreview(false);
+                      userEditedPreviewRef.current = false;
+                      if (latestAutoMarkdown) {
+                        setPreviewMarkdown(latestAutoMarkdown);
+                      }
+                    }}
+                    sx={{ height: 22, fontSize: 11 }}
+                  />
+                )}
                 <Box
                   sx={{
                     width: 16,
@@ -798,6 +974,7 @@ export function HandoffDialog({
                   {loadingPreview && <CircularProgress size={13} />}
                 </Box>
               </Stack>
+
               <Button
                 size="small"
                 startIcon={<ContentCopyRoundedIcon />}
@@ -815,12 +992,20 @@ export function HandoffDialog({
               maxRows={14}
               disabled={summarizing}
               value={previewMarkdown}
-              onChange={(e) => setPreviewMarkdown(e.target.value)}
-              InputProps={{
-                sx: {
-                  fontFamily: '"JetBrains Mono", monospace',
-                  fontSize: 12,
-                  lineHeight: 1.6,
+              onChange={(e) => {
+                setPreviewMarkdown(e.target.value);
+                if (!userEditedPreviewRef.current) {
+                  setUserEditedPreview(true);
+                  userEditedPreviewRef.current = true;
+                }
+              }}
+              slotProps={{
+                input: {
+                  sx: {
+                    fontFamily: '"JetBrains Mono", monospace',
+                    fontSize: 12,
+                    lineHeight: 1.6,
+                  },
                 },
               }}
             />
@@ -828,7 +1013,7 @@ export function HandoffDialog({
         </Stack>
       </DialogContent>
       <DialogActions sx={{ px: 3, pb: 2.5, gap: 1 }}>
-        <Button onClick={onClose} color="inherit" disabled={busy}>
+        <Button onClick={handleDialogClose} color="inherit" disabled={submitting}>
           {isZh ? "取消" : "Cancel"}
         </Button>
         <Button

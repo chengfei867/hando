@@ -21,6 +21,20 @@ export const ChatMarkdown = memo(function ChatMarkdown({
 }: ChatMarkdownProps) {
   const components = useMemo<Components>(
     () => ({
+      a({ children, href, ...props }) {
+        return (
+          <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+            {children}
+          </a>
+        );
+      },
+      table({ children, ...props }) {
+        return (
+          <Box sx={{ overflowX: "auto", my: 1.5 }}>
+            <table {...props}>{children}</table>
+          </Box>
+        );
+      },
       code({ className, children, ...props }) {
         const match = /language-(\w+)/.exec(className || "");
         const rawText = String(children).replace(/\n$/, "");
@@ -120,6 +134,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
         lineHeight: subtle ? 1.65 : 1.75,
         color: subtle ? "text.secondary" : "text.primary",
         wordBreak: "break-word",
+        overflowWrap: "anywhere",
         "& > *:first-of-type": { mt: 0 },
         "& > *:last-child": { mb: 0 },
         "& p": { my: subtle ? 0.55 : 1 },
@@ -147,9 +162,9 @@ export const ChatMarkdown = memo(function ChatMarkdown({
           color: "text.secondary",
         },
         "& table": {
-          width: 100 + "%",
+          width: "100%",
           borderCollapse: "collapse",
-          my: 1.5,
+          my: 0,
           fontSize: 13,
         },
         "& th, & td": {

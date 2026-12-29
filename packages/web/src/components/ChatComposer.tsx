@@ -1,4 +1,4 @@
-import { memo, useCallback, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   Box,
   Button,
@@ -25,7 +25,14 @@ import type { ChatAttachment, QueuedPromptItem } from "@hando/protocol";
 export type ComposerMode = "run" | "decision" | "deadEnd";
 export type DeliveryMode = "queue" | "interrupt";
 
+interface ComposerDraft {
+  text: string;
+  mode: ComposerMode;
+  attachments: ChatAttachment[];
+}
+
 interface ChatComposerProps {
+  taskId: string;
   disabled: boolean;
   isTaskRunning: boolean;
   harnessLabel: string;
@@ -44,6 +51,8 @@ interface ChatComposerProps {
   onNotify?: (message: string) => void;
 }
 
+const EMPTY_QUEUED: QueuedPromptItem[] = [];
+
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -57,14 +66,16 @@ function readFileAsDataUrl(file: File): Promise<string> {
  * Isolated composer component so typing keystrokes ONLY re-render this small
  * input box and NEVER re-render the chat timeline, Markdown trees, sidebar, or stage.
  * Supports:
+ * - Per-session isolated drafts (text, mode, attachments, and in-flight image uploads)
  * - Cmd+V clipboard image paste, drag-and-drop, and file-picker image uploads
  * - Mid-run follow-up messages: Queue (auto-send after current turn) OR Immediate Interrupt/Steer
  */
 export const ChatComposer = memo(function ChatComposer({
+  taskId,
   disabled,
   isTaskRunning,
   harnessLabel,
-  queuedItems = [],
+  queuedItems = EMPTY_QUEUED,
   isZh,
   onSubmit,
   onStopRun,
@@ -77,9 +88,39 @@ export const ChatComposer = memo(function ChatComposer({
   const [text, setText] = useState("");
   const [focused, setFocused] = useState(false);
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
-  const [uploadingCount, setUploadingCount] = useState(0);
+  const [uploadingByTask, setUploadingByTask] = useState<Record<string, number>>({});
   const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const draftsByTaskRef = useRef<Map<string, ComposerDraft>>(new Map());
+  const activeTaskIdRef = useRef<string>(taskId);
+  activeTaskIdRef.current = taskId;
+  const prevTaskIdRef = useRef<string>(taskId);
+  const liveDraftRef = useRef<ComposerDraft>({ text: "", mode: "run", attachments: [] });
+  liveDraftRef.current = { text, mode, attachments };
+
+  // Isolate drafts per session: save outgoing session's unsent text/attachments and restore target's
+  useEffect(() => {
+    const prevId = prevTaskIdRef.current;
+    if (prevId === taskId) return;
+
+    if (prevId) {
+      const cur = liveDraftRef.current;
+      if (cur.text || cur.mode !== "run" || cur.attachments.length > 0) {
+        draftsByTaskRef.current.set(prevId, cur);
+      } else {
+        draftsByTaskRef.current.delete(prevId);
+      }
+    }
+    prevTaskIdRef.current = taskId;
+
+    const saved = taskId ? draftsByTaskRef.current.get(taskId) : undefined;
+    setText(saved?.text ?? "");
+    setMode(saved?.mode ?? "run");
+    setAttachments(saved?.attachments ?? []);
+  }, [taskId]);
+
+  const uploadingCount = taskId ? (uploadingByTask[taskId] ?? 0) : 0;
 
   const canSend =
     (Boolean(text.trim()) || (mode === "run" && attachments.length > 0)) &&
@@ -89,10 +130,14 @@ export const ChatComposer = memo(function ChatComposer({
   const uploadImageFiles = useCallback(
     async (files: File[]) => {
       const imageFiles = files.filter((f) => f.type.startsWith("image/"));
-      if (imageFiles.length === 0) return;
+      const targetTaskId = activeTaskIdRef.current;
+      if (imageFiles.length === 0 || !targetTaskId) return;
 
       setMode("run");
-      setUploadingCount((c) => c + imageFiles.length);
+      setUploadingByTask((prev) => ({
+        ...prev,
+        [targetTaskId]: (prev[targetTaskId] ?? 0) + imageFiles.length,
+      }));
 
       for (const file of imageFiles) {
         try {
@@ -116,11 +161,33 @@ export const ChatComposer = memo(function ChatComposer({
             continue;
           }
           const data = (await res.json()) as { attachment: ChatAttachment };
-          setAttachments((prev) => [...prev, data.attachment]);
+          // Write attachment to the originating session's slot even if user switched sessions mid-upload
+          if (activeTaskIdRef.current === targetTaskId) {
+            setAttachments((prev) => [...prev, data.attachment]);
+          } else {
+            const existing = draftsByTaskRef.current.get(targetTaskId) ?? {
+              text: "",
+              mode: "run" as ComposerMode,
+              attachments: [],
+            };
+            draftsByTaskRef.current.set(targetTaskId, {
+              ...existing,
+              mode: "run",
+              attachments: [...existing.attachments, data.attachment],
+            });
+          }
         } catch {
           onNotify?.(isZh ? "读取或上传图片失败" : "Failed to upload image");
         } finally {
-          setUploadingCount((c) => Math.max(0, c - 1));
+          setUploadingByTask((prev) => {
+            const nextCount = Math.max(0, (prev[targetTaskId] ?? 0) - 1);
+            if (nextCount === 0) {
+              const next = { ...prev };
+              delete next[targetTaskId];
+              return next;
+            }
+            return { ...prev, [targetTaskId]: nextCount };
+          });
         }
       }
     },
@@ -168,6 +235,9 @@ export const ChatComposer = memo(function ChatComposer({
     if (!canSend) return;
     const trimmed = text.trim();
     const outgoingAttachments = mode === "run" && attachments.length > 0 ? attachments : undefined;
+    if (taskId) {
+      draftsByTaskRef.current.delete(taskId);
+    }
     setText("");
     if (outgoingAttachments) setAttachments([]);
     void onSubmit(
@@ -196,7 +266,7 @@ export const ChatComposer = memo(function ChatComposer({
   }
 
   return (
-    <Box sx={{ px: { xs: 2, md: 4 }, pb: 2.5, pt: 1 }}>
+    <Box sx={{ px: { xs: 1.5, sm: 2.5, lg: 4 }, pb: 2.25, pt: 0.75 }}>
       <input
         ref={fileInputRef}
         type="file"
@@ -334,11 +404,12 @@ export const ChatComposer = memo(function ChatComposer({
         onDrop={handleDrop}
         elevation={0}
         sx={{
+          containerType: "inline-size",
           maxWidth: 800,
           mx: "auto",
           borderRadius: "18px",
           p: 1.25,
-          pl: 2,
+          pl: 1.75,
           bgcolor: (t) =>
             isDragOver
               ? t.palette.mode === "dark"
@@ -435,6 +506,7 @@ export const ChatComposer = memo(function ChatComposer({
           fullWidth
           multiline
           maxRows={6}
+          disabled={disabled}
           value={text}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
@@ -469,27 +541,41 @@ export const ChatComposer = memo(function ChatComposer({
           sx={{ fontSize: 14, py: 0.75 }}
         />
 
+        {/* Non-wrapping flexible action row: mode pills scroll horizontally if ultra-narrow, send button stays pinned bottom-right */}
         <Stack
           direction="row"
           alignItems="center"
           justifyContent="space-between"
-          flexWrap="wrap"
-          useFlexGap
           spacing={0.75}
-          sx={{ mt: 0.75 }}
+          sx={{ mt: 0.75, minWidth: 0 }}
         >
-          <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" useFlexGap>
+          <Stack
+            direction="row"
+            spacing={0.35}
+            alignItems="center"
+            sx={{
+              minWidth: 0,
+              flex: 1,
+              overflowX: "auto",
+              scrollbarWidth: "none",
+              "&::-webkit-scrollbar": { display: "none" },
+            }}
+          >
             <Tooltip title={isZh ? "上传图片（也可直接 Cmd+V 粘贴截图或拖拽）" : "Attach image (or paste / drop)"}>
-              <IconButton
-                size="small"
-                onClick={() => fileInputRef.current?.click()}
-                sx={{
-                  color: attachments.length > 0 ? "primary.main" : "text.secondary",
-                  "&:hover": { color: "primary.main", bgcolor: "action.hover" },
-                }}
-              >
-                <AddPhotoAlternateOutlinedIcon sx={{ fontSize: 18 }} />
-              </IconButton>
+              <span>
+                <IconButton
+                  size="small"
+                  disabled={disabled}
+                  onClick={() => fileInputRef.current?.click()}
+                  sx={{
+                    flexShrink: 0,
+                    color: attachments.length > 0 ? "primary.main" : "text.secondary",
+                    "&:hover": { color: "primary.main", bgcolor: "action.hover" },
+                  }}
+                >
+                  <AddPhotoAlternateOutlinedIcon sx={{ fontSize: 18 }} />
+                </IconButton>
+              </span>
             </Tooltip>
 
             {(
@@ -504,11 +590,12 @@ export const ChatComposer = memo(function ChatComposer({
                 <Button
                   key={m.id}
                   size="small"
+                  disabled={disabled}
                   onClick={() => setMode(m.id)}
                   sx={{
                     minWidth: 0,
-                    px: 1.2,
-                    py: 0.35,
+                    px: 1.05,
+                    py: 0.3,
                     fontSize: 12,
                     whiteSpace: "nowrap",
                     flexShrink: 0,
@@ -532,22 +619,40 @@ export const ChatComposer = memo(function ChatComposer({
             })}
           </Stack>
 
-          <Stack direction="row" spacing={0.75} alignItems="center" flexShrink={0}>
-            <Button
-              size="small"
-              color="inherit"
-              startIcon={<TerminalRoundedIcon sx={{ fontSize: 15 }} />}
-              onClick={onOpenTerminal}
-              sx={{
-                fontSize: 12,
-                color: "text.secondary",
-                px: 1.1,
-                whiteSpace: "nowrap",
-                flexShrink: 0,
-              }}
-            >
-              {isZh ? "展开终端" : "Terminal"}
-            </Button>
+          <Stack
+            direction="row"
+            spacing={0.65}
+            alignItems="center"
+            sx={{ ml: "auto", flexShrink: 0 }}
+          >
+            <Tooltip title={isZh ? "展开右侧交互终端" : "Open interactive terminal"}>
+              <span>
+                <Button
+                  size="small"
+                  color="inherit"
+                  disabled={disabled}
+                  onClick={onOpenTerminal}
+                  sx={{
+                    minWidth: 0,
+                    fontSize: 12,
+                    color: "text.secondary",
+                    px: 0.9,
+                    gap: 0.6,
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
+                    "@container (max-width: 450px)": {
+                      px: 0.6,
+                      "& .hando-term-btn-label": { display: "none" },
+                    },
+                  }}
+                >
+                  <TerminalRoundedIcon sx={{ fontSize: 16 }} />
+                  <Box component="span" className="hando-term-btn-label">
+                    {isZh ? "展开终端" : "Terminal"}
+                  </Box>
+                </Button>
+              </span>
+            </Tooltip>
 
             {isTaskRunning ? (
               <>
@@ -561,11 +666,12 @@ export const ChatComposer = memo(function ChatComposer({
                         onClick={() => dispatchSubmission("queue")}
                         sx={{
                           height: 32,
-                          px: 1.25,
+                          px: 1.1,
                           borderRadius: "999px",
                           fontSize: 12,
                           fontWeight: 600,
                           whiteSpace: "nowrap",
+                          flexShrink: 0,
                           borderColor: "divider",
                           color: "text.primary",
                           bgcolor: "background.paper",
@@ -584,11 +690,12 @@ export const ChatComposer = memo(function ChatComposer({
                         onClick={() => dispatchSubmission("interrupt")}
                         sx={{
                           height: 32,
-                          px: 1.35,
+                          px: 1.2,
                           borderRadius: "999px",
                           fontSize: 12,
                           fontWeight: 600,
                           whiteSpace: "nowrap",
+                          flexShrink: 0,
                         }}
                       >
                         {isZh ? "立即发送" : "Send now"}
@@ -604,6 +711,7 @@ export const ChatComposer = memo(function ChatComposer({
                     sx={{
                       width: 34,
                       height: 34,
+                      flexShrink: 0,
                       borderRadius: "50%",
                       bgcolor: "primary.main",
                       color: "primary.contrastText",
@@ -622,6 +730,7 @@ export const ChatComposer = memo(function ChatComposer({
                     sx={{
                       width: 34,
                       height: 34,
+                      flexShrink: 0,
                       bgcolor: "rgba(217,48,37,0.12)",
                       "&:hover": { bgcolor: "rgba(217,48,37,0.2)" },
                     }}
@@ -638,6 +747,7 @@ export const ChatComposer = memo(function ChatComposer({
                 sx={{
                   width: 34,
                   height: 34,
+                  flexShrink: 0,
                   borderRadius: "50%",
                   bgcolor: canSend ? "primary.main" : "action.disabledBackground",
                   color: canSend ? "primary.contrastText" : "text.disabled",

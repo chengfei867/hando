@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  Alert,
   Avatar,
   Box,
   Button,
@@ -59,22 +60,28 @@ export function NewTaskDialog({
   const [useWorktree, setUseWorktree] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
+  // Only initialize draft defaults when open transitions false -> true
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setRepoPath(defaultRepoPath);
       const preferred =
         defaultHarnessId && availableHarnesses.some((h) => h.id === defaultHarnessId)
           ? defaultHarnessId
           : (availableHarnesses[0]?.id ?? "codex");
       setHarnessId(preferred);
+      setSubmitError(null);
     }
-  }, [open, defaultRepoPath, defaultHarnessId, harnesses]);
+    wasOpenRef.current = open;
+  }, [open, defaultRepoPath, defaultHarnessId, availableHarnesses]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!title.trim()) return;
     setBusy(true);
+    setSubmitError(null);
     try {
       await onCreate({
         title: title.trim(),
@@ -83,7 +90,16 @@ export function NewTaskDialog({
         useWorktree,
       });
       setTitle("");
+      setUseWorktree(false);
       onClose();
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error && err.message
+          ? err.message
+          : isZh
+            ? "创建会话失败，请检查工作区路径或守护进程连接。"
+            : "Failed to create session. Please check workspace path or daemon status.",
+      );
     } finally {
       setBusy(false);
     }
@@ -91,7 +107,7 @@ export function NewTaskDialog({
 
   return (
     <>
-      <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
+      <Dialog open={open} onClose={busy ? undefined : onClose} fullWidth maxWidth="sm">
         <form onSubmit={handleSubmit}>
           <DialogTitle component="div" sx={{ pb: 0.75 }}>
             <Typography variant="h6" fontWeight={700} fontSize={18}>
@@ -106,6 +122,12 @@ export function NewTaskDialog({
 
           <DialogContent sx={{ pt: 2 }}>
             <Stack spacing={2.5}>
+              {submitError && (
+                <Alert severity="error" variant="outlined" sx={{ borderRadius: "10px", fontSize: 12.5 }}>
+                  {submitError}
+                </Alert>
+              )}
+
               {/* 1. Title */}
               <Box>
                 <Typography variant="caption" fontWeight={600} color="text.secondary" sx={{ mb: 0.75, display: "block" }}>
@@ -177,7 +199,7 @@ export function NewTaskDialog({
                 </Paper>
               </Box>
 
-              {/* 3. Visual Harness Selector Cards (Installed only, zero clipped dropdowns!) */}
+              {/* 3. Visual Harness Selector Cards */}
               <Box>
                 <Typography variant="caption" fontWeight={600} color="text.secondary" sx={{ mb: 0.85, display: "block" }}>
                   {isZh ? "选择所属 Agent Harness" : "Select Agent Harness"}
@@ -295,7 +317,7 @@ export function NewTaskDialog({
           </DialogContent>
 
           <DialogActions sx={{ px: 3, pb: 2.5, pt: 1 }}>
-            <Button onClick={onClose} color="inherit">
+            <Button onClick={onClose} color="inherit" disabled={busy}>
               {isZh ? "取消" : "Cancel"}
             </Button>
             <Button type="submit" variant="contained" disabled={busy || !title.trim()} sx={{ px: 2.5 }}>

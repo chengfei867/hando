@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  Alert,
   Avatar,
   Box,
   Button,
@@ -41,27 +42,41 @@ export function ModelSettingsDialog({
 }: ModelSettingsDialogProps) {
   const [draft, setDraft] = useState<HarnessModelConfig>({});
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
   const installedHarnesses = harnesses.filter((h) => h.installed);
 
+  // Only initialize draft when open transitions false -> true so background rescans never wipe edits
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setDraft({ ...harnessModels });
+      setSaveError(null);
     }
+    wasOpenRef.current = open;
   }, [open, harnessModels]);
 
   async function handleSave() {
     setSaving(true);
+    setSaveError(null);
     try {
       await onSave(draft);
       onClose();
+    } catch (err) {
+      setSaveError(
+        err instanceof Error && err.message
+          ? err.message
+          : isZh
+            ? "保存模型配置失败，请检查守护进程连接。"
+            : "Failed to save model settings. Please check daemon connection.",
+      );
     } finally {
       setSaving(false);
     }
   }
 
   return (
-    <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
+    <Dialog open={open} onClose={saving ? undefined : onClose} fullWidth maxWidth="sm">
       <DialogTitle
         component="div"
         sx={{
@@ -96,6 +111,12 @@ export function ModelSettingsDialog({
 
       <DialogContent sx={{ pt: 1.5 }}>
         <Stack spacing={2}>
+          {saveError && (
+            <Alert severity="error" variant="outlined" sx={{ borderRadius: "10px", fontSize: 12.5 }}>
+              {saveError}
+            </Alert>
+          )}
+
           {installedHarnesses.map((h) => {
             const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
             const selectedVal = draft[h.id]?.trim() || "";
@@ -159,6 +180,7 @@ export function ModelSettingsDialog({
                     variant={selectedVal ? "filled" : "outlined"}
                     sx={{
                       height: 24,
+                      maxWidth: 220,
                       fontSize: 11.5,
                       fontFamily: '"JetBrains Mono", monospace',
                     }}
@@ -233,10 +255,10 @@ export function ModelSettingsDialog({
       </DialogContent>
 
       <DialogActions sx={{ px: 3, pb: 2.5, pt: 1 }}>
-        <Button onClick={() => setDraft({})} color="inherit" sx={{ mr: "auto" }}>
+        <Button onClick={() => setDraft({})} color="inherit" disabled={saving} sx={{ mr: "auto" }}>
           {isZh ? "全部恢复默认" : "Reset All"}
         </Button>
-        <Button onClick={onClose} color="inherit">
+        <Button onClick={onClose} color="inherit" disabled={saving}>
           {isZh ? "取消" : "Cancel"}
         </Button>
         <Button variant="contained" disabled={saving} onClick={() => void handleSave()} sx={{ px: 2.5 }}>

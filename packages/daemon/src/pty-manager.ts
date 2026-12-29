@@ -13,6 +13,8 @@ if pid == 0:
     os.environ["COLORTERM"] = "truecolor"
     os.execvp(cmd[0], cmd)
 
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
 def set_size(fd, r, c):
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
@@ -89,9 +91,11 @@ interface PtyEntry {
 export class PtyManager {
   private readonly sessions = new Map<string, PtyEntry>();
   private readonly callbacks: PtyCallbacks;
+  private readonly killGraceMs: number;
 
-  constructor(callbacks: PtyCallbacks) {
+  constructor(callbacks: PtyCallbacks, options?: { killGraceMs?: number }) {
     this.callbacks = callbacks;
+    this.killGraceMs = options?.killGraceMs ?? 1500;
   }
 
   open(options: {
@@ -173,14 +177,14 @@ export class PtyManager {
 
   write(sessionId: string, data: string): void {
     const entry = this.sessions.get(sessionId);
-    if (!entry || entry.proc.killed) return;
+    if (!entry || entry.proc.exitCode !== null || entry.proc.signalCode !== null) return;
     const payload = JSON.stringify({ t: "i", d: Buffer.from(data, "utf-8").toString("base64") });
     entry.proc.stdin.write(`${payload}\n`);
   }
 
   resize(sessionId: string, cols: number, rows: number): void {
     const entry = this.sessions.get(sessionId);
-    if (!entry || entry.proc.killed) return;
+    if (!entry || entry.proc.exitCode !== null || entry.proc.signalCode !== null) return;
     const payload = JSON.stringify({
       t: "r",
       c: Math.max(20, Math.min(300, Math.floor(cols))),
@@ -193,11 +197,24 @@ export class PtyManager {
     const entry = this.sessions.get(sessionId);
     if (!entry) return;
     this.sessions.delete(sessionId);
+    const { proc } = entry;
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
     try {
-      entry.proc.kill("SIGTERM");
+      proc.kill("SIGTERM");
     } catch {
       // ignore
     }
+    const timer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }, this.killGraceMs);
+    timer.unref?.();
+    proc.once("close", () => clearTimeout(timer));
   }
 
   closeAll(): void {

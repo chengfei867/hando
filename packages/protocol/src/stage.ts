@@ -1,7 +1,33 @@
 import type { HarnessId, HarnessModelConfig, HarnessQuotaSnapshot } from "./harness.js";
-import type { QueuedPromptItem, TaskWorkspace, UnifiedEvent } from "./session.js";
+import type {
+  ForkCompareGroup,
+  PromptTemplate,
+  QueuedPromptItem,
+  TaskWorkspace,
+  UnifiedEvent,
+} from "./session.js";
 
 export type StageTab = "browser" | "terminal" | "diff";
+
+export type GitFileStatusCode = "M" | "A" | "D" | "R" | "?";
+
+export interface GitChangedFile {
+  path: string;
+  oldPath?: string;
+  status: GitFileStatusCode;
+  staged: boolean;
+}
+
+export interface GitFileDiffResponse {
+  path: string;
+  oldPath?: string;
+  status: GitFileStatusCode;
+  isBinary: boolean;
+  truncated: boolean;
+  additions: number;
+  deletions: number;
+  diff: string;
+}
 
 export type BrowserTakeoverMode = "agent" | "human";
 
@@ -29,6 +55,8 @@ export interface BrowserStageState {
 
 export type WsServerMessage =
   | { type: "task_updated"; task: TaskWorkspace }
+  | { type: "fork_group_updated"; group: ForkCompareGroup }
+  | { type: "prompt_templates_updated"; templates: PromptTemplate[] }
   | { type: "models_updated"; harnessModels: HarnessModelConfig }
   | { type: "quotas_updated"; quotas: Record<string, HarnessQuotaSnapshot> }
   | { type: "task_event"; taskId: string; event: UnifiedEvent }

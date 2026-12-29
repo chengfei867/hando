@@ -236,9 +236,57 @@ function collectFilesRecursive(dir: string, suffix: string, maxDepth = 5, depth 
   return results;
 }
 
-function decodeClaudeProjectFolder(folderName: string): string {
-  // e.g. -Users-chengfei08-workspace-hando -> /Users/chengfei08/workspace/hando
-  const naive = folderName.startsWith("-") ? `/${folderName.slice(1).replace(/-/g, "/")}` : folderName;
+export function decodeClaudeProjectFolder(folderName: string): string {
+  // e.g. -Users-alice-workspace-hando -> /Users/alice/workspace/hando
+  if (!folderName.startsWith("-")) {
+    return existsSync(folderName) ? folderName : homedir();
+  }
+
+  const tokens = folderName.slice(1).split("-");
+  const failedMemo = new Set<string>();
+
+  const isExistingDir = (dirPath: string): boolean => {
+    try {
+      return existsSync(dirPath) && statSync(dirPath).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
+  const solve = (currentDir: string, idx: number): string | null => {
+    if (idx >= tokens.length) return currentDir;
+    const memoKey = `${currentDir}\0${idx}`;
+    if (failedMemo.has(memoKey)) return null;
+
+    // Greedy longest hyphenated segment match first (e.g. "my-cool-app" before "my/cool/app")
+    for (let end = tokens.length; end > idx; end--) {
+      const joined = tokens.slice(idx, end).join("-");
+      const candidates: string[] = [];
+      if (joined) {
+        candidates.push(joined);
+      }
+      if (tokens[idx] === "" && end > idx + 1) {
+        const dotCandidate = `.${tokens.slice(idx + 1, end).join("-")}`;
+        if (dotCandidate.length > 1) candidates.push(dotCandidate);
+      }
+
+      for (const seg of candidates) {
+        const nextDir = currentDir === "/" ? `/${seg}` : `${currentDir}/${seg}`;
+        if (!isExistingDir(nextDir)) continue;
+        if (end === tokens.length) return nextDir;
+        const resolved = solve(nextDir, end);
+        if (resolved) return resolved;
+      }
+    }
+
+    failedMemo.add(memoKey);
+    return null;
+  };
+
+  const greedyResolved = solve("/", 0);
+  if (greedyResolved) return greedyResolved;
+
+  const naive = `/${folderName.slice(1).replace(/-/g, "/")}`;
   return existsSync(naive) ? naive : homedir();
 }
 

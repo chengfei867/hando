@@ -20,7 +20,7 @@ export class OpenCodeAdapter extends BaseCliHarnessAdapter {
     description: "Open-source terminal and server-capable coding agent harness.",
     binaries: ["opencode"],
     defaultTransport: "http-api",
-    supportedTransports: ["http-api", "acp", "pty"],
+    supportedTransports: ["stream-json", "http-api", "acp", "pty"],
     capabilities: {
       structuredStream: true,
       acp: true,
@@ -96,6 +96,17 @@ export class OpenCodeAdapter extends BaseCliHarnessAdapter {
         args: ["serve"],
         cwd: request.cwd,
         transport: "http-api",
+      };
+    }
+    if (transport === "stream-json" && request.prompt) {
+      const sessionArgs =
+        !request.readonly && request.sessionId?.trim() ? ["-s", request.sessionId.trim()] : [];
+      const promptArgs = request.prompt.startsWith("-") ? ["--", request.prompt] : [request.prompt];
+      return {
+        command: "opencode",
+        args: ["run", "--format", "json", ...modelArgs, ...sessionArgs, ...promptArgs],
+        cwd: request.cwd,
+        transport: "stream-json",
       };
     }
     return {

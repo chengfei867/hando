@@ -7,6 +7,8 @@ import type { HarnessRegistry } from "@hando/adapters";
 import {
   HANDOFF_SCHEMA_VERSION,
   renderHandoffMarkdown,
+  type GitChangedFile,
+  type GitFileStatusCode,
   type HandoffContextStrategy,
   type HandoffLocale,
   type HandoffPacket,
@@ -25,11 +27,13 @@ export interface GitWorkspaceSnapshot {
   branch?: string;
   headCommit?: string;
   changedFiles: string[];
+  changedFileDetails: GitChangedFile[];
   diffStat?: string;
   diffPreview?: string;
 }
 
 export interface BuildHandoffInput {
+  packetId?: string;
   taskId: string;
   fromHarnessId: HarnessId;
   toHarnessId: HarnessId;
@@ -54,7 +58,7 @@ export interface BuildHandoffInput {
 }
 
 export interface CleanedHistoryExport {
-  filePath: string;
+  filePath?: string;
   turnCount: number;
   charCount: number;
 }
@@ -78,28 +82,136 @@ async function runGit(cwd: string, args: string[]): Promise<string | undefined> 
   }
 }
 
+async function runGitRaw(cwd: string, args: string[]): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync("git", args, { cwd, timeout: 3000 });
+    // Never trim leading spaces! Porcelain v1 uses leading space as unstaged X status column.
+    return stdout.replace(/[\r\n]+$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+function unquotePorcelainPath(raw: string): string {
+  const s = raw.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      return JSON.parse(s) as string;
+    } catch {
+      return s
+        .slice(1, -1)
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, "\\")
+        .replace(/\\t/g, "\t")
+        .replace(/\\n/g, "\n");
+    }
+  }
+  return s;
+}
+
+function splitRenameArrow(rest: string): { oldPath: string; newPath: string } | null {
+  if (rest.startsWith('"')) {
+    let i = 1;
+    while (i < rest.length) {
+      if (rest[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (rest[i] === '"') {
+        const afterQuote = rest.slice(i + 1);
+        if (afterQuote.startsWith(" -> ")) {
+          return {
+            oldPath: unquotePorcelainPath(rest.slice(0, i + 1)),
+            newPath: unquotePorcelainPath(afterQuote.slice(4)),
+          };
+        }
+        break;
+      }
+      i++;
+    }
+  }
+  const arrowIdx = rest.indexOf(" -> ");
+  if (arrowIdx === -1) return null;
+  return {
+    oldPath: unquotePorcelainPath(rest.slice(0, arrowIdx)),
+    newPath: unquotePorcelainPath(rest.slice(arrowIdx + 4)),
+  };
+}
+
+function mapPorcelainStatusCode(x: string, y: string): GitFileStatusCode {
+  if (x === "?" && y === "?") return "?";
+  if (x === "R" || y === "R") return "R";
+  if (y === "D" || x === "D") return "D";
+  if (x === "A" || y === "A" || x === "C" || y === "C") return "A";
+  return "M";
+}
+
+export function parseGitPorcelainStatus(rawOutput: string | undefined): {
+  changedFiles: string[];
+  changedFileDetails: GitChangedFile[];
+} {
+  if (!rawOutput) {
+    return { changedFiles: [], changedFileDetails: [] };
+  }
+
+  const changedFileDetails: GitChangedFile[] = [];
+  for (const line of rawOutput.split(/\r?\n/)) {
+    if (line.length < 4) continue;
+    const x = line[0];
+    const y = line[1];
+    if (x === "!" && y === "!") continue;
+
+    const rest = line.slice(3);
+    const isRenameOrCopy = x === "R" || y === "R" || x === "C" || y === "C";
+    let path = "";
+    let oldPath: string | undefined;
+
+    if (isRenameOrCopy) {
+      const split = splitRenameArrow(rest);
+      if (split) {
+        oldPath = split.oldPath;
+        path = split.newPath;
+      } else {
+        path = unquotePorcelainPath(rest);
+      }
+    } else {
+      path = unquotePorcelainPath(rest);
+    }
+
+    if (!path) continue;
+    const status = mapPorcelainStatusCode(x, y);
+    const staged = x !== " " && x !== "?";
+    changedFileDetails.push({
+      path,
+      ...(oldPath ? { oldPath } : {}),
+      status,
+      staged,
+    });
+  }
+
+  return {
+    changedFiles: changedFileDetails.map((d) => d.path),
+    changedFileDetails,
+  };
+}
+
 export async function inspectGitWorkspace(cwd: string): Promise<GitWorkspaceSnapshot> {
   const [branch, headCommit, statusOutput, diffStat, rawDiff] = await Promise.all([
     runGit(cwd, ["branch", "--show-current"]),
     runGit(cwd, ["rev-parse", "--short", "HEAD"]),
-    runGit(cwd, ["status", "--short"]),
-    runGit(cwd, ["diff", "--stat"]),
-    runGit(cwd, ["diff", "--no-color"]),
+    runGitRaw(cwd, ["-c", "core.quotepath=false", "status", "--porcelain=v1"]),
+    runGit(cwd, ["-c", "core.quotepath=false", "diff", "--stat"]),
+    runGit(cwd, ["-c", "core.quotepath=false", "diff", "--no-color"]),
   ]);
 
-  const changedFiles = statusOutput
-    ? statusOutput
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map((line) => line.slice(2).trim())
-    : [];
+  const { changedFiles, changedFileDetails } = parseGitPorcelainStatus(statusOutput);
 
   return {
     repoPath: cwd,
     branch: branch || undefined,
     headCommit: headCommit || undefined,
     changedFiles,
+    changedFileDetails,
     diffStat: diffStat || undefined,
     diffPreview: rawDiff ? rawDiff.slice(0, 10000) : undefined,
   };
@@ -150,25 +262,37 @@ function formatShortTime(iso?: string): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function clipBlock(text: string, maxChars: number): string {
+function clipBlock(text: string, maxChars: number, isZh = true): string {
   const clean = text.trim();
   if (clean.length <= maxChars) return clean;
-  return `${clean.slice(0, maxChars)}\n\n…（本段过长已截断，原文共 ${clean.length} 字符）`;
+  const suffix = isZh
+    ? `…（本段过长已截断，原文共 ${clean.length} 字符）`
+    : `…(segment truncated at ${maxChars} chars; original ${clean.length} chars)`;
+  return `${clean.slice(0, maxChars)}\n\n${suffix}`;
+}
+
+function condenseIndexSnippet(text: string, maxLen = 88): string {
+  const single = text.replace(/\s+/g, " ").trim();
+  if (!single) return "";
+  return single.length > maxLen ? `${single.slice(0, maxLen)}…` : single;
 }
 
 /**
  * Exports a clean, denoised Markdown archive of the entire source session
- * (all user prompts + assistant conclusions + compact tool-count summaries + decisions/steps,
- * stripping noisy raw tool JSON dumps) so a receiving Agent can read it cleanly in one pass.
+ * (all user prompts + assistant conclusions + compact tool-count summaries + top turn index,
+ * never dropping early turns) so a receiving Agent can inspect the index and read all turns cleanly.
  */
 export function exportCleanedSessionHistory(options: {
   task: TaskWorkspace;
   events: UnifiedEvent[];
   handoffsDir: string;
   locale?: HandoffLocale;
+  writeToDisk?: boolean;
+  packetId?: string;
 }): CleanedHistoryExport {
   const { task, handoffsDir } = options;
   const isZh = (options.locale ?? "zh") === "zh";
+  const MAX_SEGMENT_CHARS = 20_000;
 
   // Prefer full uncapped on-disk transcript when available for imported sessions
   let sourceEvents = options.events;
@@ -186,6 +310,104 @@ export function exportCleanedSessionHistory(options: {
     }
   }
 
+  const turnSections: string[] = [];
+  const turnIndexEntries: Array<{
+    turn: number;
+    ts: string;
+    userSummary: string;
+    assistantSummary?: string;
+  }> = [];
+  let turnIndex = 0;
+  let pendingTools: Map<string, number> = new Map();
+
+  const flushToolsBadge = (): string => {
+    if (pendingTools.size === 0) return "";
+    const summary = Array.from(pendingTools.entries())
+      .map(([name, count]) => (count > 1 ? `${name} ×${count}` : name))
+      .join(isZh ? "、" : ", ");
+    pendingTools = new Map();
+    return isZh ? `> 执行工具：${summary}` : `> Tools used: ${summary}`;
+  };
+
+  for (const evt of sourceEvents) {
+    if (evt.type === "tool_call") {
+      pendingTools.set(evt.toolName, (pendingTools.get(evt.toolName) ?? 0) + 1);
+      continue;
+    }
+
+    if (evt.type === "user_message") {
+      const toolNote = flushToolsBadge();
+      if (toolNote) {
+        turnSections.push(toolNote);
+      }
+      const cleanBody = evt.content.replace(/\n*\[用户附带了本地图片[^\]]*\]/g, "").trim();
+      if (!cleanBody && !evt.attachments?.length) continue;
+      turnIndex++;
+      const ts = formatShortTime(evt.timestamp);
+      const secLines: string[] = [
+        isZh
+          ? `### [第 ${turnIndex} 轮] 用户${ts ? ` (${ts})` : ""}`
+          : `### [Turn ${turnIndex}] User${ts ? ` (${ts})` : ""}`,
+      ];
+      if (cleanBody) {
+        secLines.push(clipBlock(cleanBody, MAX_SEGMENT_CHARS, isZh));
+      }
+      if (evt.attachments?.length) {
+        secLines.push(
+          isZh
+            ? `> 附带图片：${evt.attachments.map((a) => `\`${a.filePath}\``).join("、")}`
+            : `> Attached images: ${evt.attachments.map((a) => `\`${a.filePath}\``).join(", ")}`,
+        );
+      }
+      turnSections.push(secLines.join("\n\n"));
+      turnIndexEntries.push({
+        turn: turnIndex,
+        ts,
+        userSummary:
+          condenseIndexSnippet(cleanBody) || (isZh ? "[图片消息]" : "[Image attachment]"),
+      });
+      continue;
+    }
+
+    if (evt.type === "assistant_message" && evt.content.trim()) {
+      const toolNote = flushToolsBadge();
+      const ts = formatShortTime(evt.timestamp);
+      if (turnIndex === 0) {
+        turnIndex = 1;
+        turnIndexEntries.push({
+          turn: 1,
+          ts,
+          userSummary: isZh ? "（导入初始回复）" : "(Initial assistant output)",
+        });
+      }
+      const currentEntry = turnIndexEntries[turnIndexEntries.length - 1];
+      if (currentEntry && !currentEntry.assistantSummary) {
+        currentEntry.assistantSummary = condenseIndexSnippet(evt.content);
+      } else if (currentEntry) {
+        currentEntry.assistantSummary = condenseIndexSnippet(evt.content);
+      }
+      const secLines: string[] = [
+        `#### ${evt.harnessId}${evt.model ? ` (${evt.model})` : ""}${ts ? ` · ${ts}` : ""}`,
+      ];
+      if (toolNote) secLines.push(toolNote);
+      secLines.push(clipBlock(evt.content, MAX_SEGMENT_CHARS, isZh));
+      turnSections.push(secLines.join("\n\n"));
+    }
+  }
+
+  if (turnIndex === 0) {
+    return {
+      filePath: undefined,
+      turnCount: 0,
+      charCount: 0,
+    };
+  }
+
+  const tailTools = flushToolsBadge();
+  if (tailTools) {
+    turnSections.push(tailTools);
+  }
+
   const headerLines: string[] = [
     isZh ? `# 会话完整清洗历史：${task.title}` : `# Cleaned Session History: ${task.title}`,
     "",
@@ -193,6 +415,7 @@ export function exportCleanedSessionHistory(options: {
     `- **${isZh ? "来源 Harness" : "Source Harness"}**: \`${task.activeHarnessId}\``,
     `- **${isZh ? "工作区路径" : "Workspace"}**: \`${task.worktreePath || task.repoPath}\``,
     `- **${isZh ? "分支" : "Branch"}**: \`${task.branch ?? "main"}\``,
+    `- **${isZh ? "总对话轮数" : "Total Turns"}**: ${turnIndex}`,
     `- **${isZh ? "导出时间" : "Exported At"}**: ${new Date().toISOString()}`,
     "",
   ];
@@ -219,98 +442,31 @@ export function exportCleanedSessionHistory(options: {
     );
   }
 
-  headerLines.push(isZh ? "## 对话时间线（已去噪压缩工具输出）" : "## Conversation Timeline (Denoised)", "");
-
-  const turnSections: string[] = [];
-  let turnIndex = 0;
-  let pendingTools: Map<string, number> = new Map();
-
-  const flushToolsBadge = (): string => {
-    if (pendingTools.size === 0) return "";
-    const summary = Array.from(pendingTools.entries())
-      .map(([name, count]) => (count > 1 ? `${name} ×${count}` : name))
-      .join("、");
-    pendingTools = new Map();
-    return isZh ? `> 执行工具：${summary}` : `> Tools used: ${summary}`;
-  };
-
-  for (const evt of sourceEvents) {
-    if (evt.type === "tool_call") {
-      pendingTools.set(evt.toolName, (pendingTools.get(evt.toolName) ?? 0) + 1);
-      continue;
-    }
-
-    if (evt.type === "user_message") {
-      const toolNote = flushToolsBadge();
-      if (toolNote) {
-        turnSections.push(toolNote);
+  headerLines.push(
+    isZh ? `## 轮次摘要索引（共 ${turnIndex} 轮）` : `## Turn Summary Index (${turnIndex} turns)`,
+    ...turnIndexEntries.map((entry) => {
+      if (isZh) {
+        return `- **第 ${entry.turn} 轮**${entry.ts ? ` (${entry.ts})` : ""}：用户「${entry.userSummary}」${entry.assistantSummary ? ` → 回复「${entry.assistantSummary}」` : ""}`;
       }
-      const cleanBody = evt.content.replace(/\n*\[用户附带了本地图片[^\]]*\]/g, "").trim();
-      if (!cleanBody && !evt.attachments?.length) continue;
-      turnIndex++;
-      const ts = formatShortTime(evt.timestamp);
-      const secLines: string[] = [
-        isZh
-          ? `### [第 ${turnIndex} 轮] 用户${ts ? ` (${ts})` : ""}`
-          : `### [Turn ${turnIndex}] User${ts ? ` (${ts})` : ""}`,
-      ];
-      if (cleanBody) {
-        secLines.push(clipBlock(cleanBody, 3500));
-      }
-      if (evt.attachments?.length) {
-        secLines.push(
-          isZh
-            ? `> 附带图片：${evt.attachments.map((a) => `\`${a.filePath}\``).join("、")}`
-            : `> Attached images: ${evt.attachments.map((a) => `\`${a.filePath}\``).join(", ")}`,
-        );
-      }
-      turnSections.push(secLines.join("\n\n"));
-      continue;
-    }
+      return `- **Turn ${entry.turn}**${entry.ts ? ` (${entry.ts})` : ""}: User "${entry.userSummary}"${entry.assistantSummary ? ` → Reply "${entry.assistantSummary}"` : ""}`;
+    }),
+    "",
+    isZh ? "## 对话时间线（已去噪压缩工具输出）" : "## Conversation Timeline (Denoised)",
+    "",
+  );
 
-    if (evt.type === "assistant_message" && evt.content.trim()) {
-      const toolNote = flushToolsBadge();
-      const ts = formatShortTime(evt.timestamp);
-      const secLines: string[] = [
-        `#### ${evt.harnessId}${evt.model ? ` (${evt.model})` : ""}${ts ? ` · ${ts}` : ""}`,
-      ];
-      if (toolNote) secLines.push(toolNote);
-      secLines.push(clipBlock(evt.content, 4000));
-      turnSections.push(secLines.join("\n\n"));
-    }
-  }
-
-  const tailTools = flushToolsBadge();
-  if (tailTools) {
-    turnSections.push(tailTools);
-  }
-
-  // Keep total file size within ~72KB so receiving LLMs can read it in a single pass
-  const MAX_TOTAL_CHARS = 72_000;
   const headerText = headerLines.join("\n");
-  let bodyText = turnSections.join("\n\n---\n\n");
-  if (headerText.length + bodyText.length > MAX_TOTAL_CHARS) {
-    const budget = Math.max(12_000, MAX_TOTAL_CHARS - headerText.length);
-    const kept: string[] = [];
-    let used = 0;
-    for (let i = turnSections.length - 1; i >= 0; i--) {
-      const chunk = turnSections[i];
-      if (used + chunk.length + 10 > budget && kept.length > 0) break;
-      kept.unshift(chunk);
-      used += chunk.length + 10;
-    }
-    const omitted = turnSections.length - kept.length;
-    const notice = isZh
-      ? `> （早期 ${omitted} 段对话已自动省略以控制上下文长度，下方为最近 ${kept.length} 段完整记录）`
-      : `> (${omitted} earlier segments omitted for context budget; showing the latest ${kept.length} segments)`;
-    bodyText = `${notice}\n\n${kept.join("\n\n---\n\n")}`;
-  }
-
+  const bodyText = turnSections.join("\n\n---\n\n");
   const finalDoc = `${headerText}${bodyText}\n`;
-  mkdirSync(handoffsDir, { recursive: true });
-  const safeTaskId = task.id.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const filePath = join(handoffsDir, `history_${safeTaskId}.md`);
-  writeFileSync(filePath, finalDoc, "utf-8");
+
+  const rawId = options.packetId?.trim() || task.id;
+  const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const filePath = join(handoffsDir, `history_${safeId}.md`);
+
+  if (options.writeToDisk !== false) {
+    mkdirSync(handoffsDir, { recursive: true });
+    writeFileSync(filePath, finalDoc, "utf-8");
+  }
 
   return {
     filePath,
@@ -411,8 +567,12 @@ function parseStreamSummaryChunk(
           .join("\n");
         if (joined.trim()) state.finalResult = joined.trim();
       }
-    } else if (obj.type === "result" && typeof obj.result === "string" && obj.result.trim()) {
-      state.finalResult = obj.result.trim();
+    } else if (obj.type === "result") {
+      if (obj.is_error === true && typeof obj.result === "string" && obj.result.trim()) {
+        state.error = obj.result.trim();
+      } else if (typeof obj.result === "string" && obj.result.trim()) {
+        state.finalResult = obj.result.trim();
+      }
     }
     return;
   }
@@ -428,6 +588,9 @@ function parseStreamSummaryChunk(
       if (item.type === "agent_message" && typeof item.text === "string" && item.text.trim()) {
         state.finalResult = item.text.trim();
       }
+    } else if (obj.type === "turn.failed" && obj.error && typeof obj.error === "object") {
+      const msg = (obj.error as { message?: unknown }).message;
+      if (typeof msg === "string" && msg.trim()) state.error = msg.trim();
     }
     return;
   }
@@ -448,12 +611,21 @@ function parseStreamSummaryChunk(
         state.error = res.error.trim();
       }
     }
+    return;
+  }
+
+  if (harnessId === "opencode") {
+    if (obj.type === "text") {
+      const part = obj.part as { text?: unknown } | undefined;
+      if (typeof part?.text === "string") state.text += part.text;
+      else if (typeof obj.text === "string") state.text += obj.text;
+    }
   }
 }
 
 /**
- * Invokes the Source Agent (resuming its native session when available) to write a
- * high-fidelity, read-only handoff summary document before transferring/forking to the target agent.
+ * Invokes the Source Agent in traceless read-only mode (`readonly: true, ephemeral: true`)
+ * to write a high-fidelity handoff summary document without mutating workspace or polluting session history.
  */
 export async function generateSourceAgentSummary(options: {
   task: TaskWorkspace;
@@ -465,9 +637,20 @@ export async function generateSourceAgentSummary(options: {
   registry: HarnessRegistry;
   store: StateStore;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<SourceSummaryResult> {
   const startedAt = Date.now();
   const { task, sourceHarnessId, registry, store } = options;
+
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      durationMs: Date.now() - startedAt,
+      usedNativeSession: false,
+      error: options.locale === "en" ? "Summary generation aborted." : "已取消生成交接总结。",
+      suggestTargetDigest: true,
+    };
+  }
 
   const adapter = registry.get(sourceHarnessId);
   if (!adapter) {
@@ -508,7 +691,13 @@ export async function generateSourceAgentSummary(options: {
   const nativeSessionId =
     task.harnessSessions?.[sourceHarnessId] ??
     (task.importedFrom?.harnessId === sourceHarnessId ? task.importedFrom.externalId : undefined);
-  const usedNativeSession = Boolean(nativeSessionId);
+  // Only resume native sessions on adapters that support traceless/ephemeral resume
+  // (--no-session-persistence on Claude Code, --ephemeral on Codex). For agy, run single-shot
+  // read-only against the cleaned history file so the user's real transcript.jsonl is never polluted!
+  const supportsTracelessResume = sourceHarnessId === "claude-code" || sourceHarnessId === "codex";
+  const effectiveSessionId = supportsTracelessResume ? nativeSessionId : undefined;
+  const usedNativeSession = Boolean(effectiveSessionId);
+
   const prompt = buildSourceSummaryPrompt({
     task,
     toHarnessId: options.toHarnessId,
@@ -519,17 +708,28 @@ export async function generateSourceAgentSummary(options: {
   });
 
   const cwd = task.worktreePath || task.repoPath;
-  const additionalDirs =
-    !usedNativeSession && options.historyFilePath ? [dirname(options.historyFilePath)] : undefined;
+  const additionalDirs = options.historyFilePath ? [dirname(options.historyFilePath)] : undefined;
 
   const plan = await adapter.buildLaunchPlan({
     cwd,
     prompt,
     model: store.getHarnessModel(sourceHarnessId),
     transport: "stream-json",
-    sessionId: nativeSessionId,
+    sessionId: effectiveSessionId,
     additionalDirs,
+    readonly: true,
+    ephemeral: true,
   });
+
+  if (options.signal?.aborted) {
+    return {
+      ok: false,
+      durationMs: Date.now() - startedAt,
+      usedNativeSession,
+      error: options.locale === "en" ? "Summary generation aborted." : "已取消生成交接总结。",
+      suggestTargetDigest: true,
+    };
+  }
 
   const commandPath =
     detection.binaryPath && detection.binaryName === plan.command
@@ -552,20 +752,59 @@ export async function generateSourceAgentSummary(options: {
     let stdoutRemainder = "";
     let stderrBuf = "";
     let settled = false;
+    let killEscalationTimer: NodeJS.Timeout | undefined;
 
-    const finish = (result: SourceSummaryResult) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(result);
-    };
-
-    const timer = setTimeout(() => {
+    const terminateSummaryChild = () => {
+      if (proc.exitCode !== null || proc.signalCode !== null) return;
       try {
         proc.kill("SIGTERM");
       } catch {
         // ignore
       }
+      if (!killEscalationTimer) {
+        killEscalationTimer = setTimeout(() => {
+          killEscalationTimer = undefined;
+          if (proc.exitCode === null && proc.signalCode === null) {
+            try {
+              proc.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }, 1500);
+        killEscalationTimer.unref?.();
+      }
+    };
+
+    const onAbort = () => {
+      terminateSummaryChild();
+      finish({
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        usedNativeSession,
+        error: options.locale === "en" ? "Summary generation aborted." : "已取消生成交接总结。",
+        suggestTargetDigest: true,
+      });
+    };
+
+    const finish = (result: SourceSummaryResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+        return;
+      }
+      options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      terminateSummaryChild();
       finish({
         ok: false,
         durationMs: Date.now() - startedAt,
@@ -574,6 +813,7 @@ export async function generateSourceAgentSummary(options: {
         suggestTargetDigest: true,
       });
     }, timeoutMs);
+    timer.unref?.();
 
     proc.stdout?.on("data", (buf: Buffer) => {
       stdoutRemainder += buf.toString("utf-8");
@@ -588,9 +828,16 @@ export async function generateSourceAgentSummary(options: {
 
     proc.stderr?.on("data", (buf: Buffer) => {
       stderrBuf += buf.toString("utf-8");
+      if (stderrBuf.length > 16 * 1024) {
+        stderrBuf = stderrBuf.slice(-16 * 1024);
+      }
     });
 
     proc.on("error", (err) => {
+      if (killEscalationTimer) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = undefined;
+      }
       finish({
         ok: false,
         durationMs: Date.now() - startedAt,
@@ -601,6 +848,10 @@ export async function generateSourceAgentSummary(options: {
     });
 
     proc.on("close", (code) => {
+      if (killEscalationTimer) {
+        clearTimeout(killEscalationTimer);
+        killEscalationTimer = undefined;
+      }
       if (stdoutRemainder.trim()) {
         parseStreamSummaryChunk(sourceHarnessId, stdoutRemainder.trim(), parsedState);
       }
@@ -641,7 +892,7 @@ export async function buildHandoffPacket(
 
   const packet: HandoffPacket = {
     schemaVersion: HANDOFF_SCHEMA_VERSION,
-    id: `ho_${randomUUID().slice(0, 8)}`,
+    id: input.packetId ?? `ho_${randomUUID().slice(0, 8)}`,
     createdAt: new Date().toISOString(),
     strategy: input.strategy,
     historyFilePath: input.historyFilePath,

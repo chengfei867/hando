@@ -18,9 +18,7 @@ import VerticalAlignBottomRoundedIcon from "@mui/icons-material/VerticalAlignBot
 import CleaningServicesRoundedIcon from "@mui/icons-material/CleaningServicesRounded";
 import TextIncreaseRoundedIcon from "@mui/icons-material/TextIncreaseRounded";
 import TextDecreaseRoundedIcon from "@mui/icons-material/TextDecreaseRounded";
-import OpenInFullRoundedIcon from "@mui/icons-material/OpenInFullRounded";
-import CloseFullscreenRoundedIcon from "@mui/icons-material/CloseFullscreenRounded";
-import WidthWideRoundedIcon from "@mui/icons-material/WidthWideRounded";
+import PowerSettingsNewRoundedIcon from "@mui/icons-material/PowerSettingsNewRounded";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -35,7 +33,7 @@ interface TerminalPaneProps {
   activeHarnessId: HarnessId;
   harnesses: HarnessDetectionResult[];
   stageSize: StageSizeMode;
-  onChangeStageSize: (next: StageSizeMode) => void;
+  active?: boolean;
   autoLaunchSignal: number;
   sendWs: (msg: WsClientMessage) => void;
   subscribePty: (
@@ -55,7 +53,7 @@ export function TerminalPane({
   activeHarnessId,
   harnesses,
   stageSize,
-  onChangeStageSize,
+  active = true,
   autoLaunchSignal,
   sendWs,
   subscribePty,
@@ -64,6 +62,8 @@ export function TerminalPane({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const isZhRef = useRef(isZh);
+  isZhRef.current = isZh;
   const lastLaunchSignalRef = useRef(autoLaunchSignal);
   const sessionId = `pty_${taskId}`;
 
@@ -71,6 +71,17 @@ export function TerminalPane({
   const [fontSize, setFontSize] = useState<number>(13);
   const [runningLabel, setRunningLabel] = useState<string>("");
   const [connected, setConnected] = useState(false);
+
+  // Defer xterm DOM mount until the terminal tab has been visible at least once for this session,
+  // avoiding 0-dimension xterm initialization inside display:none while staying alive across tab switches.
+  const [mountedSessionId, setMountedSessionId] = useState<string>(active ? sessionId : "");
+  useEffect(() => {
+    if (active || autoLaunchSignal > lastLaunchSignalRef.current) {
+      setMountedSessionId(sessionId);
+    }
+  }, [active, autoLaunchSignal, sessionId]);
+  const shouldInitTerm =
+    active || autoLaunchSignal > lastLaunchSignalRef.current || mountedSessionId === sessionId;
 
   useEffect(() => {
     setSelectedTarget(activeHarnessId);
@@ -80,13 +91,17 @@ export function TerminalPane({
     const term = termRef.current;
     const fit = fitRef.current;
     const el = hostRef.current;
-    if (!term || !fit || !el || !el.isConnected || el.offsetWidth < 40 || el.offsetHeight < 40) {
+    if (!term || !fit || !el || !el.isConnected || el.offsetWidth < 180 || el.offsetHeight < 60) {
       return;
     }
     try {
-      fit.fit();
-      if (term.cols >= 20 && term.rows >= 6) {
-        sendWs({ type: "pty_resize", sessionId, cols: term.cols, rows: term.rows });
+      const dims = fit.proposeDimensions();
+      if (dims && dims.cols >= 20 && dims.rows >= 6) {
+        const safeCols = dims.cols > 26 ? dims.cols - 3 : dims.cols;
+        if (term.cols !== safeCols || term.rows !== dims.rows) {
+          term.resize(safeCols, dims.rows);
+        }
+        sendWs({ type: "pty_resize", sessionId, cols: safeCols, rows: dims.rows });
       }
     } catch {
       // ignore transient layout transitions
@@ -94,8 +109,12 @@ export function TerminalPane({
   }, [sendWs, sessionId]);
 
   useEffect(() => {
+    if (!shouldInitTerm) return;
     const el = hostRef.current;
     if (!el) return;
+
+    setConnected(false);
+    setRunningLabel("");
 
     const term = new Terminal({
       cursorBlink: true,
@@ -125,46 +144,65 @@ export function TerminalPane({
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(el);
-    let disposed = false;
-    const initRaf = requestAnimationFrame(() => {
-      if (!disposed && el.isConnected && el.offsetWidth >= 40 && el.offsetHeight >= 40) {
-        try {
-          fitAddon.fit();
-        } catch {
-          // ignore
-        }
-      }
-    });
 
-    term.writeln(
-      isZh
-        ? "\x1b[90m点击上方「启动终端」即可运行 Codex / Claude Code / Antigravity (duagy) / dsh / OpenCode 或本机 Shell。\x1b[0m"
-        : "\x1b[90mClick Launch to open an interactive PTY for any installed harness or local shell.\x1b[0m",
-    );
-    term.writeln(
-      isZh
-        ? "\x1b[90m提示：点击终端右上角「宽屏」或「全屏展开」可获得完整宽阔视野，底部状态栏与长输出不再被遮挡。\x1b[0m"
-        : "\x1b[90mTip: Use Wide or Fullscreen buttons to expand the terminal for full TUI visibility.\x1b[0m",
-    );
+    let disposed = false;
+    let bannerPrinted = false;
+    let ptyActive = false;
+    let settleTimer: number | undefined;
+    let animDoneTimer: number | undefined;
+    let rafId = 0;
+
+    const fitAndMaybePrintBanner = () => {
+      if (disposed || !el.isConnected || el.offsetWidth < 220 || el.offsetHeight < 60) {
+        return;
+      }
+      try {
+        const dims = fitAddon.proposeDimensions();
+        if (dims && dims.cols >= 20 && dims.rows >= 6) {
+          const safeCols = dims.cols > 26 ? dims.cols - 3 : dims.cols;
+          if (term.cols !== safeCols || term.rows !== dims.rows) {
+            term.resize(safeCols, dims.rows);
+          }
+          sendWs({ type: "pty_resize", sessionId, cols: safeCols, rows: dims.rows });
+        }
+      } catch {
+        // ignore
+      }
+
+      if (!bannerPrinted && !ptyActive && term.cols >= 36) {
+        bannerPrinted = true;
+        term.writeln(
+          isZhRef.current
+            ? "\x1b[90m点击上方「启动终端」即可运行 Codex CLI / Claude Code / Antigravity / DeepSeek Harness / OpenCode 或本机 Shell。\x1b[0m"
+            : "\x1b[90mClick Launch above to run Codex CLI / Claude Code / Antigravity / DeepSeek Harness / OpenCode or a local shell.\x1b[0m",
+        );
+        term.writeln(
+          isZhRef.current
+            ? "\x1b[90m提示：点击右上角舞台标签栏的「宽屏」或「全屏展开」可获得完整宽阔视野，底部状态栏与长输出不再被遮挡。\x1b[0m"
+            : "\x1b[90mTip: Use the Wide or Fullscreen buttons in the stage header for full TUI visibility.\x1b[0m",
+        );
+      }
+    };
+
+    const scheduleSettledFit = (delayMs = 120) => {
+      if (settleTimer) window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(fitAndMaybePrintBanner);
+      }, delayMs);
+    };
+
+    // Wait for stage expand CSS animation (300ms) or layout width stabilization before initial fit & welcome print
+    scheduleSettledFit(140);
+    animDoneTimer = window.setTimeout(fitAndMaybePrintBanner, 340);
 
     const dataDispose = term.onData((data) => {
       sendWs({ type: "pty_input", sessionId, data });
     });
 
-    let rafId = 0;
     const resizeObserver = new ResizeObserver(() => {
-      cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        if (disposed || !el.isConnected || el.offsetWidth < 40 || el.offsetHeight < 40) return;
-        try {
-          fitAddon.fit();
-          if (term.cols >= 20 && term.rows >= 6) {
-            sendWs({ type: "pty_resize", sessionId, cols: term.cols, rows: term.rows });
-          }
-        } catch {
-          // ignore
-        }
-      });
+      if (disposed || !el.isConnected || el.offsetWidth < 180 || el.offsetHeight < 60) return;
+      scheduleSettledFit(90);
     });
     resizeObserver.observe(el);
 
@@ -174,6 +212,7 @@ export function TerminalPane({
     let openTimer: number | undefined;
     const unsubscribe = subscribePty(sessionId, {
       onOpened: (info) => {
+        ptyActive = true;
         const shortCmd = info.command.split(" ")[0].split("/").pop() ?? info.command;
         setRunningLabel(shortCmd);
         setConnected(true);
@@ -185,51 +224,72 @@ export function TerminalPane({
         }, 80);
       },
       onData: (data) => {
+        ptyActive = true;
         if (!disposed) term.write(data);
       },
       onExit: (code) => {
         setConnected(false);
-        if (!disposed) term.writeln(`\r\n\x1b[90m[进程已结束，退出码 ${code ?? 0}]\x1b[0m`);
+        setRunningLabel("");
+        if (!disposed) {
+          const exitText = isZhRef.current
+            ? `[进程已结束，退出码 ${code ?? 0}]`
+            : `[Process exited with code ${code ?? 0}]`;
+          term.writeln(`\r\n\x1b[90m${exitText}\x1b[0m`);
+        }
       },
     });
 
     return () => {
       disposed = true;
-      cancelAnimationFrame(initRaf);
       cancelAnimationFrame(rafId);
+      if (settleTimer) window.clearTimeout(settleTimer);
+      if (animDoneTimer) window.clearTimeout(animDoneTimer);
       if (openTimer) window.clearTimeout(openTimer);
       unsubscribe();
       resizeObserver.disconnect();
       dataDispose.dispose();
-      term.dispose();
+      try {
+        term.dispose();
+      } catch {
+        // Guard against xterm viewport disposal race
+      }
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [sessionId, sendWs, subscribePty, isZh, refitAndSync]);
+  }, [shouldInitTerm, sessionId, sendWs, subscribePty, refitAndSync]);
 
-  // Refit smoothly whenever stageSize or fontSize changes
+  // Refit smoothly whenever tab becomes active, stageSize changes, or fontSize changes
   useEffect(() => {
     const term = termRef.current;
     if (term) {
       term.options.fontSize = fontSize;
     }
-    refitAndSync();
+    if (!active) return;
+    const raf = requestAnimationFrame(refitAndSync);
     const t1 = window.setTimeout(refitAndSync, 160);
-    const t2 = window.setTimeout(refitAndSync, 360);
+    const t2 = window.setTimeout(refitAndSync, 340);
     return () => {
+      cancelAnimationFrame(raf);
       window.clearTimeout(t1);
       window.clearTimeout(t2);
     };
-  }, [stageSize, fontSize, refitAndSync]);
+  }, [active, stageSize, fontSize, refitAndSync]);
 
   const launchTerminal = useCallback(
     (targetOverride?: HarnessId | "shell") => {
       const target = targetOverride ?? selectedTarget;
       const term = termRef.current;
       const fit = fitRef.current;
-      if (term && fit) {
+      const el = hostRef.current;
+      if (term && fit && el && el.offsetWidth >= 180 && el.offsetHeight >= 60) {
         term.clear();
-        fit.fit();
+        try {
+          fit.fit();
+        } catch {
+          // ignore
+        }
+      } else if (term) {
+        term.clear();
       }
       sendWs({
         type: "pty_open",
@@ -237,18 +297,25 @@ export function TerminalPane({
         taskId,
         harnessId: target,
         cwd,
-        cols: term?.cols ?? 110,
-        rows: term?.rows ?? 32,
+        cols: term && term.cols >= 20 ? term.cols : 110,
+        rows: term && term.rows >= 6 ? term.rows : 32,
       });
       term?.focus();
     },
     [selectedTarget, sendWs, sessionId, taskId, cwd],
   );
 
+  const disconnectTerminal = useCallback(() => {
+    sendWs({ type: "pty_close", sessionId });
+    setConnected(false);
+    setRunningLabel("");
+  }, [sendWs, sessionId]);
+
   useEffect(() => {
     if (autoLaunchSignal > lastLaunchSignalRef.current) {
       lastLaunchSignalRef.current = autoLaunchSignal;
-      const timer = window.setTimeout(() => launchTerminal(activeHarnessId), 260);
+      // Wait for stage 300ms width transition to settle before opening PTY so cols are wide
+      const timer = window.setTimeout(() => launchTerminal(activeHarnessId), 330);
       return () => window.clearTimeout(timer);
     }
   }, [autoLaunchSignal, activeHarnessId, launchTerminal]);
@@ -443,46 +510,21 @@ export function TerminalPane({
                 <CleaningServicesRoundedIcon sx={{ fontSize: 14 }} />
               </IconButton>
             </Tooltip>
-            <Tooltip title={stageSize === "wide" ? (isZh ? "恢复标准侧栏" : "Standard width") : isZh ? "宽屏展开" : "Wide view"}>
-              <IconButton
-                size="small"
-                onClick={() => onChangeStageSize(stageSize === "wide" ? "side" : "wide")}
-                sx={{
-                  color: stageSize === "wide" ? "#8AB4F8" : "rgba(230,233,240,0.68)",
-                  p: 0.5,
-                }}
-              >
-                <WidthWideRoundedIcon sx={{ fontSize: 16 }} />
-              </IconButton>
-            </Tooltip>
-            <Tooltip
-              title={
-                stageSize === "fullscreen"
-                  ? isZh
-                    ? "退出全屏 (Esc)"
-                    : "Exit fullscreen (Esc)"
-                  : isZh
-                    ? "全屏展开终端"
-                    : "Expand fullscreen"
-              }
-            >
-              <IconButton
-                size="small"
-                onClick={() =>
-                  onChangeStageSize(stageSize === "fullscreen" ? "side" : "fullscreen")
-                }
-                sx={{
-                  color: stageSize === "fullscreen" ? "#8AB4F8" : "rgba(230,233,240,0.68)",
-                  p: 0.5,
-                }}
-              >
-                {stageSize === "fullscreen" ? (
-                  <CloseFullscreenRoundedIcon sx={{ fontSize: 15 }} />
-                ) : (
-                  <OpenInFullRoundedIcon sx={{ fontSize: 15 }} />
-                )}
-              </IconButton>
-            </Tooltip>
+            {connected && (
+              <Tooltip title={isZh ? "断开终端" : "Disconnect terminal"}>
+                <IconButton
+                  size="small"
+                  onClick={disconnectTerminal}
+                  sx={{
+                    color: "#F28B82",
+                    p: 0.5,
+                    "&:hover": { bgcolor: "rgba(242,139,130,0.14)" },
+                  }}
+                >
+                  <PowerSettingsNewRoundedIcon sx={{ fontSize: 15 }} />
+                </IconButton>
+              </Tooltip>
+            )}
           </Stack>
         </Box>
 

@@ -128,7 +128,8 @@ export function createHandoTheme(mode: PaletteMode) {
       MuiTooltip: {
         defaultProps: {
           arrow: true,
-          enterDelay: 250,
+          disableInteractive: true,
+          enterDelay: 320,
         },
       },
     },

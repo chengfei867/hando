@@ -39,6 +39,7 @@ import DifferenceOutlinedIcon from "@mui/icons-material/DifferenceOutlined";
 import CheckCircleOutlineRoundedIcon from "@mui/icons-material/CheckCircleOutlineRounded";
 import ReportProblemOutlinedIcon from "@mui/icons-material/ReportProblemOutlined";
 import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
+import ArrowDownwardRoundedIcon from "@mui/icons-material/ArrowDownwardRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import ArchitectureRoundedIcon from "@mui/icons-material/ArchitectureRounded";
 import RateReviewOutlinedIcon from "@mui/icons-material/RateReviewOutlined";
@@ -68,8 +69,9 @@ import type {
   WsServerMessage,
 } from "@hando/protocol";
 import { createHandoTheme, HARNESS_ACCENTS } from "./theme.js";
+import { FALLBACK_HARNESS_LABELS, localizeQuotaSnapshot } from "./i18n.js";
 import { AgentWorkspaceTree, type EffectiveTaskStatus } from "./components/AgentWorkspaceTree.js";
-import { BrowserStagePane } from "./components/BrowserStagePane.js";
+import { BrowserStagePane, type BrowserFramePayload } from "./components/BrowserStagePane.js";
 import { ChatComposer, type ComposerMode, type DeliveryMode } from "./components/ChatComposer.js";
 import { ChatTimeline, groupTimelineEvents } from "./components/ChatTimeline.js";
 import { DiffStagePane, type GitSnapshotData } from "./components/DiffStagePane.js";
@@ -91,6 +93,11 @@ type PtyHandlers = {
 const EASE_SILK: [number, number, number, number] = [0.22, 1, 0.36, 1];
 const LAST_SELECTED_TASK_KEY = "hando:lastSelectedTaskId";
 const UNREAD_COMPLETED_KEY = "hando:unreadCompletedTasks";
+const THEME_MODE_KEY = "hando:themeMode";
+const LOCALE_KEY = "hando:locale";
+
+const EMPTY_EVENTS: UnifiedEvent[] = [];
+const EMPTY_QUEUE: QueuedPromptItem[] = [];
 
 function readSavedTaskId(): string {
   try {
@@ -109,6 +116,24 @@ function writeSavedTaskId(taskId: string): void {
     }
   } catch {
     // ignore private browsing / quota errors
+  }
+}
+
+function readSavedThemeMode(): PaletteMode {
+  try {
+    const raw = window.localStorage.getItem(THEME_MODE_KEY);
+    return raw === "dark" || raw === "light" ? raw : "light";
+  } catch {
+    return "light";
+  }
+}
+
+function readSavedLocale(): HandoffLocale {
+  try {
+    const raw = window.localStorage.getItem(LOCALE_KEY);
+    return raw === "en" || raw === "zh" ? raw : "zh";
+  } catch {
+    return "zh";
   }
 }
 
@@ -131,9 +156,98 @@ function writeUnreadCompleted(map: Record<string, boolean>): void {
   }
 }
 
+function shallowEqualRecord<T>(a: Record<string, T>, b: Record<string, T>): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function equalSet<T>(a: Set<T>, b: Set<T>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
+/**
+ * Safely merge server task event snapshots with live client streaming events
+ * so WS reconnect or session imports never overwrite in-flight streaming chunks.
+ */
+function mergeTaskEvents(
+  existing: UnifiedEvent[] | undefined,
+  incoming: UnifiedEvent[] | undefined,
+): UnifiedEvent[] {
+  if (!existing || existing.length === 0) return incoming ?? EMPTY_EVENTS;
+  if (!incoming || incoming.length === 0) return existing;
+
+  const existingById = new Map<string, UnifiedEvent>();
+  for (const evt of existing) {
+    existingById.set(evt.id, evt);
+  }
+
+  const seen = new Set<string>();
+  const merged: UnifiedEvent[] = [];
+
+  for (const inc of incoming) {
+    seen.add(inc.id);
+    const local = existingById.get(inc.id);
+    if (local && local.type === "assistant_message" && inc.type === "assistant_message") {
+      // Preserve whichever has fuller content if a live WS patch raced ahead of HTTP snapshot
+      const preferLocalContent = local.content.length > inc.content.length;
+      const preferLocalThinking = (local.thinking?.length ?? 0) > (inc.thinking?.length ?? 0);
+      if (!preferLocalContent && !preferLocalThinking && local.streaming === inc.streaming) {
+        merged.push(local);
+      } else {
+        merged.push({
+          ...inc,
+          content: preferLocalContent ? local.content : inc.content,
+          thinking: preferLocalThinking ? local.thinking : (inc.thinking ?? local.thinking),
+          streaming: inc.streaming === false ? false : (local.streaming ?? inc.streaming),
+          thinkingStreaming:
+            inc.thinkingStreaming === false
+              ? false
+              : (local.thinkingStreaming ?? inc.thinkingStreaming),
+        });
+      }
+    } else {
+      merged.push(local ?? inc);
+    }
+  }
+
+  for (const local of existing) {
+    if (!seen.has(local.id)) {
+      merged.push(local);
+    }
+  }
+
+  if (merged.length === existing.length && merged.every((item, idx) => item === existing[idx])) {
+    return existing;
+  }
+  return merged;
+}
+
+function mergeAllTaskEvents(
+  prev: Record<string, UnifiedEvent[]>,
+  incomingMap: Record<string, UnifiedEvent[]>,
+  validTaskIds?: Set<string>,
+): Record<string, UnifiedEvent[]> {
+  const next: Record<string, UnifiedEvent[]> = {};
+  const allIds = new Set([...Object.keys(prev), ...Object.keys(incomingMap)]);
+  for (const id of allIds) {
+    if (validTaskIds && !validTaskIds.has(id)) continue;
+    next[id] = mergeTaskEvents(prev[id], incomingMap[id]);
+  }
+  return next;
+}
+
 export function App() {
-  const [locale, setLocale] = useState<HandoffLocale>("zh");
-  const [themeMode, setThemeMode] = useState<PaletteMode>("light");
+  const [locale, setLocale] = useState<HandoffLocale>(() => readSavedLocale());
+  const [themeMode, setThemeMode] = useState<PaletteMode>(() => readSavedThemeMode());
   const isZh = locale === "zh";
   const theme = useMemo(() => createHandoTheme(themeMode), [themeMode]);
 
@@ -165,20 +279,19 @@ export function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string>(() => readSavedTaskId());
   const [workspaceRoot, setWorkspaceRoot] = useState<string>("");
   const [browser, setBrowser] = useState<BrowserStageState | null>(null);
-  const [latestFrame, setLatestFrame] = useState<{
-    data: string;
-    width: number;
-    height: number;
-  } | null>(null);
   const [gitSnapshot, setGitSnapshot] = useState<GitSnapshotData | null>(null);
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
+  const [wsReconnecting, setWsReconnecting] = useState(false);
   const [syncStateByTask, setSyncStateByTask] = useState<
     Record<string, { watching: boolean; syncedAt?: string }>
   >({});
-  const [manualSyncing, setManualSyncing] = useState(false);
+  const [syncingTaskIds, setSyncingTaskIds] = useState<Record<string, boolean>>({});
+  const syncingTaskIdsRef = useRef<Record<string, boolean>>({});
+  syncingTaskIdsRef.current = syncingTaskIds;
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
 
+  const harnessChipRef = useRef<HTMLDivElement | null>(null);
   const [harnessMenuAnchor, setHarnessMenuAnchor] = useState<HTMLElement | null>(null);
 
   const [newTaskOpen, setNewTaskOpen] = useState(false);
@@ -194,15 +307,43 @@ export function App() {
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [expandedNotes, setExpandedNotes] = useState(false);
+  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const ptyListenersRef = useRef<Map<string, PtyHandlers>>(new Map());
+  const latestBrowserFrameRef = useRef<BrowserFramePayload | null>(null);
+  const browserFrameListenersRef = useRef<Set<(frame: BrowserFramePayload | null) => void>>(
+    new Set(),
+  );
+  const gitReqSeqRef = useRef(0);
+
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
-  const chatBottomRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const scrollRafRef = useRef(0);
   const isZhRef = useRef(isZh);
   isZhRef.current = isZh;
+
+  const publishBrowserFrame = useCallback((frame: BrowserFramePayload | null) => {
+    latestBrowserFrameRef.current = frame;
+    for (const listener of browserFrameListenersRef.current) {
+      listener(frame);
+    }
+  }, []);
+
+  const subscribeBrowserFrame = useCallback(
+    (listener: (frame: BrowserFramePayload | null) => void) => {
+      browserFrameListenersRef.current.add(listener);
+      if (latestBrowserFrameRef.current) {
+        listener(latestBrowserFrameRef.current);
+      }
+      return () => {
+        browserFrameListenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
 
   const selectedTask = useMemo(
     () => tasks.find((t) => t.id === selectedTaskId) ?? tasks[0] ?? null,
@@ -210,7 +351,7 @@ export function App() {
   );
 
   const currentEvents = useMemo(
-    () => (selectedTask ? (eventsByTask[selectedTask.id] ?? []) : []),
+    () => (selectedTask ? (eventsByTask[selectedTask.id] ?? EMPTY_EVENTS) : EMPTY_EVENTS),
     [eventsByTask, selectedTask],
   );
 
@@ -232,6 +373,7 @@ export function App() {
           e.type === "user_message" ||
           e.type === "assistant_message" ||
           e.type === "handoff_created" ||
+          e.type === "approval_request" ||
           e.type === "tool_call" ||
           e.type === "plan_steps",
       ),
@@ -245,7 +387,7 @@ export function App() {
   }, [harnesses]);
 
   const getHarnessLabel = useCallback(
-    (id: string) => harnessLabelMap.get(id) ?? id,
+    (id: string) => harnessLabelMap.get(id) ?? FALLBACK_HARNESS_LABELS[id] ?? id,
     [harnessLabelMap],
   );
 
@@ -263,82 +405,111 @@ export function App() {
     };
   }, []);
 
+  // Sequence-guarded Git snapshot loader: stale late responses from another task/repo are discarded
   const loadGitSnapshot = useCallback(async (repoPath?: string) => {
+    const reqSeq = ++gitReqSeqRef.current;
     try {
       const qs = repoPath ? `?path=${encodeURIComponent(repoPath)}` : "";
       const res = await fetch(`/api/workspace/git${qs}`);
-      if (res.ok) {
+      if (res.ok && reqSeq === gitReqSeqRef.current) {
         const data = (await res.json()) as { git: GitSnapshotData };
-        setGitSnapshot(data.git);
+        if (reqSeq === gitReqSeqRef.current) {
+          setGitSnapshot(data.git);
+        }
       }
     } catch {
       // handled globally
     }
   }, []);
 
-  const loadAll = useCallback(
-    async (refreshHarnesses = false) => {
-      setScanningHarnesses(true);
-      try {
-        const [healthRes, hRes, tRes, bRes] = await Promise.all([
-          fetch("/api/health"),
-          fetch(`/api/harnesses${refreshHarnesses ? "?refresh=1" : ""}`),
-          fetch("/api/tasks"),
-          fetch("/api/stage/browser"),
-        ]);
-        if (!healthRes.ok || !hRes.ok || !tRes.ok || !bRes.ok) {
-          throw new Error("Daemon API unavailable");
-        }
-        const healthData = (await healthRes.json()) as { workspaceRoot: string };
-        const hData = (await hRes.json()) as {
-          harnesses: HarnessDetectionResult[];
-          harnessModels?: HarnessModelConfig;
-        };
-        const tData = (await tRes.json()) as {
-          tasks: TaskWorkspace[];
-          eventsByTask?: Record<string, UnifiedEvent[]>;
-          queuedByTask?: Record<string, QueuedPromptItem[]>;
-          forkGroups?: ForkCompareGroup[];
-          harnessModels?: HarnessModelConfig;
-        };
-        const bData = (await bRes.json()) as { browser: BrowserStageState };
-
-        setWorkspaceRoot(healthData.workspaceRoot);
-        setHarnesses(hData.harnesses);
-        setHarnessModels(hData.harnessModels ?? tData.harnessModels ?? {});
-        setTasks(tData.tasks);
-        setEventsByTask(tData.eventsByTask ?? {});
-        setQueuedByTask(tData.queuedByTask ?? {});
-        setForkGroups(tData.forkGroups ?? []);
-        const savedId = readSavedTaskId();
-        setSelectedTaskId((prev) => {
-          const preferred = prev || savedId;
-          if (preferred && tData.tasks.some((t) => t.id === preferred)) {
-            return preferred;
-          }
-          return tData.tasks[0]?.id || "";
-        });
-        setBrowser(bData.browser);
-        setDaemonError(null);
-
-        const activeTask =
-          (savedId ? tData.tasks.find((t) => t.id === savedId) : undefined) ?? tData.tasks[0];
-        if (activeTask) {
-          await loadGitSnapshot(activeTask.worktreePath || activeTask.repoPath);
-        }
-
-        if (refreshHarnesses) {
-          const count = hData.harnesses.filter((h) => h.installed).length;
-          setToast(isZhRef.current ? `已探测到 ${count} 个可用 Harness` : `Detected ${count} harnesses`);
-        }
-      } catch (err) {
-        setDaemonError(err instanceof Error ? err.message : "Daemon offline");
-      } finally {
-        setScanningHarnesses(false);
+  // Dedicated harness/model probe refresh — NEVER touches tasks or overwrites streaming eventsByTask!
+  const refreshHarnessesOnly = useCallback(async () => {
+    setScanningHarnesses(true);
+    try {
+      const res = await fetch("/api/harnesses?refresh=1");
+      if (!res.ok) {
+        throw new Error("Failed to scan harnesses");
       }
-    },
-    [loadGitSnapshot],
-  );
+      const hData = (await res.json()) as {
+        harnesses: HarnessDetectionResult[];
+        harnessModels?: HarnessModelConfig;
+      };
+      setHarnesses(hData.harnesses);
+      if (hData.harnessModels) {
+        setHarnessModels(hData.harnessModels);
+      }
+      setDaemonError(null);
+      const count = hData.harnesses.filter((h) => h.installed).length;
+      setToast(
+        isZhRef.current ? `已探测到 ${count} 个可用 Harness` : `Detected ${count} harnesses`,
+      );
+    } catch {
+      setToast(
+        isZhRef.current
+          ? "重新探测 Harness 失败，请检查守护进程状态"
+          : "Failed to rescan harnesses",
+      );
+    } finally {
+      setScanningHarnesses(false);
+    }
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    setScanningHarnesses(true);
+    try {
+      const [healthRes, hRes, tRes, bRes] = await Promise.all([
+        fetch("/api/health"),
+        fetch("/api/harnesses"),
+        fetch("/api/tasks"),
+        fetch("/api/stage/browser"),
+      ]);
+      if (!healthRes.ok || !hRes.ok || !tRes.ok || !bRes.ok) {
+        throw new Error("Daemon API unavailable");
+      }
+      const healthData = (await healthRes.json()) as { workspaceRoot: string };
+      const hData = (await hRes.json()) as {
+        harnesses: HarnessDetectionResult[];
+        harnessModels?: HarnessModelConfig;
+      };
+      const tData = (await tRes.json()) as {
+        tasks: TaskWorkspace[];
+        eventsByTask?: Record<string, UnifiedEvent[]>;
+        queuedByTask?: Record<string, QueuedPromptItem[]>;
+        forkGroups?: ForkCompareGroup[];
+        harnessModels?: HarnessModelConfig;
+      };
+      const bData = (await bRes.json()) as { browser: BrowserStageState };
+
+      setWorkspaceRoot(healthData.workspaceRoot);
+      setHarnesses(hData.harnesses);
+      setHarnessModels(hData.harnessModels ?? tData.harnessModels ?? {});
+      setTasks(tData.tasks);
+      const validIds = new Set(tData.tasks.map((t) => t.id));
+      setEventsByTask((prev) => mergeAllTaskEvents(prev, tData.eventsByTask ?? {}, validIds));
+      setQueuedByTask(tData.queuedByTask ?? {});
+      setForkGroups(tData.forkGroups ?? []);
+      const savedId = readSavedTaskId();
+      setSelectedTaskId((prev) => {
+        const preferred = prev || savedId;
+        if (preferred && tData.tasks.some((t) => t.id === preferred)) {
+          return preferred;
+        }
+        return tData.tasks[0]?.id || "";
+      });
+      setBrowser(bData.browser);
+      setDaemonError(null);
+
+      const activeTask =
+        (savedId ? tData.tasks.find((t) => t.id === savedId) : undefined) ?? tData.tasks[0];
+      if (activeTask) {
+        await loadGitSnapshot(activeTask.worktreePath || activeTask.repoPath);
+      }
+    } catch (err) {
+      setDaemonError(err instanceof Error ? err.message : "Daemon offline");
+    } finally {
+      setScanningHarnesses(false);
+    }
+  }, [loadGitSnapshot]);
 
   const fetchQuotas = useCallback(async (refresh = false, harnessId?: HarnessId) => {
     if (harnessId) {
@@ -383,53 +554,160 @@ export function App() {
 
   useEffect(() => {
     selectedTaskIdRef.current = selectedTask?.id ?? "";
-    if (selectedTask?.id) {
-      writeSavedTaskId(selectedTask.id);
-    }
+    writeSavedTaskId(selectedTask?.id ?? "");
   }, [selectedTask?.id]);
 
   useEffect(() => {
     writeUnreadCompleted(unreadCompleted);
   }, [unreadCompleted]);
 
+  // Persist themeMode and sync document root attributes
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(THEME_MODE_KEY, themeMode);
+    } catch {
+      // ignore
+    }
+    const bg = themeMode === "dark" ? "#0F1115" : "#F4F6FA";
+    document.documentElement.setAttribute("data-hando-theme", themeMode);
+    document.documentElement.style.backgroundColor = bg;
+    document.documentElement.style.colorScheme = themeMode;
+    if (document.body) {
+      document.body.style.backgroundColor = bg;
+    }
+  }, [themeMode]);
+
+  // Persist locale and sync document.title + html[lang]
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(LOCALE_KEY, locale);
+    } catch {
+      // ignore
+    }
+    document.documentElement.lang = isZh ? "zh-CN" : "en-US";
+    document.title = isZh
+      ? "Hando — 多 Agent 协同与交接工作台"
+      : "Hando — Multi-Agent Orchestration & Handoff Workbench";
+  }, [locale, isZh]);
+
   useEffect(() => {
     if (selectedTask) {
       void loadGitSnapshot(selectedTask.worktreePath || selectedTask.repoPath);
+    } else {
+      gitReqSeqRef.current += 1;
+      setGitSnapshot(null);
     }
   }, [selectedTask?.id, selectedTask?.worktreePath, selectedTask?.repoPath, loadGitSnapshot]);
 
-  // Esc exits fullscreen stage smoothly
+  // Esc exits fullscreen stage ONLY when no Dialog / Menu / Popover / Modal is open
+  const hasOverlayOpen =
+    newTaskOpen ||
+    importOpen ||
+    handoffOpen ||
+    forkOpen ||
+    modelSettingsOpen ||
+    guideOpen ||
+    Boolean(quotaAnchor) ||
+    Boolean(harnessMenuAnchor);
+
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && stageSize === "fullscreen") {
-        setStageSize("side");
-      }
+      if (e.key !== "Escape" || stageSize !== "fullscreen" || e.defaultPrevented) return;
+      if (hasOverlayOpen) return;
+      if (document.querySelector(".MuiModal-root:not([aria-hidden='true'])")) return;
+      setStageSize("side");
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [stageSize]);
+  }, [stageSize, hasOverlayOpen]);
 
-  // WebSocket live event stream
+  // WebSocket live event stream with StrictMode-clean deferred connect, exponential backoff, and reconnect catch-up
   useEffect(() => {
     let closed = false;
+    let hasConnectedOnce = false;
+    let reconnectAttempt = 0;
     let reconnectTimer: number | undefined;
 
     function connect() {
+      if (closed) return;
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (closed) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        const isReconnect = hasConnectedOnce;
+        hasConnectedOnce = true;
+        reconnectAttempt = 0;
+
         setDaemonError(null);
         setWsConnected(true);
-        // Keep harness descriptors fresh after daemon restarts or Vite HMR without requiring Cmd+R
+        setWsReconnecting(false);
+
+        // Keep harness descriptors fresh after daemon restarts or Vite HMR
         void fetch("/api/harnesses")
           .then((r) => (r.ok ? r.json() : null))
-          .then((data: { harnesses?: HarnessDetectionResult[]; harnessModels?: HarnessModelConfig } | null) => {
-            if (data?.harnesses) setHarnesses(data.harnesses);
-            if (data?.harnessModels) setHarnessModels(data.harnessModels);
-          })
+          .then(
+            (
+              data: {
+                harnesses?: HarnessDetectionResult[];
+                harnessModels?: HarnessModelConfig;
+              } | null,
+            ) => {
+              if (closed) return;
+              if (data?.harnesses) setHarnesses(data.harnesses);
+              if (data?.harnessModels) setHarnessModels(data.harnessModels);
+            },
+          )
           .catch(() => {});
+
+        // Compensate missed task updates, streaming completions, and quota updates after a disconnect window
+        if (isReconnect) {
+          void fetch("/api/tasks")
+            .then((r) => (r.ok ? r.json() : null))
+            .then(
+              (
+                tData: {
+                  tasks?: TaskWorkspace[];
+                  eventsByTask?: Record<string, UnifiedEvent[]>;
+                  queuedByTask?: Record<string, QueuedPromptItem[]>;
+                  forkGroups?: ForkCompareGroup[];
+                } | null,
+              ) => {
+                if (closed || !tData?.tasks) return;
+                setTasks(tData.tasks);
+                const validIds = new Set(tData.tasks.map((t) => t.id));
+                if (tData.eventsByTask) {
+                  setEventsByTask((prev) =>
+                    mergeAllTaskEvents(prev, tData.eventsByTask!, validIds),
+                  );
+                }
+                if (tData.queuedByTask) setQueuedByTask(tData.queuedByTask);
+                if (tData.forkGroups) setForkGroups(tData.forkGroups);
+                const currTask = tData.tasks.find((t) => t.id === selectedTaskIdRef.current);
+                if (currTask) {
+                  void loadGitSnapshot(currTask.worktreePath || currTask.repoPath);
+                }
+              },
+            )
+            .catch(() => {});
+
+          void fetch("/api/quotas")
+            .then((r) => (r.ok ? r.json() : null))
+            .then((qData: { quotas?: Record<string, HarnessQuotaSnapshot> } | null) => {
+              if (!closed && qData?.quotas) {
+                setQuotas(qData.quotas);
+              }
+            })
+            .catch(() => {});
+        }
       };
 
       ws.onmessage = (evt) => {
@@ -447,7 +725,7 @@ export function App() {
               ? prev.map((t) => (t.id === msg.task.id ? msg.task : t))
               : [msg.task, ...prev];
           });
-          if (msg.task.status === "completed") {
+          if (msg.task.status === "completed" && msg.task.id === selectedTaskIdRef.current) {
             void loadGitSnapshot(msg.task.worktreePath || msg.task.repoPath);
           }
           return;
@@ -465,7 +743,7 @@ export function App() {
 
         if (msg.type === "task_event") {
           setEventsByTask((prev) => {
-            const list = prev[msg.taskId] ?? [];
+            const list = prev[msg.taskId] ?? EMPTY_EVENTS;
             if (list.some((e) => e.id === msg.event.id)) return prev;
             return { ...prev, [msg.taskId]: [...list, msg.event] };
           });
@@ -488,12 +766,11 @@ export function App() {
 
         if (msg.type === "task_event_patch") {
           setEventsByTask((prev) => {
-            const list = prev[msg.taskId] ?? [];
+            const list = prev[msg.taskId] ?? EMPTY_EVENTS;
             const exists = list.some(
               (e) => e.id === msg.eventId && e.type === "assistant_message",
             );
             if (!exists) {
-              // Resilient upsert: never drop a live streaming reply even if an earlier snapshot raced
               const harnessId =
                 tasksRef.current.find((t) => t.id === msg.taskId)?.activeHarnessId ?? "agy";
               const recovered: UnifiedEvent = {
@@ -535,7 +812,7 @@ export function App() {
         }
 
         if (msg.type === "browser_frame") {
-          setLatestFrame({ data: msg.data, width: msg.width, height: msg.height });
+          publishBrowserFrame({ data: msg.data, width: msg.width, height: msg.height });
           return;
         }
 
@@ -558,21 +835,47 @@ export function App() {
       };
 
       ws.onclose = () => {
+        if (closed) return;
         setWsConnected(false);
-        if (!closed) {
-          reconnectTimer = window.setTimeout(connect, 1800);
+        if (hasConnectedOnce) {
+          setWsReconnecting(true);
         }
+        // Exponential backoff: 1s -> 2s -> 4s -> 8s
+        const delayMs = Math.min(8000, 1000 * 2 ** reconnectAttempt);
+        reconnectAttempt = Math.min(reconnectAttempt + 1, 4);
+        reconnectTimer = window.setTimeout(connect, delayMs);
       };
     }
 
-    connect();
+    // Defer connection via setTimeout(0) so React 19 StrictMode's synchronous mount->unmount
+    // clears initTimer cleanly without ever closing a CONNECTING WebSocket!
+    const initTimer = window.setTimeout(connect, 0);
+
     return () => {
       closed = true;
-      setWsConnected(false);
+      window.clearTimeout(initTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      wsRef.current?.close();
+      const ws = wsRef.current;
+      wsRef.current = null;
+      if (ws) {
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          ws.onopen = () => {
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+          };
+        }
+      }
+      setWsConnected(false);
     };
-  }, [loadGitSnapshot]);
+  }, [loadGitSnapshot, publishBrowserFrame]);
 
   // On-demand live sync: ONLY watch the currently open imported session; never watch unopened sessions
   useEffect(() => {
@@ -605,20 +908,70 @@ export function App() {
     return `${currentEvents.length}:${last.id}:${bodyLen}`;
   }, [currentEvents]);
 
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    shouldAutoScrollRef.current = true;
+    setShowScrollBottomBtn(false);
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+  }, []);
+
   useEffect(() => {
     shouldAutoScrollRef.current = true;
-    chatBottomRef.current?.scrollIntoView({ behavior: "auto" });
+    setShowScrollBottomBtn(false);
+    cancelAnimationFrame(scrollRafRef.current);
+    scrollRafRef.current = requestAnimationFrame(() => {
+      const el = chatScrollRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+    });
   }, [selectedTask?.id]);
 
+  // Jitter-free rAF auto-scroll during 60fps streaming
   useEffect(() => {
-    if (shouldAutoScrollRef.current) {
-      chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
+    if (!shouldAutoScrollRef.current) return;
+    cancelAnimationFrame(scrollRafRef.current);
+    scrollRafRef.current = requestAnimationFrame(() => {
+      const el = chatScrollRef.current;
+      if (el && shouldAutoScrollRef.current) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+        setShowScrollBottomBtn(false);
+      }
+    });
+    return () => cancelAnimationFrame(scrollRafRef.current);
   }, [lastEventSig]);
 
-  useEffect(() => {
-    document.documentElement.lang = isZh ? "zh-CN" : "en";
-  }, [isZh]);
+  const handleChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const prevTop = lastScrollTopRef.current;
+    const currTop = el.scrollTop;
+    lastScrollTopRef.current = currTop;
+
+    const distFromBottom = el.scrollHeight - currTop - el.clientHeight;
+    if (currTop < prevTop - 4 && distFromBottom > 48) {
+      shouldAutoScrollRef.current = false;
+    } else if (distFromBottom < 56) {
+      shouldAutoScrollRef.current = true;
+    }
+
+    const shouldShow = distFromBottom > 220;
+    setShowScrollBottomBtn((prev) => (prev === shouldShow ? prev : shouldShow));
+  }, []);
+
+  const handleChatWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      shouldAutoScrollRef.current = false;
+    }
+  }, []);
 
   async function handleCreateTask(input: {
     title: string;
@@ -631,18 +984,21 @@ export function App() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(input),
     });
-    if (res.ok) {
-      const data = (await res.json()) as { task: TaskWorkspace; events: UnifiedEvent[] };
-      setTasks((prev) => [data.task, ...prev.filter((t) => t.id !== data.task.id)]);
-      setEventsByTask((prev) => ({ ...prev, [data.task.id]: data.events }));
-      setSelectedTaskId(data.task.id);
-      setToast(isZh ? `已创建任务「${data.task.title}」` : `Created "${data.task.title}"`);
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(
+        err.error || (isZh ? "创建会话失败，请重试" : "Failed to create session"),
+      );
     }
+    const data = (await res.json()) as { task: TaskWorkspace; events: UnifiedEvent[] };
+    setTasks((prev) => [data.task, ...prev.filter((t) => t.id !== data.task.id)]);
+    setEventsByTask((prev) => ({ ...prev, [data.task.id]: data.events }));
+    setSelectedTaskId(data.task.id);
+    setToast(isZh ? `已创建任务「${data.task.title}」` : `Created "${data.task.title}"`);
   }
 
   const handleSelectTask = useCallback((id: string) => {
     setSelectedTaskId(id);
-    // Clicking/opening a completed session clears its unread green dot immediately
     setUnreadCompleted((prev) => {
       if (!prev[id]) return prev;
       const next = { ...prev };
@@ -651,52 +1007,124 @@ export function App() {
     });
   }, []);
 
-  const handleBatchDeleteTasks = useCallback(async (taskIds: string[]) => {
-    if (taskIds.length === 0) return;
-    const res = await fetch("/api/tasks/batch-delete", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ taskIds }),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { deletedIds: string[] };
-      const deletedSet = new Set(data.deletedIds);
+  // Unified client state cleanup + explicit PTY shutdown for single & batch session deletions
+  const purgeTasksFromClientState = useCallback(
+    (deletedIds: Iterable<string>) => {
+      const deletedSet = new Set(deletedIds);
+      if (deletedSet.size === 0) return;
+
+      for (const id of deletedSet) {
+        sendWs({ type: "pty_close", sessionId: `pty_${id}` });
+        prevRunningIdsRef.current.delete(id);
+      }
+
       setTasks((prev) => {
         const next = prev.filter((t) => !deletedSet.has(t.id));
         setSelectedTaskId((curr) => (deletedSet.has(curr) ? (next[0]?.id ?? "") : curr));
         return next;
       });
       setEventsByTask((prev) => {
+        let changed = false;
         const next = { ...prev };
-        for (const id of deletedSet) delete next[id];
-        return next;
+        for (const id of deletedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setQueuedByTask((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of deletedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setSyncStateByTask((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of deletedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
       });
       setUnreadCompleted((prev) => {
+        let changed = false;
         const next = { ...prev };
-        for (const id of deletedSet) delete next[id];
-        return next;
+        for (const id of deletedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
       });
-      setToast(
-        isZhRef.current
-          ? `已清理 ${data.deletedIds.length} 条会话`
-          : `Deleted ${data.deletedIds.length} sessions`,
-      );
-    }
-  }, []);
+      setSyncingTaskIds((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of deletedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    },
+    [sendWs],
+  );
+
+  const handleBatchDeleteTasks = useCallback(
+    async (taskIds: string[]) => {
+      if (taskIds.length === 0) return;
+      const res = await fetch("/api/tasks/batch-delete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ taskIds }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { deletedIds: string[] };
+        purgeTasksFromClientState(data.deletedIds);
+        setToast(
+          isZhRef.current
+            ? `已清理 ${data.deletedIds.length} 条会话`
+            : `Deleted ${data.deletedIds.length} sessions`,
+        );
+      }
+    },
+    [purgeTasksFromClientState],
+  );
 
   const handleRenameTask = useCallback(async (taskId: string, title: string) => {
     const trimmed = title.trim();
     if (!trimmed) return;
+    const prevTitle = tasksRef.current.find((t) => t.id === taskId)?.title;
     setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, title: trimmed } : t)));
-    const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ title: trimmed }),
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: trimmed }),
+      });
+      if (!res.ok) {
+        throw new Error("Rename failed");
+      }
       const data = (await res.json()) as { task: TaskWorkspace };
       setTasks((prev) => prev.map((t) => (t.id === data.task.id ? data.task : t)));
       setToast(isZhRef.current ? "会话标题已更新" : "Session renamed");
+    } catch {
+      if (prevTitle !== undefined) {
+        setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, title: prevTitle } : t)));
+      }
+      setToast(isZhRef.current ? "重命名失败，已恢复原标题" : "Rename failed, reverted");
     }
   }, []);
 
@@ -704,15 +1132,11 @@ export function App() {
     async (taskId: string) => {
       const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, { method: "DELETE" });
       if (res.ok) {
-        setTasks((prev) => {
-          const next = prev.filter((t) => t.id !== taskId);
-          setSelectedTaskId((curr) => (curr === taskId ? (next[0]?.id ?? "") : curr));
-          return next;
-        });
+        purgeTasksFromClientState([taskId]);
         setToast(isZhRef.current ? "任务已删除" : "Task deleted");
       }
     },
-    [],
+    [purgeTasksFromClientState],
   );
 
   const handleNewTaskForWorkspace = useCallback(
@@ -733,8 +1157,8 @@ export function App() {
   }, []);
 
   const handleRefreshHarnesses = useCallback(() => {
-    void loadAll(true);
-  }, [loadAll]);
+    void refreshHarnessesOnly();
+  }, [refreshHarnessesOnly]);
 
   async function handleSwitchHarness(nextHarnessId: HarnessId) {
     setHarnessMenuAnchor(null);
@@ -761,14 +1185,15 @@ export function App() {
       attachments?: ChatAttachment[],
       deliveryMode?: DeliveryMode,
     ) => {
-      if (!selectedTask || (!promptText.trim() && !attachments?.length)) return;
-      const res = await fetch(`/api/tasks/${encodeURIComponent(selectedTask.id)}/run`, {
+      const targetTask = tasksRef.current.find((t) => t.id === selectedTaskIdRef.current);
+      if (!targetTask || (!promptText.trim() && !attachments?.length)) return;
+      const res = await fetch(`/api/tasks/${encodeURIComponent(targetTask.id)}/run`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           prompt: promptText.trim(),
           attachments: attachments?.length ? attachments : undefined,
-          harnessId: selectedTask.activeHarnessId,
+          harnessId: targetTask.activeHarnessId,
           deliveryMode,
         }),
       });
@@ -781,7 +1206,7 @@ export function App() {
           error?: string;
         };
         if (Array.isArray(data.queue)) {
-          setQueuedByTask((prev) => ({ ...prev, [selectedTask.id]: data.queue! }));
+          setQueuedByTask((prev) => ({ ...prev, [targetTask.id]: data.queue! }));
         }
         if (data.queued) {
           setToast(
@@ -800,7 +1225,7 @@ export function App() {
         }
       }
     },
-    [selectedTask],
+    [],
   );
 
   const handleComposerSubmit = useCallback(
@@ -810,23 +1235,33 @@ export function App() {
       attachments?: ChatAttachment[],
       deliveryMode?: DeliveryMode,
     ) => {
-      if (!selectedTask || (!text.trim() && !attachments?.length)) return;
+      const targetTask = tasksRef.current.find((t) => t.id === selectedTaskIdRef.current);
+      if (!targetTask || (!text.trim() && !attachments?.length)) return;
       const trimmed = text.trim();
 
       if ((mode === "decision" || mode === "deadEnd") && trimmed) {
+        // Always read latest tasksRef.current and update optimistically so back-to-back entries never drop
+        const prevDecisions = targetTask.decisions;
+        const prevDeadEnds = targetTask.deadEnds;
         const patch =
           mode === "decision"
-            ? { decisions: [...selectedTask.decisions, trimmed] }
-            : { deadEnds: [...selectedTask.deadEnds, trimmed] };
-        const res = await fetch(`/api/tasks/${encodeURIComponent(selectedTask.id)}`, {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(patch),
-        });
-        if (res.ok) {
+            ? { decisions: [...prevDecisions, trimmed] }
+            : { deadEnds: [...prevDeadEnds, trimmed] };
+
+        const optimistic: TaskWorkspace = { ...targetTask, ...patch };
+        tasksRef.current = tasksRef.current.map((t) => (t.id === targetTask.id ? optimistic : t));
+        setTasks(tasksRef.current);
+        setExpandedNotes(true);
+
+        try {
+          const res = await fetch(`/api/tasks/${encodeURIComponent(targetTask.id)}`, {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(patch),
+          });
+          if (!res.ok) throw new Error("Failed to save note");
           const data = (await res.json()) as { task: TaskWorkspace };
           setTasks((prev) => prev.map((t) => (t.id === data.task.id ? data.task : t)));
-          setExpandedNotes(true);
           setToast(
             mode === "decision"
               ? isZhRef.current
@@ -836,63 +1271,114 @@ export function App() {
                 ? "已记入避坑清单（交接时自动打包）"
                 : "Dead end recorded",
           );
+        } catch {
+          setTasks((prev) =>
+            prev.map((t) =>
+              t.id === targetTask.id
+                ? { ...t, decisions: prevDecisions, deadEnds: prevDeadEnds }
+                : t,
+            ),
+          );
+          setToast(isZhRef.current ? "保存记录失败" : "Failed to save note");
         }
         return;
       }
 
       await dispatchPrompt(trimmed, attachments, deliveryMode);
     },
-    [selectedTask, dispatchPrompt],
+    [dispatchPrompt],
   );
 
-  const handleRemoveQueued = useCallback(
-    async (queueId: string) => {
-      if (!selectedTask) return;
-      const res = await fetch(
-        `/api/tasks/${encodeURIComponent(selectedTask.id)}/queue/${encodeURIComponent(queueId)}`,
-        { method: "DELETE" },
-      );
-      if (res.ok) {
-        const data = (await res.json()) as { queue: QueuedPromptItem[] };
-        setQueuedByTask((prev) => ({ ...prev, [selectedTask.id]: data.queue }));
+  const handleRemoveNote = useCallback(
+    async (taskId: string, kind: "decision" | "deadEnd", index: number) => {
+      const targetTask = tasksRef.current.find((t) => t.id === taskId);
+      if (!targetTask) return;
+      const prevDecisions = targetTask.decisions;
+      const prevDeadEnds = targetTask.deadEnds;
+      const patch =
+        kind === "decision"
+          ? { decisions: prevDecisions.filter((_, i) => i !== index) }
+          : { deadEnds: prevDeadEnds.filter((_, i) => i !== index) };
+
+      const optimistic: TaskWorkspace = { ...targetTask, ...patch };
+      tasksRef.current = tasksRef.current.map((t) => (t.id === taskId ? optimistic : t));
+      setTasks(tasksRef.current);
+
+      try {
+        const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(patch),
+        });
+        if (!res.ok) throw new Error("Failed to remove note");
+        const data = (await res.json()) as { task: TaskWorkspace };
+        setTasks((prev) => prev.map((t) => (t.id === data.task.id ? data.task : t)));
+        setToast(
+          kind === "decision"
+            ? isZhRef.current
+              ? "已移除该条决策"
+              : "Decision removed"
+            : isZhRef.current
+              ? "已移除该条避坑记录"
+              : "Dead end removed",
+        );
+      } catch {
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.id === taskId ? { ...t, decisions: prevDecisions, deadEnds: prevDeadEnds } : t,
+          ),
+        );
+        setToast(isZhRef.current ? "移除失败" : "Failed to remove note");
       }
     },
-    [selectedTask],
+    [],
   );
 
-  const handleSendQueuedNow = useCallback(
-    async (queueId: string) => {
-      if (!selectedTask) return;
-      const res = await fetch(
-        `/api/tasks/${encodeURIComponent(selectedTask.id)}/queue/${encodeURIComponent(queueId)}/send-now`,
-        { method: "POST" },
-      );
-      if (res.ok) {
-        const data = (await res.json()) as {
-          interrupted?: boolean;
-          queue: QueuedPromptItem[];
-        };
-        setQueuedByTask((prev) => ({ ...prev, [selectedTask.id]: data.queue }));
-        if (data.interrupted) {
-          setToast(
-            isZhRef.current
-              ? "已打断当前执行，正在立即发送该待发消息…"
-              : "Interrupted current run and sending queued message…",
-          );
-        }
+  const handleRemoveQueued = useCallback(async (queueId: string) => {
+    const taskId = selectedTaskIdRef.current;
+    if (!taskId) return;
+    const res = await fetch(
+      `/api/tasks/${encodeURIComponent(taskId)}/queue/${encodeURIComponent(queueId)}`,
+      { method: "DELETE" },
+    );
+    if (res.ok) {
+      const data = (await res.json()) as { queue: QueuedPromptItem[] };
+      setQueuedByTask((prev) => ({ ...prev, [taskId]: data.queue }));
+    }
+  }, []);
+
+  const handleSendQueuedNow = useCallback(async (queueId: string) => {
+    const taskId = selectedTaskIdRef.current;
+    if (!taskId) return;
+    const res = await fetch(
+      `/api/tasks/${encodeURIComponent(taskId)}/queue/${encodeURIComponent(queueId)}/send-now`,
+      { method: "POST" },
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        interrupted?: boolean;
+        queue: QueuedPromptItem[];
+      };
+      setQueuedByTask((prev) => ({ ...prev, [taskId]: data.queue }));
+      if (data.interrupted) {
+        setToast(
+          isZhRef.current
+            ? "已打断当前执行，正在立即发送该待发消息…"
+            : "Interrupted current run and sending queued message…",
+        );
       }
-    },
-    [selectedTask],
-  );
+    }
+  }, []);
 
   const handleStopRun = useCallback(async () => {
-    if (!selectedTask) return;
-    await fetch(`/api/tasks/${encodeURIComponent(selectedTask.id)}/stop`, { method: "POST" });
-  }, [selectedTask]);
+    const taskId = selectedTaskIdRef.current;
+    if (!taskId) return;
+    await fetch(`/api/tasks/${encodeURIComponent(taskId)}/stop`, { method: "POST" });
+  }, []);
 
   async function handleManualSync(taskId: string) {
-    if (manualSyncing) return;
-    setManualSyncing(true);
+    if (syncingTaskIdsRef.current[taskId]) return;
+    setSyncingTaskIds((prev) => ({ ...prev, [taskId]: true }));
     try {
       const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/sync`, { method: "POST" });
       if (res.ok) {
@@ -926,7 +1412,11 @@ export function App() {
         );
       }
     } finally {
-      setManualSyncing(false);
+      setSyncingTaskIds((prev) => {
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
     }
   }
 
@@ -936,11 +1426,15 @@ export function App() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ harnessModels: nextModels }),
     });
-    if (res.ok) {
-      const data = (await res.json()) as { harnessModels: HarnessModelConfig };
-      setHarnessModels(data.harnessModels);
-      setToast(isZh ? "各 Agent 模型配置已保存" : "Model settings saved");
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(
+        err.error || (isZh ? "保存模型配置失败" : "Failed to save model settings"),
+      );
     }
+    const data = (await res.json()) as { harnessModels: HarnessModelConfig };
+    setHarnessModels(data.harnessModels);
+    setToast(isZh ? "各 Agent 模型配置已保存" : "Model settings saved");
   }
 
   const copyText = useCallback(async (text: string) => {
@@ -975,6 +1469,8 @@ export function App() {
     setQuotaAnchor(anchor);
   }, []);
 
+  // Reference-stabilized maps so 60fps task_event_patch chunks NEVER re-render AgentWorkspaceTree
+  const prevLatestTimestampRef = useRef<Record<string, string>>({});
   const latestTimestampByTask = useMemo<Record<string, string>>(() => {
     const out: Record<string, string> = {};
     for (const task of tasks) {
@@ -982,10 +1478,14 @@ export function App() {
       const lastEvt = evts && evts.length > 0 ? evts[evts.length - 1] : undefined;
       out[task.id] = lastEvt?.timestamp || task.updatedAt || task.createdAt;
     }
+    if (shallowEqualRecord(prevLatestTimestampRef.current, out)) {
+      return prevLatestTimestampRef.current;
+    }
+    prevLatestTimestampRef.current = out;
     return out;
   }, [tasks, eventsByTask]);
 
-  // Compute live running state per task first (spinner when genuinely running in Hando or fresh external CLI)
+  const prevRunningSetRef = useRef<Set<string>>(new Set());
   const runningTaskIds = useMemo<Set<string>>(() => {
     void statusTick;
     const now = Date.now();
@@ -996,7 +1496,7 @@ export function App() {
         continue;
       }
       if (task.status === "failed") continue;
-      const evts = eventsByTask[task.id] ?? [];
+      const evts = eventsByTask[task.id] ?? EMPTY_EVENTS;
       if (evts.length === 0) continue;
 
       let lastUserIdx = -1;
@@ -1011,7 +1511,13 @@ export function App() {
       const lastTailTs = lastTailEvt ? Date.parse(lastTailEvt.timestamp) : NaN;
       const isFreshActivity = Number.isFinite(lastTailTs) && now - lastTailTs < 20_000;
       const hasStreamingEvt = tail.some((e) => e.type === "assistant_message" && e.streaming);
-      const lastPlanEvt = [...tail].reverse().find((e) => e.type === "plan_steps");
+      let lastPlanEvt: UnifiedEvent | undefined;
+      for (let i = tail.length - 1; i >= 0; i--) {
+        if (tail[i].type === "plan_steps") {
+          lastPlanEvt = tail[i];
+          break;
+        }
+      }
       const hasInProgressPlan =
         lastPlanEvt?.type === "plan_steps" &&
         lastPlanEvt.steps.some((s) => s.status === "in_progress");
@@ -1027,11 +1533,14 @@ export function App() {
         set.add(task.id);
       }
     }
+    if (equalSet(prevRunningSetRef.current, set)) {
+      return prevRunningSetRef.current;
+    }
+    prevRunningSetRef.current = set;
     return set;
   }, [tasks, eventsByTask, statusTick]);
 
-  // Light up a green dot ONLY when a running session finishes (transitions running -> completed),
-  // and clear it immediately when the user clicks/opens that session!
+  // Light up a green dot ONLY when a running session finishes (transitions running -> completed)
   useEffect(() => {
     const prevRunning = prevRunningIdsRef.current;
     const newlyFinished: string[] = [];
@@ -1039,7 +1548,6 @@ export function App() {
       if (!runningTaskIds.has(id)) {
         const t = tasks.find((x) => x.id === id);
         if (t && t.status !== "failed") {
-          // Show green dot if user isn't currently looking at this session (or tab was hidden)
           if (id !== selectedTaskIdRef.current || document.hidden) {
             newlyFinished.push(id);
           }
@@ -1057,7 +1565,6 @@ export function App() {
     }
   }, [runningTaskIds, tasks]);
 
-  // Also clear green dot for the currently selected session when the user returns to the browser tab
   useEffect(() => {
     function onVisibilityChange() {
       if (!document.hidden && selectedTaskIdRef.current) {
@@ -1074,6 +1581,7 @@ export function App() {
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   }, []);
 
+  const prevTaskStatusMapRef = useRef<Record<string, EffectiveTaskStatus>>({});
   const taskStatusMap = useMemo<Record<string, EffectiveTaskStatus>>(() => {
     const map: Record<string, EffectiveTaskStatus> = {};
     for (const task of tasks) {
@@ -1087,10 +1595,13 @@ export function App() {
         map[task.id] = "idle";
       }
     }
+    if (shallowEqualRecord(prevTaskStatusMapRef.current, map)) {
+      return prevTaskStatusMapRef.current;
+    }
+    prevTaskStatusMapRef.current = map;
     return map;
   }, [tasks, runningTaskIds, unreadCompleted]);
 
-  // Auto-recheck fresh external CLI running indicators after 21s so they settle cleanly if CLI pauses
   useEffect(() => {
     const hasFreshExternal = tasks.some(
       (t) => t.status !== "running" && runningTaskIds.has(t.id),
@@ -1101,7 +1612,14 @@ export function App() {
   }, [tasks, runningTaskIds]);
 
   const isTaskRunning = selectedTask ? runningTaskIds.has(selectedTask.id) : false;
-  const activeQuota = selectedTask ? quotas[selectedTask.activeHarnessId] : undefined;
+  const activeQuota = useMemo(
+    () =>
+      localizeQuotaSnapshot(
+        selectedTask ? quotas[selectedTask.activeHarnessId] : undefined,
+        isZh,
+      ),
+    [selectedTask, quotas, isZh],
+  );
   const noteCount = (selectedTask?.decisions.length ?? 0) + (selectedTask?.deadEnds.length ?? 0);
   const activeAccent =
     HARNESS_ACCENTS[selectedTask?.activeHarnessId ?? "claude-code"] ?? HARNESS_ACCENTS.custom;
@@ -1132,7 +1650,9 @@ export function App() {
     {
       icon: <TerminalRoundedIcon fontSize="small" />,
       title: isZh ? "在宽屏交互终端运行 Harness" : "Launch wide interactive PTY",
-      desc: isZh ? "原生运行 Claude / Codex / agy / dsh 完整 TUI" : "Run full native TUI with zero bottom clipping",
+      desc: isZh
+        ? "原生运行 Claude Code / Codex CLI / Antigravity / DeepSeek 完整 TUI"
+        : "Run native Claude Code / Codex CLI / Antigravity / DeepSeek TUI",
       onClick: () => {
         setStageOpen(true);
         setStageTab("terminal");
@@ -1163,6 +1683,10 @@ export function App() {
   const computedStageWidth =
     stageSize === "fullscreen" ? "100%" : stageSize === "wide" ? "58%" : "476px";
 
+  const currentQueuedItems = selectedTask
+    ? (queuedByTask[selectedTask.id] ?? EMPTY_QUEUE)
+    : EMPTY_QUEUE;
+
   return (
     <ThemeProvider theme={theme}>
       <CssBaseline />
@@ -1181,14 +1705,14 @@ export function App() {
           color="transparent"
           sx={{ px: 1.5, height: 56, justifyContent: "center" }}
         >
-          <Toolbar disableGutters sx={{ minHeight: 52, gap: 1 }}>
+          <Toolbar disableGutters sx={{ minHeight: 52, gap: 0.85 }}>
             <Tooltip title={sidebarOpen ? (isZh ? "收起左侧栏" : "Collapse sidebar") : isZh ? "展开左侧栏" : "Expand sidebar"}>
               <IconButton onClick={() => setSidebarOpen((v) => !v)} size="small">
                 <MenuRoundedIcon fontSize="small" />
               </IconButton>
             </Tooltip>
 
-            <Stack direction="row" spacing={0.9} alignItems="center" sx={{ mr: 1 }}>
+            <Stack direction="row" spacing={0.85} alignItems="center" sx={{ mr: 0.75, flexShrink: 0 }}>
               <Box
                 sx={{
                   width: 22,
@@ -1207,17 +1731,26 @@ export function App() {
             </Stack>
 
             {selectedTask && (
-              <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0 }}>
+              <Stack
+                direction="row"
+                spacing={0.85}
+                alignItems="center"
+                sx={{ minWidth: 0, overflow: "hidden" }}
+              >
                 <Typography
                   variant="body2"
                   color="text.secondary"
                   noWrap
-                  sx={{ maxWidth: 240, display: { xs: "none", sm: "block" } }}
+                  sx={{
+                    maxWidth: { sm: 120, md: 180, lg: 250 },
+                    display: { xs: "none", sm: "block" },
+                  }}
                 >
                   {selectedTask.title}
                 </Typography>
 
                 <Chip
+                  ref={harnessChipRef}
                   size="small"
                   avatar={
                     <Avatar
@@ -1233,13 +1766,15 @@ export function App() {
                   }
                   label={getHarnessLabel(selectedTask.activeHarnessId)}
                   deleteIcon={<KeyboardArrowDownRoundedIcon />}
-                  onDelete={(e) => setHarnessMenuAnchor(e.currentTarget as HTMLElement)}
-                  onClick={(e) => setHarnessMenuAnchor(e.currentTarget)}
+                  onDelete={() => setHarnessMenuAnchor(harnessChipRef.current)}
+                  onClick={() => setHarnessMenuAnchor(harnessChipRef.current)}
                   variant="outlined"
                   sx={{
                     bgcolor: "background.paper",
                     borderColor: "divider",
                     height: 28,
+                    maxWidth: { xs: 135, md: 175 },
+                    flexShrink: 0,
                   }}
                 />
 
@@ -1267,8 +1802,14 @@ export function App() {
                       bgcolor: "background.paper",
                       borderColor: "divider",
                       height: 28,
+                      maxWidth: { xs: 130, md: 180, lg: 230 },
                       fontFamily: '"JetBrains Mono", monospace',
                       fontSize: 11.5,
+                      "& .MuiChip-label": {
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      },
                     }}
                   />
                 </Tooltip>
@@ -1312,6 +1853,7 @@ export function App() {
                                 ml: "8px !important",
                                 borderRadius: "50%",
                                 bgcolor: `${quotaColor}.main`,
+                                flexShrink: 0,
                               }}
                             />
                           ) : (
@@ -1331,8 +1873,14 @@ export function App() {
                               ? `${quotaColor}.main`
                               : "text.secondary",
                           height: 28,
+                          maxWidth: { xs: 135, md: 185, lg: 235 },
                           fontFamily: '"JetBrains Mono", monospace',
                           fontSize: 11.5,
+                          "& .MuiChip-label": {
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          },
                         }}
                       />
                     </Tooltip>
@@ -1342,6 +1890,7 @@ export function App() {
                 {selectedTask.importedFrom && (() => {
                   const syncInfo = syncStateByTask[selectedTask.id];
                   const isWatching = syncInfo?.watching;
+                  const isSyncingThisTask = Boolean(syncingTaskIds[selectedTask.id]);
                   const lastSyncLabel = syncInfo?.syncedAt
                     ? new Date(syncInfo.syncedAt).toLocaleTimeString([], {
                         hour: "2-digit",
@@ -1372,7 +1921,7 @@ export function App() {
                         clickable
                         onClick={() => void handleManualSync(selectedTask.id)}
                         icon={
-                          manualSyncing ? (
+                          isSyncingThisTask ? (
                             <CircularProgress size={11} sx={{ ml: "6px !important" }} />
                           ) : isWatching === false ? (
                             <SyncRoundedIcon sx={{ fontSize: "14px !important" }} />
@@ -1416,6 +1965,7 @@ export function App() {
                           height: 26,
                           fontSize: 11.5,
                           fontWeight: 500,
+                          flexShrink: 0,
                           borderColor: isWatching
                             ? (t) =>
                                 t.palette.mode === "dark"
@@ -1437,11 +1987,37 @@ export function App() {
               </Stack>
             )}
 
-            <Box sx={{ flex: 1 }} />
+            <Box sx={{ flex: 1, minWidth: 4 }} />
 
-            {daemonError && (
-              <Chip size="small" color="error" label={isZh ? "控制面离线" : "Daemon Offline"} />
-            )}
+            {daemonError ? (
+              <Chip
+                size="small"
+                color="error"
+                label={isZh ? "控制面离线" : "Daemon Offline"}
+                sx={{ flexShrink: 0 }}
+              />
+            ) : wsReconnecting ? (
+              <Chip
+                size="small"
+                variant="outlined"
+                icon={<CircularProgress size={10} color="warning" sx={{ ml: "6px !important" }} />}
+                label={isZh ? "重连中…" : "Reconnecting…"}
+                sx={{
+                  height: 26,
+                  fontSize: 11.5,
+                  flexShrink: 0,
+                  color: "warning.main",
+                  borderColor: (t) =>
+                    t.palette.mode === "dark"
+                      ? "rgba(253, 214, 99, 0.35)"
+                      : "rgba(176, 96, 0, 0.28)",
+                  bgcolor: (t) =>
+                    t.palette.mode === "dark"
+                      ? "rgba(253, 214, 99, 0.08)"
+                      : "rgba(176, 96, 0, 0.05)",
+                }}
+              />
+            ) : null}
 
             <Button
               size="small"
@@ -1450,8 +2026,10 @@ export function App() {
               disabled={!selectedTask}
               onClick={() => setHandoffOpen(true)}
               sx={{
-                px: 1.75,
+                px: 1.65,
                 height: 34,
+                flexShrink: 0,
+                whiteSpace: "nowrap",
                 borderRadius: "999px",
                 borderColor: (t) =>
                   t.palette.mode === "dark" ? "rgba(138,180,248,0.35)" : "rgba(26,115,232,0.28)",
@@ -1470,7 +2048,7 @@ export function App() {
             </Button>
 
             <Tooltip title={isZh ? "分叉对比（双 Agent 并行解题）" : "Fork & Compare"}>
-              <IconButton size="small" onClick={() => setForkOpen(true)}>
+              <IconButton size="small" onClick={() => setForkOpen(true)} sx={{ flexShrink: 0 }}>
                 <CallSplitRoundedIcon fontSize="small" />
               </IconButton>
             </Tooltip>
@@ -1498,8 +2076,10 @@ export function App() {
                   }
                 }}
                 sx={{
-                  px: 1.35,
+                  px: 1.3,
                   height: 32,
+                  flexShrink: 0,
+                  whiteSpace: "nowrap",
                   borderRadius: "999px",
                   fontSize: 12.5,
                   fontWeight: 500,
@@ -1522,7 +2102,7 @@ export function App() {
             </Tooltip>
 
             <Tooltip title={isZh ? "使用指南" : "Quick Guide"}>
-              <IconButton size="small" onClick={() => setGuideOpen(true)}>
+              <IconButton size="small" onClick={() => setGuideOpen(true)} sx={{ flexShrink: 0 }}>
                 <HelpOutlineRoundedIcon fontSize="small" />
               </IconButton>
             </Tooltip>
@@ -1531,7 +2111,7 @@ export function App() {
               size="small"
               color="inherit"
               onClick={() => setLocale((v) => (v === "zh" ? "en" : "zh"))}
-              sx={{ minWidth: 38, px: 0.75, fontSize: 12, color: "text.secondary" }}
+              sx={{ minWidth: 36, px: 0.75, fontSize: 12, color: "text.secondary", flexShrink: 0 }}
             >
               {isZh ? "EN" : "中"}
             </Button>
@@ -1549,6 +2129,7 @@ export function App() {
             >
               <IconButton
                 size="small"
+                sx={{ flexShrink: 0 }}
                 onClick={() => setThemeMode((v) => (v === "light" ? "dark" : "light"))}
               >
                 {themeMode === "light" ? (
@@ -1619,7 +2200,7 @@ export function App() {
             overflow: "hidden",
           }}
         >
-          {/* Left Sidebar Wrapper — stays mounted and smoothly animates width + right margin in lockstep */}
+          {/* Left Sidebar Wrapper */}
           {(() => {
             const showSidebar = sidebarOpen && stageSize !== "fullscreen";
             return (
@@ -1653,7 +2234,6 @@ export function App() {
                       "opacity 200ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1)",
                   }}
                 >
-                  {/* Clean two-action tonal header: New Session + One-Click Import */}
                   <Stack direction="row" spacing={1} sx={{ mb: 1.75 }}>
                     <Button
                       startIcon={<AddRoundedIcon />}
@@ -1741,6 +2321,7 @@ export function App() {
               sx={{
                 flex: 1,
                 minWidth: 0,
+                position: "relative",
                 borderRadius: "18px",
                 display: "flex",
                 flexDirection: "column",
@@ -1778,24 +2359,30 @@ export function App() {
                   <Collapse in={expandedNotes}>
                     <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap sx={{ py: 1 }}>
                       {selectedTask.decisions.map((d, i) => (
-                        <Chip
-                          key={`d-${i}`}
-                          size="small"
-                          color="success"
-                          variant="outlined"
-                          icon={<CheckCircleOutlineRoundedIcon />}
-                          label={d}
-                        />
+                        <Tooltip key={`d-${i}-${d.slice(0, 12)}`} title={d}>
+                          <Chip
+                            size="small"
+                            color="success"
+                            variant="outlined"
+                            icon={<CheckCircleOutlineRoundedIcon />}
+                            label={d}
+                            onDelete={() => void handleRemoveNote(selectedTask.id, "decision", i)}
+                            sx={{ maxWidth: 320 }}
+                          />
+                        </Tooltip>
                       ))}
                       {selectedTask.deadEnds.map((d, i) => (
-                        <Chip
-                          key={`e-${i}`}
-                          size="small"
-                          color="warning"
-                          variant="outlined"
-                          icon={<ReportProblemOutlinedIcon />}
-                          label={d}
-                        />
+                        <Tooltip key={`e-${i}-${d.slice(0, 12)}`} title={d}>
+                          <Chip
+                            size="small"
+                            color="warning"
+                            variant="outlined"
+                            icon={<ReportProblemOutlinedIcon />}
+                            label={d}
+                            onDelete={() => void handleRemoveNote(selectedTask.id, "deadEnd", i)}
+                            sx={{ maxWidth: 320 }}
+                          />
+                        </Tooltip>
                       ))}
                     </Stack>
                   </Collapse>
@@ -1804,182 +2391,234 @@ export function App() {
               )}
 
               {/* Scrollable conversation OR elegant animated Hero Empty State */}
-              <Box
-                ref={chatScrollRef}
-                onScroll={() => {
-                  const el = chatScrollRef.current;
-                  if (!el) return;
-                  shouldAutoScrollRef.current =
-                    el.scrollHeight - el.scrollTop - el.clientHeight < 140;
-                }}
-                sx={{
-                  flex: 1,
-                  minHeight: 0,
-                  overflowY: "auto",
-                  px: { xs: 2.5, md: 4 },
-                  py: 3,
-                  display: "flex",
-                  flexDirection: "column",
-                }}
-              >
-                {!hasConversation ? (
-                  <Box
-                    sx={{
-                      flex: 1,
-                      display: "flex",
-                      flexDirection: "column",
-                      justifyContent: "center",
-                      alignItems: "center",
-                      maxWidth: 680,
-                      width: "100%",
-                      mx: "auto",
-                      py: 2,
-                    }}
-                  >
-                    <motion.div
-                      initial={{ opacity: 0, y: 12 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.42, ease: EASE_SILK }}
-                      style={{ textAlign: "center", marginBottom: 28 }}
+              <Box sx={{ position: "relative", flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+                <Box
+                  ref={chatScrollRef}
+                  onScroll={handleChatScroll}
+                  onWheel={handleChatWheel}
+                  sx={{
+                    flex: 1,
+                    minHeight: 0,
+                    overflowY: "auto",
+                    px: { xs: 2, sm: 3, md: 4 },
+                    py: 3,
+                    display: "flex",
+                    flexDirection: "column",
+                  }}
+                >
+                  {!hasConversation ? (
+                    <Box
+                      sx={{
+                        flex: 1,
+                        display: "flex",
+                        flexDirection: "column",
+                        justifyContent: "center",
+                        alignItems: "center",
+                        maxWidth: 680,
+                        width: "100%",
+                        mx: "auto",
+                        py: 2,
+                      }}
                     >
-                      <Box
-                        sx={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 1,
-                          px: 1.5,
-                          py: 0.5,
-                          mb: 2,
-                          borderRadius: "999px",
-                          bgcolor: (t) =>
-                            t.palette.mode === "dark"
-                              ? "rgba(138,180,248,0.10)"
-                              : "rgba(26,115,232,0.07)",
-                          color: "primary.main",
-                          fontSize: 12,
-                          fontWeight: 600,
-                        }}
+                      <motion.div
+                        initial={{ opacity: 0, y: 12 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{ duration: 0.42, ease: EASE_SILK }}
+                        style={{ textAlign: "center", marginBottom: 28 }}
                       >
                         <Box
                           sx={{
-                            width: 7,
-                            height: 7,
-                            borderRadius: "50%",
-                            bgcolor: activeAccent.bg,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 1,
+                            px: 1.5,
+                            py: 0.5,
+                            mb: 2,
+                            borderRadius: "999px",
+                            bgcolor: (t) =>
+                              t.palette.mode === "dark"
+                                ? "rgba(138,180,248,0.10)"
+                                : "rgba(26,115,232,0.07)",
+                            color: "primary.main",
+                            fontSize: 12,
+                            fontWeight: 600,
                           }}
-                        />
-                        <span>
-                          {selectedTask
-                            ? `${getHarnessLabel(selectedTask.activeHarnessId)} · ${selectedTask.branch ?? "main"}`
-                            : "Hando"}
-                        </span>
-                      </Box>
-
-                      <Typography
-                        variant="h4"
-                        sx={{
-                          fontWeight: 700,
-                          fontSize: { xs: "1.45rem", md: "1.75rem" },
-                          letterSpacing: "-0.025em",
-                          mb: 1,
-                          background: (t) =>
-                            t.palette.mode === "dark"
-                              ? "linear-gradient(120deg, #F4F6FA 10%, #8AB4F8 100%)"
-                              : "linear-gradient(120deg, #1F2329 20%, #1A73E8 100%)",
-                          WebkitBackgroundClip: "text",
-                          WebkitTextFillColor: "transparent",
-                        }}
-                      >
-                        {isZh ? "今天想让哪位 Agent 先上场？" : "Which agent should take the lead?"}
-                      </Typography>
-
-                      <Typography variant="body2" color="text.secondary" sx={{ maxWidth: 480, mx: "auto" }}>
-                        {isZh
-                          ? "统一调度 Codex、Claude Code、Antigravity 与 DeepSeek Harness，随时一键无损交接上下文与共享浏览器现场。"
-                          : "Orchestrate Codex, Claude Code, Antigravity, and DeepSeek Harness with lossless handoffs and a shared browser stage."}
-                      </Typography>
-                    </motion.div>
-
-                    <Box
-                      sx={{
-                        display: "grid",
-                        gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" },
-                        gap: 1.5,
-                        width: "100%",
-                      }}
-                    >
-                      {starterCards.map((card, idx) => (
-                        <motion.div
-                          key={card.title}
-                          initial={{ opacity: 0, y: 14 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          transition={{ duration: 0.36, delay: 0.06 * idx, ease: EASE_SILK }}
-                          whileHover={{ y: -2 }}
-                          whileTap={{ scale: 0.99 }}
                         >
-                          <Paper
-                            variant="outlined"
-                            onClick={card.onClick}
+                          <Box
                             sx={{
-                              p: 2,
-                              height: "100%",
-                              borderRadius: "14px",
-                              cursor: "pointer",
-                              borderColor: "divider",
-                              bgcolor: (t) =>
-                                t.palette.mode === "dark"
-                                  ? "rgba(255,255,255,0.025)"
-                                  : "#FAFBFD",
-                              transition:
-                                "border-color 180ms ease, background-color 180ms ease, box-shadow 180ms ease",
-                              "&:hover": {
-                                borderColor: "primary.main",
-                                bgcolor: "background.paper",
-                                boxShadow: (t) =>
-                                  t.palette.mode === "dark"
-                                    ? "0 8px 24px rgba(0,0,0,0.35)"
-                                    : "0 8px 24px rgba(26,115,232,0.08)",
-                              },
+                              width: 7,
+                              height: 7,
+                              borderRadius: "50%",
+                              bgcolor: selectedTask ? activeAccent.bg : "primary.main",
+                            }}
+                          />
+                          <span>
+                            {selectedTask
+                              ? `${getHarnessLabel(selectedTask.activeHarnessId)} · ${selectedTask.branch ?? "main"}`
+                              : isZh
+                                ? "Hando 工作台就绪"
+                                : "Hando Workbench Ready"}
+                          </span>
+                        </Box>
+
+                        <Typography
+                          variant="h4"
+                          sx={{
+                            fontWeight: 700,
+                            fontSize: { xs: "1.45rem", md: "1.75rem" },
+                            letterSpacing: "-0.025em",
+                            mb: 1,
+                            background: (t) =>
+                              t.palette.mode === "dark"
+                                ? "linear-gradient(120deg, #F4F6FA 10%, #8AB4F8 100%)"
+                                : "linear-gradient(120deg, #1F2329 20%, #1A73E8 100%)",
+                            WebkitBackgroundClip: "text",
+                            WebkitTextFillColor: "transparent",
+                          }}
+                        >
+                          {!selectedTask
+                            ? isZh
+                              ? "创建或导入一个会话开始协作"
+                              : "Start or import a session to begin"
+                            : isZh
+                              ? "今天想让哪位 Agent 先上场？"
+                              : "Which agent should take the lead?"}
+                        </Typography>
+
+                        <Typography variant="body2" color="text.secondary" sx={{ maxWidth: 480, mx: "auto" }}>
+                          {!selectedTask
+                            ? isZh
+                              ? "当前还没有活跃会话。你可以新建一个 Agent 会话，或一键导入本机 Codex CLI、Claude Code、Antigravity 的历史对话。"
+                              : "No active sessions yet. Create a new agent session or import existing local sessions from Codex CLI, Claude Code, and Antigravity."
+                            : isZh
+                              ? "统一调度 Codex CLI、Claude Code、Antigravity 与 DeepSeek Harness，随时一键无损交接上下文与共享浏览器现场。"
+                              : "Orchestrate Codex CLI, Claude Code, Antigravity, and DeepSeek Harness with lossless handoffs and a shared browser stage."}
+                        </Typography>
+                      </motion.div>
+
+                      {!selectedTask ? (
+                        <Stack
+                          direction={{ xs: "column", sm: "row" }}
+                          spacing={1.5}
+                          alignItems="center"
+                          justifyContent="center"
+                        >
+                          <Button
+                            variant="contained"
+                            disableElevation
+                            startIcon={<AddRoundedIcon />}
+                            onClick={() => {
+                              setNewTaskPreset({ repoPath: workspaceRoot });
+                              setNewTaskOpen(true);
+                            }}
+                            sx={{
+                              px: 2.5,
+                              py: 1,
+                              borderRadius: "999px",
+                              fontWeight: 600,
+                              fontSize: 13.5,
                             }}
                           >
-                            <Stack direction="row" spacing={1.25} alignItems="flex-start">
-                              <Box
+                            {isZh ? "+ 新建首个会话" : "+ Create First Session"}
+                          </Button>
+                          <Button
+                            variant="outlined"
+                            startIcon={<CloudDownloadOutlinedIcon />}
+                            onClick={() => setImportOpen(true)}
+                            sx={{
+                              px: 2.25,
+                              py: 1,
+                              borderRadius: "999px",
+                              fontWeight: 600,
+                              fontSize: 13.5,
+                              borderColor: "divider",
+                              bgcolor: "background.paper",
+                            }}
+                          >
+                            {isZh ? "一键导入本机历史会话" : "Import Local Sessions"}
+                          </Button>
+                        </Stack>
+                      ) : (
+                        <Box
+                          sx={{
+                            display: "grid",
+                            gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" },
+                            gap: 1.5,
+                            width: "100%",
+                          }}
+                        >
+                          {starterCards.map((card, idx) => (
+                            <motion.div
+                              key={card.title}
+                              initial={{ opacity: 0, y: 14 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={{ duration: 0.36, delay: 0.06 * idx, ease: EASE_SILK }}
+                              whileHover={{ y: -2 }}
+                              whileTap={{ scale: 0.99 }}
+                            >
+                              <Paper
+                                variant="outlined"
+                                onClick={card.onClick}
                                 sx={{
-                                  width: 34,
-                                  height: 34,
-                                  borderRadius: "10px",
-                                  flexShrink: 0,
-                                  display: "grid",
-                                  placeItems: "center",
+                                  p: 2,
+                                  height: "100%",
+                                  borderRadius: "14px",
+                                  cursor: "pointer",
+                                  borderColor: "divider",
                                   bgcolor: (t) =>
                                     t.palette.mode === "dark"
-                                      ? "rgba(138,180,248,0.12)"
-                                      : "#EAF2FF",
-                                  color: "primary.main",
+                                      ? "rgba(255,255,255,0.025)"
+                                      : "#FAFBFD",
+                                  transition:
+                                    "border-color 180ms ease, background-color 180ms ease, box-shadow 180ms ease",
+                                  "&:hover": {
+                                    borderColor: "primary.main",
+                                    bgcolor: "background.paper",
+                                    boxShadow: (t) =>
+                                      t.palette.mode === "dark"
+                                        ? "0 8px 24px rgba(0,0,0,0.35)"
+                                        : "0 8px 24px rgba(26,115,232,0.08)",
+                                  },
                                 }}
                               >
-                                {card.icon}
-                              </Box>
-                              <Box minWidth={0}>
-                                <Typography variant="subtitle2" fontWeight={600} sx={{ mb: 0.35 }}>
-                                  {card.title}
-                                </Typography>
-                                <Typography
-                                  variant="caption"
-                                  color="text.secondary"
-                                  sx={{ display: "block", lineHeight: 1.5 }}
-                                >
-                                  {card.desc}
-                                </Typography>
-                              </Box>
-                            </Stack>
-                          </Paper>
-                        </motion.div>
-                      ))}
+                                <Stack direction="row" spacing={1.25} alignItems="flex-start">
+                                  <Box
+                                    sx={{
+                                      width: 34,
+                                      height: 34,
+                                      borderRadius: "10px",
+                                      flexShrink: 0,
+                                      display: "grid",
+                                      placeItems: "center",
+                                      bgcolor: (t) =>
+                                        t.palette.mode === "dark"
+                                          ? "rgba(138,180,248,0.12)"
+                                          : "#EAF2FF",
+                                      color: "primary.main",
+                                    }}
+                                  >
+                                    {card.icon}
+                                  </Box>
+                                  <Box minWidth={0}>
+                                    <Typography variant="subtitle2" fontWeight={600} sx={{ mb: 0.35 }}>
+                                      {card.title}
+                                    </Typography>
+                                    <Typography
+                                      variant="caption"
+                                      color="text.secondary"
+                                      sx={{ display: "block", lineHeight: 1.5 }}
+                                    >
+                                      {card.desc}
+                                    </Typography>
+                                  </Box>
+                                </Stack>
+                              </Paper>
+                            </motion.div>
+                          ))}
+                        </Box>
+                      )}
                     </Box>
-                  </Box>
-                ) : (
-                  <>
+                  ) : (
                     <ChatTimeline
                       items={groupedTimeline}
                       isTaskRunning={isTaskRunning}
@@ -1990,19 +2629,100 @@ export function App() {
                       onSelectTask={handleSelectTask}
                       isZh={isZh}
                     />
-                    <div ref={chatBottomRef} />
-                  </>
+                  )}
+                </Box>
+
+                {/* Floating "↓ Scroll to bottom" capsule above ChatComposer when scrolled > 220px up */}
+                {hasConversation && showScrollBottomBtn && (
+                  <Box
+                    sx={{
+                      position: "absolute",
+                      bottom: 10,
+                      left: 0,
+                      right: 0,
+                      px: { xs: 2, sm: 3, md: 4 },
+                      pointerEvents: "none",
+                      zIndex: 5,
+                    }}
+                  >
+                    <Box
+                      sx={{
+                        maxWidth: 800,
+                        mx: "auto",
+                        display: "flex",
+                        justifyContent: "flex-end",
+                      }}
+                    >
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        onClick={() => scrollToBottom(true)}
+                        startIcon={
+                          isTaskRunning ? (
+                            <Box
+                              sx={{
+                                width: 7,
+                                height: 7,
+                                borderRadius: "50%",
+                                bgcolor: "primary.main",
+                                boxShadow: "0 0 0 3px rgba(26,115,232,0.22)",
+                                "@keyframes handoScrollPulse": {
+                                  "0%, 100%": { opacity: 1, transform: "scale(1)" },
+                                  "50%": { opacity: 0.4, transform: "scale(0.82)" },
+                                },
+                                animation: "handoScrollPulse 1.6s ease-in-out infinite",
+                              }}
+                            />
+                          ) : (
+                            <ArrowDownwardRoundedIcon sx={{ fontSize: "14px !important" }} />
+                          )
+                        }
+                        endIcon={
+                          isTaskRunning ? (
+                            <ArrowDownwardRoundedIcon sx={{ fontSize: "14px !important" }} />
+                          ) : undefined
+                        }
+                        sx={{
+                          pointerEvents: "auto",
+                          height: 30,
+                          px: 1.5,
+                          borderRadius: "999px",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          borderColor: "divider",
+                          color: "text.primary",
+                          bgcolor: (t) =>
+                            t.palette.mode === "dark"
+                              ? "rgba(32, 35, 42, 0.92)"
+                              : "rgba(255, 255, 255, 0.94)",
+                          backdropFilter: "blur(10px)",
+                          boxShadow: (t) =>
+                            t.palette.mode === "dark"
+                              ? "0 6px 20px rgba(0,0,0,0.45)"
+                              : "0 4px 16px rgba(15,23,42,0.10)",
+                          "&:hover": {
+                            borderColor: "primary.main",
+                            color: "primary.main",
+                            bgcolor: "background.paper",
+                          },
+                        }}
+                      >
+                        {isZh ? "回到底部" : "Scroll to bottom"}
+                      </Button>
+                    </Box>
+                  </Box>
                 )}
               </Box>
 
-              {/* Isolated Gemini-inspired composer (zero lag on typing, supports image paste/drop & mid-run queue/interrupt) */}
+              {/* Isolated composer with per-session drafts and stable props */}
               <ChatComposer
+                taskId={selectedTask?.id ?? ""}
                 disabled={!selectedTask}
                 isTaskRunning={isTaskRunning}
                 harnessLabel={
                   selectedTask ? getHarnessLabel(selectedTask.activeHarnessId) : "Agent"
                 }
-                queuedItems={selectedTask ? (queuedByTask[selectedTask.id] ?? []) : []}
+                queuedItems={currentQueuedItems}
                 isZh={isZh}
                 onSubmit={handleComposerSubmit}
                 onStopRun={handleStopRun}
@@ -2014,7 +2734,7 @@ export function App() {
             </Paper>
           )}
 
-          {/* Collapsible & Smoothly Expandable Right Stage Card — animated width + margin, zero jump */}
+          {/* Collapsible & Smoothly Expandable Right Stage Card */}
           <Box
             component="section"
             aria-hidden={!stageOpen}
@@ -2056,220 +2776,230 @@ export function App() {
                       : "0 1px 2px rgba(15,23,42,0.03), 0 8px 28px rgba(15,23,42,0.04)",
                 }}
               >
-                  <Box
+                <Box
+                  sx={{
+                    display: "flex",
+                    alignItems: "center",
+                    borderBottom: "1px solid",
+                    borderColor: "divider",
+                    pr: 1,
+                  }}
+                >
+                  <Tabs
+                    value={stageTab}
+                    onChange={(_, v: StageTab) => setStageTab(v)}
                     sx={{
-                      display: "flex",
-                      alignItems: "center",
-                      borderBottom: "1px solid",
-                      borderColor: "divider",
-                      pr: 1,
+                      flex: 1,
+                      minHeight: 46,
+                      "& .MuiTab-root": {
+                        minHeight: 46,
+                        fontSize: 13,
+                        px: 1.5,
+                      },
                     }}
                   >
-                    <Tabs
-                      value={stageTab}
-                      onChange={(_, v: StageTab) => setStageTab(v)}
+                    <Tab
+                      value="browser"
+                      icon={<PublicRoundedIcon sx={{ fontSize: 16 }} />}
+                      iconPosition="start"
+                      label={isZh ? "共享浏览器" : "Browser"}
+                    />
+                    <Tab
+                      value="terminal"
+                      icon={<TerminalRoundedIcon sx={{ fontSize: 16 }} />}
+                      iconPosition="start"
+                      label={isZh ? "交互终端" : "Terminal"}
+                    />
+                    <Tab
+                      value="diff"
+                      icon={<DifferenceOutlinedIcon sx={{ fontSize: 16 }} />}
+                      iconPosition="start"
+                      label={isZh ? "代码变更" : "Diff"}
+                    />
+                  </Tabs>
+
+                  <Stack direction="row" spacing={0.25} alignItems="center">
+                    <Tooltip
+                      title={
+                        stageSize === "wide"
+                          ? isZh
+                            ? "标准宽度"
+                            : "Standard width"
+                          : isZh
+                            ? "宽屏展开"
+                            : "Wide panel"
+                      }
+                    >
+                      <IconButton
+                        size="small"
+                        color={stageSize === "wide" ? "primary" : "default"}
+                        onClick={() =>
+                          handleStageSizeChange(stageSize === "wide" ? "side" : "wide")
+                        }
+                      >
+                        <WidthWideRoundedIcon sx={{ fontSize: 18 }} />
+                      </IconButton>
+                    </Tooltip>
+                    <Tooltip
+                      title={
+                        stageSize === "fullscreen"
+                          ? isZh
+                            ? "退出全屏 (Esc)"
+                            : "Exit fullscreen"
+                          : isZh
+                            ? "全屏展开"
+                            : "Fullscreen"
+                      }
+                    >
+                      <IconButton
+                        size="small"
+                        color={stageSize === "fullscreen" ? "primary" : "default"}
+                        onClick={() =>
+                          handleStageSizeChange(stageSize === "fullscreen" ? "side" : "fullscreen")
+                        }
+                      >
+                        {stageSize === "fullscreen" ? (
+                          <CloseFullscreenRoundedIcon sx={{ fontSize: 17 }} />
+                        ) : (
+                          <OpenInFullRoundedIcon sx={{ fontSize: 17 }} />
+                        )}
+                      </IconButton>
+                    </Tooltip>
+                    <Tooltip title={isZh ? "收起右侧舞台" : "Collapse stage"}>
+                      <IconButton
+                        size="small"
+                        onClick={() => {
+                          setStageSize("side");
+                          setStageOpen(false);
+                        }}
+                      >
+                        <ChevronRightRoundedIcon sx={{ fontSize: 20 }} />
+                      </IconButton>
+                    </Tooltip>
+                  </Stack>
+                </Box>
+
+                <Box sx={{ flex: 1, minHeight: 0, p: 1.75, display: "flex", flexDirection: "column" }}>
+                  {stageTab === "browser" && (
+                    <BrowserStagePane
+                      browser={
+                        browser
+                          ? {
+                              ...browser,
+                              attachedHarnessId:
+                                selectedTask?.activeHarnessId ?? browser.attachedHarnessId,
+                            }
+                          : null
+                      }
+                      subscribeBrowserFrame={subscribeBrowserFrame}
+                      stageSize={stageSize}
+                      sendWs={sendWs}
+                      onStart={async (url) => {
+                        const res = await fetch("/api/stage/browser/start", {
+                          method: "POST",
+                          headers: { "content-type": "application/json" },
+                          body: JSON.stringify({ url }),
+                        });
+                        if (res.ok) {
+                          const data = (await res.json()) as { browser: BrowserStageState };
+                          setBrowser(data.browser);
+                        }
+                      }}
+                      onStop={async () => {
+                        const res = await fetch("/api/stage/browser/stop", { method: "POST" });
+                        if (res.ok) {
+                          const data = (await res.json()) as { browser: BrowserStageState };
+                          setBrowser(data.browser);
+                          publishBrowserFrame(null);
+                        }
+                      }}
+                      onNavigate={async (url) => {
+                        const res = await fetch("/api/stage/browser/navigate", {
+                          method: "POST",
+                          headers: { "content-type": "application/json" },
+                          body: JSON.stringify({ url }),
+                        });
+                        if (res.ok) {
+                          const data = (await res.json()) as { browser: BrowserStageState };
+                          setBrowser(data.browser);
+                        }
+                      }}
+                      onPageAction={async (action) => {
+                        const res = await fetch("/api/stage/browser/action", {
+                          method: "POST",
+                          headers: { "content-type": "application/json" },
+                          body: JSON.stringify({ action }),
+                        });
+                        if (res.ok) {
+                          const data = (await res.json()) as { browser: BrowserStageState };
+                          setBrowser(data.browser);
+                        }
+                      }}
+                      onToggleTakeover={async () => {
+                        if (!browser) return;
+                        const nextMode = browser.takeoverMode === "human" ? "agent" : "human";
+                        const res = await fetch("/api/stage/browser/mode", {
+                          method: "POST",
+                          headers: { "content-type": "application/json" },
+                          body: JSON.stringify({ takeoverMode: nextMode }),
+                        });
+                        if (res.ok) {
+                          const data = (await res.json()) as { browser: BrowserStageState };
+                          setBrowser(data.browser);
+                          setToast(
+                            nextMode === "human"
+                              ? isZh
+                                ? "已进入人工接管模式"
+                                : "Human takeover active"
+                              : isZh
+                                ? "已将共享浏览器交还给 Agent"
+                                : "Handed back to agent",
+                          );
+                        }
+                      }}
+                      onCopy={(text) => void copyText(text)}
+                      getHarnessLabel={getHarnessLabel}
+                      isZh={isZh}
+                    />
+                  )}
+
+                  {/* Keep-alive mounted TerminalPane so switching Stage Tabs preserves live PTY & 5000-line scrollback */}
+                  {selectedTask && (
+                    <Box
                       sx={{
+                        display: stageTab === "terminal" ? "flex" : "none",
+                        flexDirection: "column",
                         flex: 1,
-                        minHeight: 46,
-                        "& .MuiTab-root": {
-                          minHeight: 46,
-                          fontSize: 13,
-                          px: 1.5,
-                        },
+                        minHeight: 0,
                       }}
                     >
-                      <Tab
-                        value="browser"
-                        icon={<PublicRoundedIcon sx={{ fontSize: 16 }} />}
-                        iconPosition="start"
-                        label={isZh ? "共享浏览器" : "Browser"}
-                      />
-                      <Tab
-                        value="terminal"
-                        icon={<TerminalRoundedIcon sx={{ fontSize: 16 }} />}
-                        iconPosition="start"
-                        label={isZh ? "交互终端" : "Terminal"}
-                      />
-                      <Tab
-                        value="diff"
-                        icon={<DifferenceOutlinedIcon sx={{ fontSize: 16 }} />}
-                        iconPosition="start"
-                        label={isZh ? "代码变更" : "Diff"}
-                      />
-                    </Tabs>
-
-                    <Stack direction="row" spacing={0.25} alignItems="center">
-                      <Tooltip
-                        title={
-                          stageSize === "wide"
-                            ? isZh
-                              ? "标准宽度"
-                              : "Standard width"
-                            : isZh
-                              ? "宽屏展开"
-                              : "Wide panel"
-                        }
-                      >
-                        <IconButton
-                          size="small"
-                          color={stageSize === "wide" ? "primary" : "default"}
-                          onClick={() =>
-                            handleStageSizeChange(stageSize === "wide" ? "side" : "wide")
-                          }
-                        >
-                          <WidthWideRoundedIcon sx={{ fontSize: 18 }} />
-                        </IconButton>
-                      </Tooltip>
-                      <Tooltip
-                        title={
-                          stageSize === "fullscreen"
-                            ? isZh
-                              ? "退出全屏 (Esc)"
-                              : "Exit fullscreen"
-                            : isZh
-                              ? "全屏展开"
-                              : "Fullscreen"
-                        }
-                      >
-                        <IconButton
-                          size="small"
-                          color={stageSize === "fullscreen" ? "primary" : "default"}
-                          onClick={() =>
-                            handleStageSizeChange(stageSize === "fullscreen" ? "side" : "fullscreen")
-                          }
-                        >
-                          {stageSize === "fullscreen" ? (
-                            <CloseFullscreenRoundedIcon sx={{ fontSize: 17 }} />
-                          ) : (
-                            <OpenInFullRoundedIcon sx={{ fontSize: 17 }} />
-                          )}
-                        </IconButton>
-                      </Tooltip>
-                      <Tooltip title={isZh ? "收起右侧舞台" : "Collapse stage"}>
-                        <IconButton
-                          size="small"
-                          onClick={() => {
-                            setStageSize("side");
-                            setStageOpen(false);
-                          }}
-                        >
-                          <ChevronRightRoundedIcon sx={{ fontSize: 20 }} />
-                        </IconButton>
-                      </Tooltip>
-                    </Stack>
-                  </Box>
-
-                  <Box sx={{ flex: 1, minHeight: 0, p: 1.75, display: "flex", flexDirection: "column" }}>
-                    {stageTab === "browser" && (
-                      <BrowserStagePane
-                        browser={
-                          browser
-                            ? {
-                                ...browser,
-                                attachedHarnessId:
-                                  selectedTask?.activeHarnessId ?? browser.attachedHarnessId,
-                              }
-                            : null
-                        }
-                        latestFrame={latestFrame}
-                        stageSize={stageSize}
-                        sendWs={sendWs}
-                        onStart={async (url) => {
-                          const res = await fetch("/api/stage/browser/start", {
-                            method: "POST",
-                            headers: { "content-type": "application/json" },
-                            body: JSON.stringify({ url }),
-                          });
-                          if (res.ok) {
-                            const data = (await res.json()) as { browser: BrowserStageState };
-                            setBrowser(data.browser);
-                          }
-                        }}
-                        onStop={async () => {
-                          const res = await fetch("/api/stage/browser/stop", { method: "POST" });
-                          if (res.ok) {
-                            const data = (await res.json()) as { browser: BrowserStageState };
-                            setBrowser(data.browser);
-                            setLatestFrame(null);
-                          }
-                        }}
-                        onNavigate={async (url) => {
-                          const res = await fetch("/api/stage/browser/navigate", {
-                            method: "POST",
-                            headers: { "content-type": "application/json" },
-                            body: JSON.stringify({ url }),
-                          });
-                          if (res.ok) {
-                            const data = (await res.json()) as { browser: BrowserStageState };
-                            setBrowser(data.browser);
-                          }
-                        }}
-                        onPageAction={async (action) => {
-                          const res = await fetch("/api/stage/browser/action", {
-                            method: "POST",
-                            headers: { "content-type": "application/json" },
-                            body: JSON.stringify({ action }),
-                          });
-                          if (res.ok) {
-                            const data = (await res.json()) as { browser: BrowserStageState };
-                            setBrowser(data.browser);
-                          }
-                        }}
-                        onToggleTakeover={async () => {
-                          if (!browser) return;
-                          const nextMode = browser.takeoverMode === "human" ? "agent" : "human";
-                          const res = await fetch("/api/stage/browser/mode", {
-                            method: "POST",
-                            headers: { "content-type": "application/json" },
-                            body: JSON.stringify({ takeoverMode: nextMode }),
-                          });
-                          if (res.ok) {
-                            const data = (await res.json()) as { browser: BrowserStageState };
-                            setBrowser(data.browser);
-                            setToast(
-                              nextMode === "human"
-                                ? isZh
-                                  ? "已进入人工接管模式"
-                                  : "Human takeover active"
-                                : isZh
-                                  ? "已将共享浏览器交还给 Agent"
-                                  : "Handed back to agent",
-                            );
-                          }
-                        }}
-                        onCopy={(text) => void copyText(text)}
-                        getHarnessLabel={getHarnessLabel}
-                        isZh={isZh}
-                      />
-                    )}
-
-                    {stageTab === "terminal" && selectedTask && (
                       <TerminalPane
                         taskId={selectedTask.id}
                         cwd={selectedTask.worktreePath || selectedTask.repoPath}
                         activeHarnessId={selectedTask.activeHarnessId}
                         harnesses={harnesses}
                         stageSize={stageSize}
-                        onChangeStageSize={handleStageSizeChange}
+                        active={stageOpen && stageTab === "terminal"}
                         autoLaunchSignal={terminalAutoLaunchSignal}
                         sendWs={sendWs}
                         subscribePty={subscribePty}
                         isZh={isZh}
                       />
-                    )}
+                    </Box>
+                  )}
 
-                    {stageTab === "diff" && (
-                      <DiffStagePane
-                        git={gitSnapshot}
-                        worktreePath={selectedTask?.worktreePath}
-                        onRefresh={() =>
-                          void loadGitSnapshot(selectedTask?.worktreePath || selectedTask?.repoPath)
-                        }
-                        isZh={isZh}
-                      />
-                    )}
-                  </Box>
-                </Paper>
+                  {stageTab === "diff" && (
+                    <DiffStagePane
+                      git={gitSnapshot}
+                      worktreePath={selectedTask?.worktreePath}
+                      onRefresh={() =>
+                        void loadGitSnapshot(selectedTask?.worktreePath || selectedTask?.repoPath)
+                      }
+                      isZh={isZh}
+                    />
+                  )}
+                </Box>
+              </Paper>
             )}
           </Box>
         </Box>
@@ -2296,12 +3026,11 @@ export function App() {
                 const deduped = newTasks.filter((t) => !existingIds.has(t.id));
                 return [...deduped, ...prev];
               });
-              setEventsByTask((prev) => ({ ...prev, ...newEvents }));
+              setEventsByTask((prev) => mergeAllTaskEvents(prev, newEvents));
               setSelectedTaskId(newTasks[0].id);
             }
-            // Point 4: Immediately refresh full task list and auto-expand all agents & workspaces
             setExpandAllSignal((v) => v + 1);
-            void loadAll(false);
+            void loadAll();
             setToast(
               isZh
                 ? `已导入 ${importedCount} 条历史 Session${skippedCount > 0 ? `（跳过 ${skippedCount} 条已存在）` : ""}`
@@ -2322,18 +3051,10 @@ export function App() {
             if (mode === "fork" && targetTask) {
               setTasks((prev) => [targetTask, ...prev.filter((t) => t.id !== targetTask.id)]);
               if (targetEvents) {
-                setEventsByTask((prev) => {
-                  const existing = prev[targetTask.id] ?? [];
-                  const merged = [...targetEvents];
-                  const seen = new Set(merged.map((e) => e.id));
-                  for (const evt of existing) {
-                    if (!seen.has(evt.id)) {
-                      seen.add(evt.id);
-                      merged.push(evt);
-                    }
-                  }
-                  return { ...prev, [targetTask.id]: merged };
-                });
+                setEventsByTask((prev) => ({
+                  ...prev,
+                  [targetTask.id]: mergeTaskEvents(prev[targetTask.id], targetEvents),
+                }));
               }
               setSelectedTaskId(targetTask.id);
             }
@@ -2393,7 +3114,7 @@ export function App() {
           harnesses={harnesses}
           harnessModels={harnessModels}
           refreshing={scanningHarnesses}
-          onRefreshModels={() => void loadAll(true)}
+          onRefreshModels={handleRefreshHarnesses}
           onClose={() => setModelSettingsOpen(false)}
           onSave={handleSaveModels}
           isZh={isZh}
@@ -2416,10 +3137,49 @@ export function App() {
         <Snackbar
           open={Boolean(toast)}
           autoHideDuration={2600}
-          onClose={() => setToast(null)}
-          message={toast}
-          anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
-        />
+          onClose={(_, reason) => {
+            if (reason === "clickaway") return;
+            setToast(null);
+          }}
+          anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
+          sx={{ mb: 1.5, mr: 1.5 }}
+        >
+          <Paper
+            elevation={0}
+            sx={{
+              px: 2,
+              py: 1.1,
+              borderRadius: "12px",
+              border: "1px solid",
+              borderColor: "divider",
+              bgcolor: (t) =>
+                t.palette.mode === "dark" ? "rgba(28, 32, 40, 0.96)" : "rgba(255, 255, 255, 0.96)",
+              color: "text.primary",
+              backdropFilter: "blur(12px)",
+              boxShadow: (t) =>
+                t.palette.mode === "dark"
+                  ? "0 12px 32px rgba(0, 0, 0, 0.55)"
+                  : "0 10px 28px rgba(15, 23, 42, 0.12)",
+              display: "flex",
+              alignItems: "center",
+              gap: 1,
+              maxWidth: 380,
+            }}
+          >
+            <Box
+              sx={{
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                bgcolor: "primary.main",
+                flexShrink: 0,
+              }}
+            />
+            <Typography variant="body2" sx={{ fontSize: 13, fontWeight: 500 }}>
+              {toast}
+            </Typography>
+          </Paper>
+        </Snackbar>
       </Box>
     </ThemeProvider>
   );

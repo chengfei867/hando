@@ -60,6 +60,7 @@ export interface ForkCompareGroup {
   prompt: string;
   leftTaskId: string;
   rightTaskId: string;
+  winnerTaskId?: string;
   createdAt: string;
 }
 
@@ -85,7 +86,27 @@ export interface QueuedPromptItem {
   attachments?: ChatAttachment[];
   harnessId?: HarnessId;
   model?: string;
+  additionalDirs?: string[];
+  isHandoffPayload?: boolean;
+  handoffPacketId?: string;
   createdAt: string;
+}
+
+export type PromptTemplateCategory = "review" | "architecture" | "debug" | "test" | "handoff" | "custom";
+
+export interface PromptTemplate {
+  id: string;
+  slash: string;
+  title: string;
+  titleEn?: string;
+  description?: string;
+  descriptionEn?: string;
+  content: string;
+  contentEn?: string;
+  category: PromptTemplateCategory;
+  isBuiltin?: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface BaseUnifiedEvent {

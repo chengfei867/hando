@@ -25,6 +25,7 @@ import type {
   HarnessQuotaSnapshot,
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
+import { localizeQuotaSnapshot } from "../i18n.js";
 
 interface QuotaPopoverProps {
   anchorEl: HTMLElement | null;
@@ -134,15 +135,35 @@ export const QuotaPopover = memo(function QuotaPopover({
         direction="row"
         alignItems="center"
         justifyContent="space-between"
+        spacing={1.25}
         sx={{ px: 2.25, py: 1.5, borderBottom: "1px solid", borderColor: "divider" }}
       >
-        <Stack direction="row" spacing={1} alignItems="center">
-          <SpeedRoundedIcon sx={{ fontSize: 18, color: "primary.main" }} />
-          <Box>
-            <Typography variant="subtitle2" fontWeight={700} lineHeight={1.2}>
+        <Stack direction="row" spacing={1.15} alignItems="center" minWidth={0}>
+          <Box
+            sx={{
+              width: 30,
+              height: 30,
+              borderRadius: "9px",
+              display: "grid",
+              placeItems: "center",
+              flexShrink: 0,
+              bgcolor: (t) =>
+                t.palette.mode === "dark" ? "rgba(138,180,248,0.14)" : "#EAF2FF",
+              color: "primary.main",
+            }}
+          >
+            <SpeedRoundedIcon sx={{ fontSize: 17 }} />
+          </Box>
+          <Box sx={{ minWidth: 0 }}>
+            <Typography variant="subtitle2" fontWeight={700} lineHeight={1.25} noWrap>
               {isZh ? "各 Agent 实时剩余额度与用量" : "Live Agent Quotas & Usage"}
             </Typography>
-            <Typography variant="caption" color="text.secondary" fontSize={11}>
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              sx={{ display: "block", fontSize: 11, lineHeight: 1.35 }}
+              noWrap
+            >
               {isZh
                 ? "直连本机 Harness 实时拉取，不虚构配额数字"
                 : "Fetched live from local harnesses with zero mock values"}
@@ -163,6 +184,7 @@ export const QuotaPopover = memo(function QuotaPopover({
           }
           onClick={onRefreshAll}
           sx={{
+            flexShrink: 0,
             borderRadius: "999px",
             px: 1.35,
             height: 28,
@@ -179,7 +201,7 @@ export const QuotaPopover = memo(function QuotaPopover({
         <Stack spacing={1.5}>
           {installedHarnesses.map((h) => {
             const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
-            const snap = quotas[h.id];
+            const snap = localizeQuotaSnapshot(quotas[h.id], isZh);
             const isLoadingOne = refreshingAll || refreshingHarnessId === h.id;
             const checkedTime = snap?.checkedAt
               ? new Date(snap.checkedAt).toLocaleTimeString([], {
@@ -391,11 +413,13 @@ export const QuotaPopover = memo(function QuotaPopover({
                                 bgcolor: "background.paper",
                                 border: "1px solid",
                                 borderColor: "divider",
+                                minWidth: 0,
                               }}
                             >
                               <Typography
                                 variant="caption"
                                 color="text.secondary"
+                                noWrap
                                 sx={{ display: "block", fontSize: 10.5 }}
                               >
                                 {metric.label}

@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -155,39 +155,69 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
     const sevenDaysMs = nowMs - 7 * 24 * 60 * 60 * 1000;
 
     let latestRateLimits: Record<string, unknown> | null = null;
+    let latestRateLimitsTsMs = -1;
     let latestContextUsed = 0;
     let latestContextWindow = 0;
+    let latestContextTsMs = -1;
     let todayTotal = 0;
     let todayOutput = 0;
     let todayCached = 0;
     let weekTotal = 0;
     let weekSessions = 0;
 
+    const LARGE_FILE_THRESHOLD_BYTES = 35 * 1024 * 1024;
+    const TAIL_READ_BYTES = 128 * 1024;
+
     for (const filePath of files) {
       let mtimeMs = 0;
+      let fileSize = 0;
       try {
         const st = statSync(filePath);
         mtimeMs = st.mtimeMs;
-        if (st.size > 35 * 1024 * 1024) continue;
+        fileSize = st.size;
       } catch {
         continue;
       }
       if (mtimeMs < sevenDaysMs && latestRateLimits) continue;
 
-      let raw: string;
+      let raw = "";
+      let isTailSlice = false;
       try {
-        raw = readFileSync(filePath, "utf-8");
+        if (fileSize > LARGE_FILE_THRESHOLD_BYTES) {
+          isTailSlice = true;
+          const readLen = Math.min(fileSize, TAIL_READ_BYTES);
+          const startOffset = Math.max(0, fileSize - readLen);
+          const fd = openSync(filePath, "r");
+          try {
+            const buf = Buffer.allocUnsafe(readLen);
+            const bytesRead = readSync(fd, buf, 0, readLen, startOffset);
+            raw = buf.subarray(0, bytesRead).toString("utf-8");
+          } finally {
+            closeSync(fd);
+          }
+          if (startOffset > 0) {
+            const firstNl = raw.indexOf("\n");
+            raw = firstNl >= 0 ? raw.slice(firstNl + 1) : "";
+          }
+        } else {
+          raw = readFileSync(filePath, "utf-8");
+        }
       } catch {
         continue;
       }
 
       const lines = raw.split(/\r?\n/);
-      // Find the last token_count event in this session (it holds cumulative session total + latest rate_limits)
-      for (let i = lines.length - 1; i >= 0; i--) {
+      let prevTotal: number | null = null;
+      let prevOutput = 0;
+      let prevCached = 0;
+      let hasWeekUsageInFile = false;
+
+      for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         if (!line || !line.includes('"token_count"')) continue;
         try {
           const obj = JSON.parse(line) as {
+            timestamp?: string;
             payload?: {
               type?: string;
               info?: {
@@ -196,43 +226,105 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
                   output_tokens?: number;
                   cached_input_tokens?: number;
                 };
-                last_token_usage?: { total_tokens?: number };
+                last_token_usage?: {
+                  total_tokens?: number;
+                  output_tokens?: number;
+                  cached_input_tokens?: number;
+                };
                 model_context_window?: number;
-              };
+              } | null;
               rate_limits?: Record<string, unknown>;
             };
           };
           if (obj.payload?.type !== "token_count") continue;
 
-          if (!latestRateLimits && obj.payload.rate_limits) {
+          const parsedTs = typeof obj.timestamp === "string" ? Date.parse(obj.timestamp) : NaN;
+          const hasValidTs = Number.isFinite(parsedTs);
+          const orderingTs = hasValidTs ? parsedTs : mtimeMs;
+
+          if (obj.payload.rate_limits) {
             const rl = obj.payload.rate_limits;
-            if (rl.primary || rl.secondary || rl.credits) {
+            if ((rl.primary || rl.secondary || rl.credits) && orderingTs >= latestRateLimitsTsMs) {
               latestRateLimits = rl;
+              latestRateLimitsTsMs = orderingTs;
             }
           }
 
-          const total = Number(obj.payload.info?.total_token_usage?.total_tokens ?? 0);
-          const output = Number(obj.payload.info?.total_token_usage?.output_tokens ?? 0);
-          const cached = Number(obj.payload.info?.total_token_usage?.cached_input_tokens ?? 0);
-
-          if (!latestContextWindow && obj.payload.info?.model_context_window) {
-            latestContextWindow = Number(obj.payload.info.model_context_window);
-            latestContextUsed = Number(obj.payload.info.last_token_usage?.total_tokens ?? 0);
+          const info = obj.payload.info;
+          if (info?.model_context_window && orderingTs >= latestContextTsMs) {
+            latestContextWindow = Number(info.model_context_window);
+            latestContextUsed = Number(info.last_token_usage?.total_tokens ?? 0);
+            latestContextTsMs = orderingTs;
           }
 
-          if (mtimeMs >= sevenDaysMs && total > 0) {
-            weekTotal += total;
-            weekSessions += 1;
-            if (mtimeMs >= todayMs) {
-              todayTotal += total;
-              todayOutput += output;
-              todayCached += cached;
+          const totalUsage = info?.total_token_usage;
+          const lastUsage = info?.last_token_usage;
+          let deltaTotal = 0;
+          let deltaOutput = 0;
+          let deltaCached = 0;
+
+          if (
+            totalUsage &&
+            typeof totalUsage.total_tokens === "number" &&
+            Number.isFinite(totalUsage.total_tokens)
+          ) {
+            const currTotal = Number(totalUsage.total_tokens);
+            const currOutput = Number(totalUsage.output_tokens ?? 0);
+            const currCached = Number(totalUsage.cached_input_tokens ?? 0);
+
+            if (prevTotal === null || currTotal < prevTotal) {
+              if (
+                lastUsage &&
+                typeof lastUsage.total_tokens === "number" &&
+                Number.isFinite(lastUsage.total_tokens)
+              ) {
+                deltaTotal = Math.max(0, Number(lastUsage.total_tokens));
+                deltaOutput = Math.max(0, Number(lastUsage.output_tokens ?? 0));
+                deltaCached = Math.max(0, Number(lastUsage.cached_input_tokens ?? 0));
+              } else if (!isTailSlice) {
+                deltaTotal = Math.max(0, currTotal);
+                deltaOutput = Math.max(0, currOutput);
+                deltaCached = Math.max(0, currCached);
+              }
+              prevTotal = currTotal;
+              prevOutput = currOutput;
+              prevCached = currCached;
+            } else {
+              deltaTotal = currTotal - prevTotal;
+              deltaOutput = Math.max(0, currOutput - prevOutput);
+              deltaCached = Math.max(0, currCached - prevCached);
+              if (deltaTotal > 0) {
+                prevTotal = currTotal;
+                prevOutput = currOutput;
+                prevCached = currCached;
+              }
+            }
+          } else if (
+            lastUsage &&
+            typeof lastUsage.total_tokens === "number" &&
+            Number.isFinite(lastUsage.total_tokens)
+          ) {
+            deltaTotal = Math.max(0, Number(lastUsage.total_tokens));
+            deltaOutput = Math.max(0, Number(lastUsage.output_tokens ?? 0));
+            deltaCached = Math.max(0, Number(lastUsage.cached_input_tokens ?? 0));
+          }
+
+          if (hasValidTs && deltaTotal > 0 && parsedTs >= sevenDaysMs) {
+            weekTotal += deltaTotal;
+            hasWeekUsageInFile = true;
+            if (parsedTs >= todayMs) {
+              todayTotal += deltaTotal;
+              todayOutput += deltaOutput;
+              todayCached += deltaCached;
             }
           }
-          break;
         } catch {
-          // ignore malformed tail line
+          // ignore malformed line
         }
+      }
+
+      if (hasWeekUsageInFile) {
+        weekSessions += 1;
       }
     }
 
@@ -251,13 +343,17 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
           window_minutes?: number;
         };
         if (typeof w.used_percent !== "number" || !Number.isFinite(w.used_percent)) return;
-        const usedPercent = Math.max(0, Math.min(100, Math.round(w.used_percent)));
-        const remainingPercent = 100 - usedPercent;
+        let usedPercent = Math.max(0, Math.min(100, Math.round(w.used_percent)));
+        let remainingPercent = 100 - usedPercent;
         let resetsAt: string | undefined;
         if (typeof w.resets_at === "number" && w.resets_at > 0) {
           resetsAt = new Date(w.resets_at * (w.resets_at < 1e12 ? 1000 : 1)).toISOString();
         } else if (typeof w.resets_at === "string" && Number.isFinite(Date.parse(w.resets_at))) {
           resetsAt = w.resets_at;
+        }
+        if (resetsAt && Date.parse(resetsAt) <= nowMs) {
+          usedPercent = 0;
+          remainingPercent = 100;
         }
         const label =
           w.window_minutes === 300
@@ -351,17 +447,23 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
       const imageArgs = (request.images ?? []).flatMap((img) => ["-i", img]);
       const extraDirs = Array.from(new Set((request.additionalDirs ?? []).filter(Boolean)));
       const addDirArgs = extraDirs.flatMap((dir) => ["--add-dir", dir]);
+      const sandboxArgs = ["-s", request.readonly ? "read-only" : "workspace-write"];
+      const ephemeralArgs = request.readonly && request.ephemeral ? ["--ephemeral"] : request.ephemeral ? ["--ephemeral"] : [];
       if (request.sessionId) {
         return {
           command: "codex",
           args: [
+            ...sandboxArgs,
+            ...addDirArgs,
             "exec",
             "resume",
             request.sessionId,
             ...modelArgs,
             ...imageArgs,
+            ...ephemeralArgs,
             "--json",
             "--skip-git-repo-check",
+            "--",
             request.prompt,
           ],
           cwd: request.cwd,
@@ -371,14 +473,17 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
       return {
         command: "codex",
         args: [
+          ...sandboxArgs,
+          ...addDirArgs,
           "exec",
           ...modelArgs,
           ...imageArgs,
-          ...addDirArgs,
+          ...ephemeralArgs,
           "--json",
           "--skip-git-repo-check",
           "-C",
           request.cwd,
+          "--",
           request.prompt,
         ],
         cwd: request.cwd,

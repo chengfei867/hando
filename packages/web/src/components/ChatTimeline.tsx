@@ -30,6 +30,7 @@ import RemoveCircleOutlineRoundedIcon from "@mui/icons-material/RemoveCircleOutl
 import ChecklistRoundedIcon from "@mui/icons-material/ChecklistRounded";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import TerminalOutlinedIcon from "@mui/icons-material/TerminalOutlined";
+import GppMaybeOutlinedIcon from "@mui/icons-material/GppMaybeOutlined";
 import type {
   ChatAttachment,
   HarnessId,
@@ -88,99 +89,141 @@ export type TimelineRenderItem =
   | { kind: "event"; event: UnifiedEvent }
   | AssistantTurnGroup;
 
-/**
- * Industry-standard turn-level grouping (Claude.ai / Cursor / Gemini style):
- * Merges consecutive assistant_message, tool_call, tool_result, and plan_steps
- * from the same agent into ONE unified turn with a single Agent header, a
- * chronological collapsible execution trace, a live steps checklist, and the final reply.
- */
-export function groupTimelineEvents(events: UnifiedEvent[]): TimelineRenderItem[] {
-  const result: TimelineRenderItem[] = [];
-  let currentTurn: AssistantTurnGroup | null = null;
+function isAssistantTurnEvent(evt: UnifiedEvent): boolean {
+  return (
+    evt.type === "assistant_message" ||
+    evt.type === "tool_call" ||
+    evt.type === "tool_result" ||
+    evt.type === "plan_steps"
+  );
+}
 
-  const ensureTurn = (evt: UnifiedEvent): AssistantTurnGroup => {
-    if (currentTurn && currentTurn.harnessId === evt.harnessId) {
-      return currentTurn;
-    }
-    currentTurn = {
-      kind: "assistant_turn",
-      id: `turn_${evt.id}`,
-      harnessId: evt.harnessId,
-      timestamp: evt.timestamp,
-      streaming: false,
-      thinkingStreaming: false,
-      traceEntries: [],
-      replies: [],
-    };
-    result.push(currentTurn);
-    return currentTurn;
+const MAX_TURN_CACHE_ENTRIES = 600;
+const turnGroupCache = new Map<
+  string,
+  { events: UnifiedEvent[]; group: AssistantTurnGroup }
+>();
+const eventWrapperCache = new WeakMap<UnifiedEvent, { kind: "event"; event: UnifiedEvent }>();
+
+function buildAssistantTurnGroup(turnEvents: UnifiedEvent[]): AssistantTurnGroup {
+  const first = turnEvents[0];
+  const turn: AssistantTurnGroup = {
+    kind: "assistant_turn",
+    id: `turn_${first.id}`,
+    harnessId: first.harnessId,
+    timestamp: first.timestamp,
+    streaming: false,
+    thinkingStreaming: false,
+    traceEntries: [],
+    replies: [],
   };
 
-  for (const evt of events) {
-    if (
-      evt.type === "assistant_message" ||
-      evt.type === "tool_call" ||
-      evt.type === "tool_result" ||
-      evt.type === "plan_steps"
-    ) {
-      const turn = ensureTurn(evt);
-      if (evt.timestamp) {
-        turn.timestamp = evt.timestamp;
+  for (const evt of turnEvents) {
+    if (evt.timestamp) {
+      turn.timestamp = evt.timestamp;
+    }
+
+    if (evt.type === "assistant_message") {
+      if (evt.model) turn.model = evt.model;
+      if (evt.streaming) turn.streaming = true;
+      if (evt.thinkingStreaming) turn.thinkingStreaming = true;
+
+      if (evt.thinking?.trim()) {
+        turn.traceEntries.push({
+          kind: "thinking",
+          id: `${evt.id}_think`,
+          text: evt.thinking.trim(),
+          streaming: evt.thinkingStreaming,
+        });
       }
-
-      if (evt.type === "assistant_message") {
-        if (evt.model) turn.model = evt.model;
-        if (evt.streaming) turn.streaming = true;
-        if (evt.thinkingStreaming) turn.thinkingStreaming = true;
-
-        if (evt.thinking?.trim()) {
-          turn.traceEntries.push({
-            kind: "thinking",
-            id: `${evt.id}_think`,
-            text: evt.thinking.trim(),
-            streaming: evt.thinkingStreaming,
-          });
+      if (evt.content.trim()) {
+        turn.replies.push({
+          id: evt.id,
+          content: evt.content,
+          timestamp: evt.timestamp,
+          streaming: evt.streaming,
+        });
+      }
+    } else if (evt.type === "tool_call") {
+      turn.traceEntries.push({
+        kind: "tool",
+        id: evt.id,
+        toolName: evt.toolName,
+        inputSummary: evt.inputSummary,
+      });
+    } else if (evt.type === "tool_result") {
+      let openTool: Extract<TraceEntry, { kind: "tool" }> | undefined;
+      for (let k = turn.traceEntries.length - 1; k >= 0; k--) {
+        const entry = turn.traceEntries[k];
+        if (entry.kind === "tool" && entry.outputSummary === undefined) {
+          openTool = entry;
+          break;
         }
-        if (evt.content.trim()) {
-          turn.replies.push({
-            id: evt.id,
-            content: evt.content,
-            timestamp: evt.timestamp,
-            streaming: evt.streaming,
-          });
-        }
-      } else if (evt.type === "tool_call") {
+      }
+      if (openTool) {
+        openTool.outputSummary = evt.outputSummary;
+        openTool.ok = evt.ok;
+      } else {
         turn.traceEntries.push({
           kind: "tool",
           id: evt.id,
-          toolName: evt.toolName,
-          inputSummary: evt.inputSummary,
+          toolName: evt.toolName.startsWith("call_") ? "Tool" : evt.toolName,
+          outputSummary: evt.outputSummary,
+          ok: evt.ok,
         });
-      } else if (evt.type === "tool_result") {
-        const openTool = [...turn.traceEntries]
-          .reverse()
-          .find(
-            (item): item is Extract<TraceEntry, { kind: "tool" }> =>
-              item.kind === "tool" && item.outputSummary === undefined,
-          );
-        if (openTool) {
-          openTool.outputSummary = evt.outputSummary;
-          openTool.ok = evt.ok;
-        } else {
-          turn.traceEntries.push({
-            kind: "tool",
-            id: evt.id,
-            toolName: evt.toolName.startsWith("call_") ? "Tool" : evt.toolName,
-            outputSummary: evt.outputSummary,
-            ok: evt.ok,
-          });
+      }
+    } else if (evt.type === "plan_steps") {
+      turn.latestPlanSteps = evt.steps;
+    }
+  }
+
+  return turn;
+}
+
+/**
+ * Industry-standard turn-level grouping (Claude.ai / Cursor / Gemini style)
+ * with per-turn reference memoization: unchanged historical turns preserve exact
+ * object identity (`===`) across 60fps streaming chunks so React.memo skips them in O(1).
+ */
+export function groupTimelineEvents(events: UnifiedEvent[]): TimelineRenderItem[] {
+  const result: TimelineRenderItem[] = [];
+  let i = 0;
+
+  while (i < events.length) {
+    const evt = events[i];
+    if (isAssistantTurnEvent(evt)) {
+      const start = i;
+      const harnessId = evt.harnessId;
+      i += 1;
+      while (i < events.length && isAssistantTurnEvent(events[i]) && events[i].harnessId === harnessId) {
+        i += 1;
+      }
+      const turnEvents = events.slice(start, i);
+      const cacheKey = `${evt.taskId}::${evt.id}`;
+      const cached = turnGroupCache.get(cacheKey);
+      if (
+        cached &&
+        cached.events.length === turnEvents.length &&
+        cached.events.every((prevEvt, idx) => prevEvt === turnEvents[idx])
+      ) {
+        result.push(cached.group);
+      } else {
+        const group = buildAssistantTurnGroup(turnEvents);
+        if (turnGroupCache.size >= MAX_TURN_CACHE_ENTRIES) {
+          const oldestKey = turnGroupCache.keys().next().value;
+          if (oldestKey !== undefined) turnGroupCache.delete(oldestKey);
         }
-      } else if (evt.type === "plan_steps") {
-        turn.latestPlanSteps = evt.steps;
+        turnGroupCache.set(cacheKey, { events: turnEvents, group });
+        result.push(group);
       }
     } else {
-      currentTurn = null;
-      result.push({ kind: "event", event: evt });
+      let wrapped = eventWrapperCache.get(evt);
+      if (!wrapped) {
+        wrapped = { kind: "event", event: evt };
+        eventWrapperCache.set(evt, wrapped);
+      }
+      result.push(wrapped);
+      i += 1;
     }
   }
 
@@ -509,7 +552,6 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   const hasFinalReply = turn.replies.length > 0;
 
   // Only show live "working" spinner when the task is ACTUALLY running (in Hando or fresh live external CLI sync)
-  // — never get stuck spinning forever on an interrupted or restarted turn!
   const isActivelyWorking = isLatestTurn && (isTaskRunning || turn.streaming);
 
   const userToggledTraceRef = useRef(false);
@@ -557,7 +599,16 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   })();
 
   return (
-    <Stack direction="row" spacing={1.5} alignItems="flex-start">
+    <Stack
+      direction="row"
+      spacing={1.5}
+      alignItems="flex-start"
+      sx={
+        !isLatestTurn
+          ? { contentVisibility: "auto", containIntrinsicSize: "0 160px" }
+          : undefined
+      }
+    >
       <Avatar
         sx={{
           width: 28,
@@ -757,6 +808,7 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
 
 const TimelineEventRow = memo(function TimelineEventRow({
   evt,
+  isLatest,
   selectedTaskId,
   getHarnessLabel,
   onCopy,
@@ -765,6 +817,7 @@ const TimelineEventRow = memo(function TimelineEventRow({
   isZh,
 }: {
   evt: UnifiedEvent;
+  isLatest: boolean;
   selectedTaskId: string;
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
@@ -772,13 +825,18 @@ const TimelineEventRow = memo(function TimelineEventRow({
   onPreviewImage: (att: ChatAttachment) => void;
   isZh: boolean;
 }) {
+  const perfSx = !isLatest
+    ? ({ contentVisibility: "auto", containIntrinsicSize: "0 88px" } as const)
+    : undefined;
+
   if (evt.type === "user_message") {
     const trimmed = evt.content.trim();
     const looksLikeHandoff =
       evt.isHandoffPayload ||
       trimmed.startsWith("# 跨 Agent 交接包") ||
       trimmed.startsWith("# Handoff Packet") ||
-      trimmed.includes("## 4. 共享运行现场");
+      trimmed.includes("## 4. 共享运行现场") ||
+      trimmed.includes("## 4. Shared Runtime Handles");
 
     if (looksLikeHandoff) {
       return (
@@ -786,6 +844,7 @@ const TimelineEventRow = memo(function TimelineEventRow({
           disableGutters
           elevation={0}
           sx={{
+            ...perfSx,
             border: "1px solid",
             borderColor: "divider",
             borderRadius: "12px !important",
@@ -828,13 +887,14 @@ const TimelineEventRow = memo(function TimelineEventRow({
     const userTsText = formatExactTimestamp(evt.timestamp);
 
     return (
-      <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end" }}>
+      <Box sx={{ ...perfSx, display: "flex", flexDirection: "column", alignItems: "flex-end" }}>
         <Paper
           elevation={0}
           sx={{
             px: 2.25,
             py: 1.35,
             maxWidth: "78%",
+            minWidth: 0,
             borderRadius: "18px 18px 5px 18px",
             bgcolor: (t) => (t.palette.mode === "dark" ? "#252B36" : "#EAF2FF"),
             color: "text.primary",
@@ -875,7 +935,16 @@ const TimelineEventRow = memo(function TimelineEventRow({
             </Stack>
           )}
           {trimmed && (
-            <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", lineHeight: 1.65, fontSize: 14 }}>
+            <Typography
+              variant="body2"
+              sx={{
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+                wordBreak: "break-word",
+                lineHeight: 1.65,
+                fontSize: 14,
+              }}
+            >
               {evt.content}
             </Typography>
           )}
@@ -898,11 +967,87 @@ const TimelineEventRow = memo(function TimelineEventRow({
     );
   }
 
+  if (evt.type === "approval_request") {
+    const statusColor =
+      evt.resolved === "approved"
+        ? "success"
+        : evt.resolved === "denied"
+          ? "error"
+          : "warning";
+    const statusLabel =
+      evt.resolved === "approved"
+        ? isZh
+          ? "已批准"
+          : "Approved"
+        : evt.resolved === "denied"
+          ? isZh
+            ? "已拒绝"
+            : "Denied"
+          : isZh
+            ? "请求操作授权"
+            : "Approval Requested";
+
+    return (
+      <Paper
+        variant="outlined"
+        sx={{
+          ...perfSx,
+          p: 1.75,
+          borderRadius: "12px",
+          borderColor: (t) =>
+            evt.resolved === "approved"
+              ? "divider"
+              : t.palette.mode === "dark"
+                ? "rgba(253, 214, 99, 0.35)"
+                : "rgba(176, 96, 0, 0.28)",
+          bgcolor: (t) =>
+            t.palette.mode === "dark" ? "rgba(253, 214, 99, 0.05)" : "#FFFDF7",
+        }}
+      >
+        <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
+          <Stack direction="row" spacing={1} alignItems="center" minWidth={0}>
+            <GppMaybeOutlinedIcon sx={{ fontSize: 18, color: `${statusColor}.main`, flexShrink: 0 }} />
+            <Typography variant="body2" fontWeight={600} noWrap>
+              {getHarnessLabel(evt.harnessId)} · {evt.action}
+            </Typography>
+          </Stack>
+          <Chip
+            size="small"
+            color={statusColor}
+            variant="outlined"
+            label={statusLabel}
+            sx={{ height: 22, fontSize: 11, flexShrink: 0 }}
+          />
+        </Stack>
+        {evt.detail && (
+          <Box
+            component="pre"
+            sx={{
+              m: 0,
+              mt: 1,
+              p: 1,
+              borderRadius: "8px",
+              bgcolor: "action.hover",
+              fontFamily: '"JetBrains Mono", monospace',
+              fontSize: 11.5,
+              whiteSpace: "pre-wrap",
+              overflowWrap: "anywhere",
+              color: "text.secondary",
+            }}
+          >
+            {evt.detail}
+          </Box>
+        )}
+      </Paper>
+    );
+  }
+
   if (evt.type === "handoff_created") {
     return (
       <Paper
         variant="outlined"
         sx={{
+          ...perfSx,
           px: 2,
           py: 1.25,
           borderRadius: "12px",
@@ -964,7 +1109,7 @@ const TimelineEventRow = memo(function TimelineEventRow({
           evt.level === "error" ? "error" : evt.level === "warn" ? "warning" : "info"
         }
         variant="outlined"
-        sx={{ borderRadius: "12px", fontSize: 13 }}
+        sx={{ ...perfSx, borderRadius: "12px", fontSize: 13 }}
       >
         {evt.message}
       </Alert>
@@ -1001,13 +1146,14 @@ export const ChatTimeline = memo(function ChatTimeline({
     <>
       <Stack spacing={2.5} sx={{ maxWidth: 800, width: "100%", mx: "auto" }}>
         {items.map((item, idx) => {
+          const isLatest = idx === items.length - 1;
           if (item.kind === "assistant_turn") {
             return (
               <AssistantTurnRow
                 key={item.id}
                 turn={item}
-                isLatestTurn={idx === items.length - 1}
-                isTaskRunning={isTaskRunning}
+                isLatestTurn={isLatest}
+                isTaskRunning={isLatest ? isTaskRunning : false}
                 fallbackModel={harnessModels[item.harnessId]}
                 getHarnessLabel={getHarnessLabel}
                 onCopy={onCopy}
@@ -1020,6 +1166,7 @@ export const ChatTimeline = memo(function ChatTimeline({
             <TimelineEventRow
               key={item.event.id}
               evt={item.event}
+              isLatest={isLatest}
               selectedTaskId={selectedTaskId}
               getHarnessLabel={getHarnessLabel}
               onCopy={onCopy}

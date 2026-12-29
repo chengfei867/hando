@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import type {
   HarnessDescriptor,
   HarnessLaunchPlan,
@@ -41,11 +41,29 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
     const sources: string[] = [];
     let defaultModel: string | undefined;
 
-    const settingsCandidates = [
-      join(home, ".claude", "settings.json"),
-      join(home, ".claude", "settings.local.json"),
-      join(home, ".baidu-cc", "baidu-cc", "settings.json"),
-    ];
+    const claudeConfigDir = process.env.CLAUDE_CONFIG_DIR?.trim()
+      ? resolve(process.env.CLAUDE_CONFIG_DIR.trim().replace(/^~(?=$|\/)/, home))
+      : undefined;
+    const rawSettingsPaths = process.env.HANDO_CLAUDE_SETTINGS_PATHS?.trim();
+    const customSettingsPaths = rawSettingsPaths
+      ? rawSettingsPaths
+          .split(process.platform === "win32" ? new RegExp(`[${delimiter},]`) : /[:,]/)
+          .map((p) => p.trim())
+          .filter(Boolean)
+          .map((p) => resolve(p.replace(/^~(?=$|\/)/, home)))
+      : [];
+
+    const settingsCandidates = Array.from(
+      new Set([
+        ...customSettingsPaths,
+        ...(claudeConfigDir
+          ? [join(claudeConfigDir, "settings.json"), join(claudeConfigDir, "settings.local.json")]
+          : []),
+        join(home, ".claude", "settings.json"),
+        join(home, ".claude", "settings.local.json"),
+        join(home, ".baidu-cc", "baidu-cc", "settings.json"),
+      ]),
+    );
 
     for (const file of settingsCandidates) {
       if (!existsSync(file)) continue;
@@ -81,9 +99,15 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
     }
 
     // Also inspect recent Claude Code project transcripts for real runtime model IDs
-    const projectsDir = join(home, ".claude", "projects");
-    if (existsSync(projectsDir)) {
-      let hitTranscript = false;
+    const projectDirs = Array.from(
+      new Set([
+        ...(claudeConfigDir ? [join(claudeConfigDir, "projects")] : []),
+        join(home, ".claude", "projects"),
+      ]),
+    );
+    let hitTranscript = false;
+    for (const projectsDir of projectDirs) {
+      if (!existsSync(projectsDir)) continue;
       try {
         for (const folder of readdirSync(projectsDir).slice(0, 15)) {
           const dir = join(projectsDir, folder);
@@ -113,8 +137,8 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
       } catch {
         // ignore
       }
-      if (hitTranscript) sources.push("claude sessions");
     }
+    if (hitTranscript) sources.push("claude sessions");
 
     return {
       models: dedupeModels([defaultModel, ...models]),
@@ -271,6 +295,13 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
           ...(request.additionalDirs ?? []).filter(Boolean),
         ]),
       );
+      const permissionArgs = request.readonly
+        ? [
+            "--permission-mode",
+            "plan",
+            ...(request.ephemeral ? ["--no-session-persistence"] : []),
+          ]
+        : ["--permission-mode", "acceptEdits"];
       const args = [
         "-p",
         effectivePrompt,
@@ -278,6 +309,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        ...permissionArgs,
         ...modelArgs,
         ...extraDirs.flatMap((dir) => ["--add-dir", dir]),
       ];

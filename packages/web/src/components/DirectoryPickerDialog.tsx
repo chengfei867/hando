@@ -23,6 +23,7 @@ import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import CheckCircleOutlineRoundedIcon from "@mui/icons-material/CheckCircleOutlineRounded";
 import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
+import { localizeQuickRootLabel } from "../i18n.js";
 
 interface FsListResponse {
   currentPath: string;
@@ -57,11 +58,11 @@ export function DirectoryPickerDialog({
   const [data, setData] = useState<FsListResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [filter, setFilter] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [errorKind, setErrorKind] = useState<"unreadable" | "offline" | null>(null);
 
   const browse = useCallback(async (targetPath?: string) => {
     setLoading(true);
-    setError(null);
+    setErrorKind(null);
     setFilter("");
     try {
       const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
@@ -72,11 +73,12 @@ export function DirectoryPickerDialog({
           setData((await fallback.json()) as FsListResponse);
           return;
         }
-        throw new Error("Unable to read directory");
+        setErrorKind("unreadable");
+        return;
       }
       setData((await res.json()) as FsListResponse);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load");
+    } catch {
+      setErrorKind("offline");
     } finally {
       setLoading(false);
     }
@@ -92,6 +94,17 @@ export function DirectoryPickerDialog({
     filter.trim() ? d.name.toLowerCase().includes(filter.trim().toLowerCase()) : true,
   );
 
+  const errorText =
+    errorKind === "unreadable"
+      ? isZh
+        ? "无法读取该目录，请检查路径是否存在或是否有访问权限。"
+        : "Unable to read directory. Please check permissions or path."
+      : errorKind === "offline"
+        ? isZh
+          ? "加载目录列表失败，请确认本地守护进程正在运行。"
+          : "Failed to load directory list. Please check daemon connection."
+        : null;
+
   return (
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
       <DialogTitle sx={{ fontWeight: 600, pb: 1 }}>
@@ -106,7 +119,7 @@ export function DirectoryPickerDialog({
               <Chip
                 key={root.path}
                 size="small"
-                label={root.label}
+                label={localizeQuickRootLabel(root.label, isZh)}
                 variant={data.currentPath === root.path ? "filled" : "outlined"}
                 color={data.currentPath === root.path ? "primary" : "default"}
                 onClick={() => void browse(root.path)}
@@ -209,9 +222,9 @@ export function DirectoryPickerDialog({
               <Stack alignItems="center" justifyContent="center" sx={{ height: "100%" }}>
                 <CircularProgress size={24} />
               </Stack>
-            ) : error ? (
+            ) : errorText ? (
               <Typography variant="body2" color="error" sx={{ p: 2 }}>
-                {error}
+                {errorText}
               </Typography>
             ) : filteredDirs.length === 0 ? (
               <Typography variant="body2" color="text.secondary" sx={{ p: 3, textAlign: "center" }}>

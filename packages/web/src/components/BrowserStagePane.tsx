@@ -25,9 +25,15 @@ import PublicRoundedIcon from "@mui/icons-material/PublicRounded";
 import KeyboardReturnRoundedIcon from "@mui/icons-material/KeyboardReturnRounded";
 import type { BrowserStageState, WsClientMessage } from "@hando/protocol";
 
+export interface BrowserFramePayload {
+  data: string;
+  width: number;
+  height: number;
+}
+
 interface BrowserStagePaneProps {
   browser: BrowserStageState | null;
-  latestFrame: { data: string; width: number; height: number } | null;
+  subscribeBrowserFrame: (listener: (frame: BrowserFramePayload | null) => void) => () => void;
   stageSize: string;
   sendWs: (msg: WsClientMessage) => void;
   onStart: (url?: string) => Promise<void>;
@@ -42,7 +48,7 @@ interface BrowserStagePaneProps {
 
 export function BrowserStagePane({
   browser,
-  latestFrame,
+  subscribeBrowserFrame,
   stageSize,
   sendWs,
   onStart,
@@ -102,22 +108,46 @@ export function BrowserStagePane({
     };
   }, [isRunning, stageSize, syncViewportSize]);
 
+  // Direct pub/sub frame rendering onto Canvas (zero root App re-renders at 15fps)
+  // with cancelled + sequence guards against out-of-order async image decoding.
   useEffect(() => {
-    if (!latestFrame || !canvasRef.current) return;
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!isRunning) return;
+    let cancelled = false;
+    let latestSeq = 0;
 
-    const img = new Image();
-    img.onload = () => {
-      if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
-        canvas.width = img.naturalWidth || latestFrame.width;
-        canvas.height = img.naturalHeight || latestFrame.height;
+    const unsubscribe = subscribeBrowserFrame((frame) => {
+      const seq = ++latestSeq;
+      if (!frame) {
+        const canvas = canvasRef.current;
+        const ctx = canvas?.getContext("2d");
+        if (canvas && ctx) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+        return;
       }
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+      const img = new Image();
+      img.onload = () => {
+        if (cancelled || seq !== latestSeq) return;
+        const canvas = canvasRef.current;
+        const ctx = canvas?.getContext("2d");
+        if (!canvas || !ctx) return;
+        const targetW = img.naturalWidth || frame.width;
+        const targetH = img.naturalHeight || frame.height;
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      };
+      img.src = `data:image/jpeg;base64,${frame.data}`;
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
     };
-    img.src = `data:image/jpeg;base64,${latestFrame.data}`;
-  }, [latestFrame]);
+  }, [isRunning, subscribeBrowserFrame]);
 
   function toViewportCoords(e: React.MouseEvent<HTMLCanvasElement>) {
     const canvas = canvasRef.current;
@@ -203,6 +233,10 @@ export function BrowserStagePane({
     }
   }
 
+  const attachedLabel = browser?.attachedHarnessId
+    ? getHarnessLabel(browser.attachedHarnessId)
+    : "-";
+
   return (
     <Box sx={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, gap: 1.25 }}>
       <Paper
@@ -221,15 +255,27 @@ export function BrowserStagePane({
           transition: "border-color 160ms ease",
         }}
       >
-        <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("back")}>
-          <ArrowBackRoundedIcon sx={{ fontSize: 17 }} />
-        </IconButton>
-        <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("forward")}>
-          <ArrowForwardRoundedIcon sx={{ fontSize: 17 }} />
-        </IconButton>
-        <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("reload")}>
-          <RefreshRoundedIcon sx={{ fontSize: 17 }} />
-        </IconButton>
+        <Tooltip title={isZh ? "后退" : "Back"}>
+          <span>
+            <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("back")}>
+              <ArrowBackRoundedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+          </span>
+        </Tooltip>
+        <Tooltip title={isZh ? "前进" : "Forward"}>
+          <span>
+            <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("forward")}>
+              <ArrowForwardRoundedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+          </span>
+        </Tooltip>
+        <Tooltip title={isZh ? "刷新页面" : "Reload"}>
+          <span>
+            <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("reload")}>
+              <RefreshRoundedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+          </span>
+        </Tooltip>
 
         <InputBase
           value={urlDraft}
@@ -252,18 +298,20 @@ export function BrowserStagePane({
         />
 
         <Tooltip title={isZh ? "访问该网址 (Enter)" : "Go (Enter)"}>
-          <IconButton
-            type="submit"
-            size="small"
-            color="primary"
-            disabled={navigating || !urlDraft.trim()}
-          >
-            {navigating ? (
-              <CircularProgress size={14} />
-            ) : (
-              <KeyboardReturnRoundedIcon sx={{ fontSize: 17 }} />
-            )}
-          </IconButton>
+          <span>
+            <IconButton
+              type="submit"
+              size="small"
+              color="primary"
+              disabled={navigating || !urlDraft.trim()}
+            >
+              {navigating ? (
+                <CircularProgress size={14} />
+              ) : (
+                <KeyboardReturnRoundedIcon sx={{ fontSize: 17 }} />
+              )}
+            </IconButton>
+          </span>
         </Tooltip>
 
         {isRunning ? (
@@ -298,8 +346,8 @@ export function BrowserStagePane({
                 ? "人工接管中（可直接点击/输入）"
                 : "Human Takeover Active"
               : isZh
-                ? `Agent 共享托管 · ${browser?.attachedHarnessId ? getHarnessLabel(browser.attachedHarnessId) : "-"}`
-                : `Agent Shared · ${browser?.attachedHarnessId ?? "-"}`
+                ? `Agent 共享托管 · ${attachedLabel}`
+                : `Agent Shared · ${attachedLabel}`
           }
           color={isHuman ? "warning" : isRunning ? "success" : "default"}
           variant={isHuman ? "filled" : "outlined"}

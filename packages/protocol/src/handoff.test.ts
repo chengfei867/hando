@@ -36,7 +36,8 @@ const samplePacket: HandoffPacket = {
 
 test("renderHandoffMarkdown defaults to Chinese and includes all four layers", () => {
   const md = renderHandoffMarkdown(samplePacket);
-  assert.match(md, /# 跨 Agent 交接包 \(handoff\/v0\.1\)/);
+  assert.match(md, /^# 跨 Agent 交接包$/m);
+  assert.doesNotMatch(md, /handoff\/v0\.1/);
   assert.match(md, /`claude-code`/);
   assert.match(md, /`codex`/);
   assert.match(md, /不要为每个 Harness 单独启动独立的无头浏览器/);
@@ -46,7 +47,8 @@ test("renderHandoffMarkdown defaults to Chinese and includes all four layers", (
 
 test("renderHandoffMarkdown supports English locale", () => {
   const md = renderHandoffMarkdown(samplePacket, "en");
-  assert.match(md, /# Handoff Packet \(handoff\/v0\.1\)/);
+  assert.match(md, /^# Cross-Agent Handoff Packet$/m);
+  assert.doesNotMatch(md, /handoff\/v0\.1/);
   assert.match(md, /## 1\. Task Brief/);
   assert.match(md, /## 4\. Shared Runtime Handles/);
 });
@@ -71,4 +73,13 @@ test("renderHandoffMarkdown renders target_digest pre-read and source_summary se
   });
   assert.match(summaryMd, /### 原 Agent 深度交接总结/);
   assert.match(summaryMd, /重构网关鉴权中间件/);
+
+  const emptyTurnDigestMd = renderHandoffMarkdown({
+    ...samplePacket,
+    strategy: "target_digest",
+    historyFilePath: "/tmp/.hando/handoffs/history_empty.md",
+    historyTurnCount: 0,
+  });
+  assert.doesNotMatch(emptyTurnDigestMd, /## 0\. 接棒前置必读/);
+  assert.doesNotMatch(emptyTurnDigestMd, /history_empty\.md/);
 });

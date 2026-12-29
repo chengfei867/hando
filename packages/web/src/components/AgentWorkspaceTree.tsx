@@ -40,6 +40,7 @@ import type {
   TaskWorkspace,
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
+import { localizeQuotaSnapshot } from "../i18n.js";
 
 export type EffectiveTaskStatus = "running" | "unread_completed" | "failed" | "idle";
 
@@ -1144,7 +1145,7 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
             {visibleHarnesses.map((h) => {
               const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
               const activeModel = harnessModels[h.id] || h.defaultModel;
-              const quotaSnap = quotas?.[h.id];
+              const quotaSnap = localizeQuotaSnapshot(quotas?.[h.id], isZh);
               return (
                 <Tooltip
                   key={`bottom-${h.id}`}

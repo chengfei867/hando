@@ -71,9 +71,7 @@ export function renderHandoffMarkdown(
   const noneText = isZh ? "（无）" : "(none)";
 
   const lines: string[] = [
-    isZh
-      ? `# 跨 Agent 交接包 (${packet.schemaVersion})`
-      : `# Handoff Packet (${packet.schemaVersion})`,
+    isZh ? "# 跨 Agent 交接包" : "# Cross-Agent Handoff Packet",
     "",
     `- **${isZh ? "交接包 ID" : "Packet ID"}**: \`${packet.id}\``,
     `- **${isZh ? "生成时间" : "Created At"}**: ${packet.createdAt}`,
@@ -100,7 +98,10 @@ export function renderHandoffMarkdown(
             : "Quick Snapshot";
     lines.push(`- **${isZh ? "交接策略" : "Strategy"}**: ${strategyLabel}`);
   }
-  if (packet.historyFilePath) {
+  const hasCleanedHistory = Boolean(
+    packet.historyFilePath && (packet.historyTurnCount === undefined || packet.historyTurnCount > 0),
+  );
+  if (hasCleanedHistory && packet.historyFilePath) {
     const turnsSuffix =
       packet.historyTurnCount && packet.historyTurnCount > 0
         ? isZh
@@ -112,13 +113,17 @@ export function renderHandoffMarkdown(
     );
   }
 
-  if (packet.strategy === "target_digest" && packet.historyFilePath) {
+  if (
+    packet.strategy === "target_digest" &&
+    packet.historyFilePath &&
+    (packet.historyTurnCount ?? 0) > 0
+  ) {
     lines.push(
       "",
       isZh ? "## 0. 接棒前置必读（自主消化旧会话历史）" : "## 0. Required Pre-Read (Digest Previous Session)",
       isZh
-        ? `> 请先使用文件读取工具完整阅读旧会话的清洗历史文件 \`${packet.historyFilePath}\`（共 ${packet.historyTurnCount ?? 0} 轮对话），并结合下方实时 Git 工作区现场梳理出关键上下文、已完成进展与待办事项，再基于你的理解继续推进本任务（若用户无额外修改要求，请先给出简洁的交接确认摘要并直接推进或等待下一步指令）。`
-        : `> Please first read the full cleaned session history file at \`${packet.historyFilePath}\` (${packet.historyTurnCount ?? 0} turns), cross-check the live Git workspace snapshot below, summarize your understanding, and seamlessly take over the task.`,
+        ? `> 请先使用文件读取工具完整阅读旧会话的清洗历史文件 \`${packet.historyFilePath}\`（共 ${packet.historyTurnCount ?? 0} 轮对话；若文件较长可先读头部轮次索引再分段精读），并结合下方实时 Git 工作区现场梳理出关键上下文、已完成进展与待办事项，再基于你的理解继续推进本任务（若用户无额外修改要求，请先给出简洁的交接确认摘要并直接推进或等待下一步指令）。`
+        : `> Please first read the full cleaned session history file at \`${packet.historyFilePath}\` (${packet.historyTurnCount ?? 0} turns; inspect the top turn index first if lengthy), cross-check the live Git workspace snapshot below, summarize your understanding, and seamlessly take over the task.`,
     );
   }
 

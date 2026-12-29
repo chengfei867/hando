@@ -101,8 +101,14 @@ export class SessionWatcher {
       return;
     }
 
-    // Catch up immediately on open so the user always sees latest CLI turns right away
-    const syncResult = this.syncFromDisk(taskId);
+    const isRunning = Boolean(this.callbacks.isTaskRunning?.(taskId));
+    const syncResult = isRunning
+      ? {
+          events: this.store.getEvents(taskId),
+          syncedAt: new Date().toISOString(),
+          changed: false,
+        }
+      : this.syncFromDisk(taskId);
 
     let entry = this.watchedTasks.get(taskId);
     if (!entry) {
@@ -169,7 +175,7 @@ export class SessionWatcher {
     const sourceAvailable = Boolean(task?.importedFrom?.sourcePath && existsSync(task.importedFrom.sourcePath));
     const watching = this.watchedTasks.has(taskId);
 
-    if (!task || !sourceAvailable) {
+    if (!task || !sourceAvailable || this.callbacks.isTaskRunning?.(taskId)) {
       return {
         task,
         events: task ? this.store.getEvents(taskId) : [],

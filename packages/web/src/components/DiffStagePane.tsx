@@ -1,4 +1,5 @@
 import { Box, Chip, IconButton, Paper, Stack, Tooltip, Typography } from "@mui/material";
+import { alpha } from "@mui/material/styles";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import AccountTreeRoundedIcon from "@mui/icons-material/AccountTreeRounded";
 
@@ -22,8 +23,23 @@ export function DiffStagePane({ git, worktreePath, onRefresh, isZh }: DiffStageP
   const diffLines = git?.diffPreview ? git.diffPreview.split("\n") : [];
 
   return (
-    <Box sx={{ display: "flex", flexDirection: "column", height: "100%", gap: 1.5, overflow: "auto" }}>
-      <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
+    <Box
+      sx={{
+        display: "flex",
+        flexDirection: "column",
+        height: "100%",
+        minHeight: 0,
+        gap: 1.5,
+        overflow: "hidden",
+      }}
+    >
+      <Stack
+        direction="row"
+        alignItems="center"
+        justifyContent="space-between"
+        spacing={1}
+        sx={{ flexShrink: 0 }}
+      >
         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
           <Chip
             size="small"
@@ -54,14 +70,23 @@ export function DiffStagePane({ git, worktreePath, onRefresh, isZh }: DiffStageP
         </Tooltip>
       </Stack>
 
-      <Paper variant="outlined" sx={{ p: 2, borderRadius: "12px" }}>
+      <Paper
+        variant="outlined"
+        sx={{
+          p: 1.75,
+          borderRadius: "12px",
+          flexShrink: 0,
+          maxHeight: 200,
+          overflowY: "auto",
+        }}
+      >
         <Typography variant="subtitle2" gutterBottom>
           {isZh
             ? `未提交变更文件 (${git?.changedFiles.length ?? 0})`
             : `Changed Files (${git?.changedFiles.length ?? 0})`}
         </Typography>
         {git && git.changedFiles.length > 0 ? (
-          <Stack spacing={0.75}>
+          <Stack spacing={0.65}>
             {git.changedFiles.map((file) => (
               <Typography
                 key={file}
@@ -70,9 +95,10 @@ export function DiffStagePane({ git, worktreePath, onRefresh, isZh }: DiffStageP
                   fontFamily: '"JetBrains Mono", monospace',
                   fontSize: 12,
                   px: 1.25,
-                  py: 0.5,
+                  py: 0.45,
                   borderRadius: 1.5,
                   bgcolor: "action.hover",
+                  wordBreak: "break-all",
                 }}
               >
                 {file}
@@ -93,6 +119,7 @@ export function DiffStagePane({ git, worktreePath, onRefresh, isZh }: DiffStageP
             p: 1.5,
             borderRadius: "12px",
             flex: 1,
+            minHeight: 180,
             overflow: "auto",
             bgcolor: (theme) => (theme.palette.mode === "dark" ? "#111318" : "#FAFBFD"),
           }}
@@ -118,13 +145,21 @@ export function DiffStagePane({ git, worktreePath, onRefresh, isZh }: DiffStageP
                   component="div"
                   sx={{
                     px: 0.75,
-                    bgcolor: isAdd
-                      ? "rgba(20, 108, 46, 0.14)"
-                      : isDel
-                        ? "rgba(179, 38, 30, 0.14)"
-                        : isHunk
-                          ? "rgba(11, 87, 208, 0.10)"
-                          : "transparent",
+                    borderRadius: "3px",
+                    bgcolor: (theme) =>
+                      isAdd
+                        ? theme.palette.mode === "dark"
+                          ? alpha(theme.palette.success.main, 0.16)
+                          : alpha(theme.palette.success.main, 0.11)
+                        : isDel
+                          ? theme.palette.mode === "dark"
+                            ? alpha(theme.palette.error.main, 0.16)
+                            : alpha(theme.palette.error.main, 0.11)
+                          : isHunk
+                            ? theme.palette.mode === "dark"
+                              ? alpha(theme.palette.primary.main, 0.14)
+                              : alpha(theme.palette.primary.main, 0.09)
+                            : "transparent",
                     color: isAdd
                       ? "success.main"
                       : isDel

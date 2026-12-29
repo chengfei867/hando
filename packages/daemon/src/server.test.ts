@@ -58,10 +58,28 @@ test("daemon supports health, persistence, handoff, fork-compare, and browser MC
     assert.equal(modelData.harnessModels.codex, "gpt-5.3-codex");
     assert.equal(modelData.harnessModels["claude-code"], "sonnet");
 
+    const tasksInitRes = await fetch(`${baseUrl}/api/tasks`);
+    assert.equal(tasksInitRes.status, 200);
+    const tasksInitData = (await tasksInitRes.json()) as { tasks: Array<{ id: string }> };
+    const defaultTaskId = tasksInitData.tasks[0]?.id;
+    assert.ok(defaultTaskId);
+
+    // Seed a conversation turn on defaultTaskId so cleaned history has turnCount === 1
+    const seedEvtRes = await fetch(`${baseUrl}/api/events`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        taskId: defaultTaskId,
+        content: "请先梳理网关鉴权模块并给出重构方案",
+      }),
+    });
+    assert.equal(seedEvtRes.status, 201);
+
     const handoffRes = await fetch(`${baseUrl}/api/handoff/preview`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
+        taskId: defaultTaskId,
         fromHarnessId: "claude-code",
         toHarnessId: "codex",
         goal: "验证完整 MVP 交接闭环",
@@ -82,6 +100,7 @@ test("daemon supports health, persistence, handoff, fork-compare, and browser MC
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
+        taskId: defaultTaskId,
         fromHarnessId: "codex",
         toHarnessId: "claude-code",
         handoffMode: "fork",

@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   ChatAttachment,
@@ -72,7 +80,27 @@ export class StateStore {
       try {
         const raw = readFileSync(this.stateFile, "utf-8");
         const parsed = JSON.parse(raw) as Partial<PersistedState>;
-        if (Array.isArray(parsed.tasks) && parsed.tasks.length > 0) {
+        if (Array.isArray(parsed.tasks)) {
+          const rawEventsByTask = parsed.eventsByTask ?? {};
+          const eventsByTask: Record<string, UnifiedEvent[]> = {};
+          for (const [tid, list] of Object.entries(rawEventsByTask)) {
+            if (!Array.isArray(list)) continue;
+            eventsByTask[tid] = list.map((evt) => {
+              if (
+                evt &&
+                evt.type === "assistant_message" &&
+                (evt.streaming === true || evt.thinkingStreaming === true)
+              ) {
+                return {
+                  ...evt,
+                  streaming: false,
+                  thinkingStreaming: false,
+                };
+              }
+              return evt;
+            });
+          }
+
           return {
             version: 1,
             tasks: parsed.tasks.map((task) => ({
@@ -81,7 +109,7 @@ export class StateStore {
               deadEnds: Array.isArray(task.deadEnds) ? task.deadEnds : [],
               status: task.status === "running" ? "idle" : task.status,
             })),
-            eventsByTask: parsed.eventsByTask ?? {},
+            eventsByTask,
             forkGroups: Array.isArray(parsed.forkGroups) ? parsed.forkGroups : [],
             harnessModels: parsed.harnessModels ?? {},
           };
@@ -161,6 +189,35 @@ export class StateStore {
     if (idx === -1) return undefined;
     const [removed] = this.state.tasks.splice(idx, 1);
     delete this.state.eventsByTask[taskId];
+
+    const removedGroupIds = new Set<string>();
+    this.state.forkGroups = this.state.forkGroups
+      .filter((group) => {
+        if (group.leftTaskId === taskId || group.rightTaskId === taskId) {
+          removedGroupIds.add(group.id);
+          return false;
+        }
+        return true;
+      })
+      .map((group) => {
+        let next = group;
+        if (next.sourceTaskId === taskId) {
+          next = { ...next, sourceTaskId: undefined };
+        }
+        if (next.winnerTaskId === taskId) {
+          next = { ...next, winnerTaskId: undefined };
+        }
+        return next;
+      });
+
+    if (removedGroupIds.size > 0) {
+      for (const task of this.state.tasks) {
+        if (task.forkGroupId && removedGroupIds.has(task.forkGroupId)) {
+          task.forkGroupId = undefined;
+        }
+      }
+    }
+
     this.scheduleSave();
     return removed;
   }
@@ -206,24 +263,14 @@ export class StateStore {
     meta?: { updatedAt?: string; branch?: string },
   ): { events: UnifiedEvent[]; changed: boolean; taskUpdated: boolean; task?: TaskWorkspace } {
     const task = this.getTask(taskId);
+    const importedHarnessId = task?.importedFrom?.harnessId;
     const prevEvents = this.state.eventsByTask[taskId] ?? [];
 
-    // Preserve Hando-native events (e.g. handoff_created, system_notice, or messages created inside Hando)
+    // Preserve Hando-native events (e.g. handoff_created, system_notice, other-harness turns, or unsynced Hando turns)
     // while replacing disk-imported turns (evt_sync_* and legacy evt_imp_*).
-    const nativeAttachmentsByContent = new Map<string, ChatAttachment[]>();
-    for (const evt of prevEvents) {
-      if (evt.type === "user_message" && evt.attachments?.length) {
-        nativeAttachmentsByContent.set(normalizeMessageForDedup(evt.content), evt.attachments);
-      }
-    }
-
-    const normalizedSyncedEvents = syncedEvents.map((evt) => {
+    const normalizedSyncedEvents: UnifiedEvent[] = syncedEvents.map((evt) => {
       if (evt.type === "user_message") {
         const clean = normalizeMessageForDedup(evt.content);
-        if (!evt.attachments?.length) {
-          const matched = nativeAttachmentsByContent.get(clean);
-          if (matched) return { ...evt, content: clean, attachments: matched };
-        }
         if (clean !== evt.content) {
           return { ...evt, content: clean };
         }
@@ -231,18 +278,77 @@ export class StateStore {
       return evt;
     });
 
-    const syncedContentKeys = new Set<string>();
-    const syncedAttachmentPaths = new Set<string>();
-    for (const evt of normalizedSyncedEvents) {
-      if (evt.type === "user_message") {
-        syncedContentKeys.add(`user_message::${normalizeMessageForDedup(evt.content)}`);
-        for (const att of evt.attachments ?? []) {
-          syncedAttachmentPaths.add(att.filePath);
+    const parseTs = (iso: string): number => {
+      const ms = Date.parse(iso);
+      return Number.isFinite(ms) ? ms : NaN;
+    };
+
+    const syncedTimestamps = normalizedSyncedEvents.map((e) => parseTs(e.timestamp));
+
+    const hasCompletedSyncedAssistantBetween = (afterIdx: number, beforeTs: number): boolean => {
+      for (let i = afterIdx + 1; i < normalizedSyncedEvents.length; i++) {
+        const candidate = normalizedSyncedEvents[i];
+        if (candidate.type !== "assistant_message" || !candidate.content.trim()) continue;
+        const cTs = syncedTimestamps[i];
+        if (Number.isFinite(cTs) && cTs < beforeTs - 500) {
+          return true;
         }
-      } else if (evt.type === "assistant_message") {
-        syncedContentKeys.add(`assistant_message::${evt.content.trim()}`);
       }
-    }
+      return false;
+    };
+
+    const consumedSyncedUserIndices = new Set<number>();
+    const consumedSyncedAssistantIndices = new Set<number>();
+
+    const findMatchingSyncedUserIndex = (
+      evt: Extract<UnifiedEvent, { type: "user_message" }>,
+    ): number => {
+      const norm = normalizeMessageForDedup(evt.content);
+      const evtTs = parseTs(evt.timestamp);
+      const evtAttPaths = new Set((evt.attachments ?? []).map((a) => a.filePath));
+
+      for (let i = 0; i < normalizedSyncedEvents.length; i++) {
+        if (consumedSyncedUserIndices.has(i)) continue;
+        const s = normalizedSyncedEvents[i];
+        if (s.type !== "user_message" || s.harnessId !== evt.harnessId) continue;
+
+        const sharedAttachment =
+          evtAttPaths.size > 0 && (s.attachments ?? []).some((a) => evtAttPaths.has(a.filePath));
+        const sameText = normalizeMessageForDedup(s.content) === norm;
+        if (!sharedAttachment && !sameText) continue;
+
+        if (!sharedAttachment) {
+          const sTs = syncedTimestamps[i];
+          if (Number.isFinite(evtTs) && Number.isFinite(sTs)) {
+            if (Math.abs(sTs - evtTs) > 90_000) continue;
+            if (sTs + 500 < evtTs && hasCompletedSyncedAssistantBetween(i, evtTs)) {
+              continue;
+            }
+          }
+        }
+        return i;
+      }
+      return -1;
+    };
+
+    const findMatchingSyncedAssistantIndex = (
+      evt: Extract<UnifiedEvent, { type: "assistant_message" }>,
+    ): number => {
+      const trimmed = evt.content.trim();
+      const evtTs = parseTs(evt.timestamp);
+      for (let i = 0; i < normalizedSyncedEvents.length; i++) {
+        if (consumedSyncedAssistantIndices.has(i)) continue;
+        const s = normalizedSyncedEvents[i];
+        if (s.type !== "assistant_message" || s.harnessId !== evt.harnessId) continue;
+        if (s.content.trim() !== trimmed) continue;
+        const sTs = syncedTimestamps[i];
+        if (Number.isFinite(evtTs) && Number.isFinite(sTs) && Math.abs(sTs - evtTs) > 180_000) {
+          continue;
+        }
+        return i;
+      }
+      return -1;
+    };
 
     const preservedNative = prevEvents.filter((evt) => {
       if (evt.id.startsWith("evt_sync_") || evt.id.startsWith("evt_imp_")) {
@@ -256,8 +362,11 @@ export class StateStore {
       ) {
         return true;
       }
-      // When disk transcript already synced events, drop ephemeral Hando-run execution traces
-      // (tool_call / tool_result / plan_steps / empty thinking placeholders) to prevent duplicates
+      // Never fold or deduplicate turns/tool traces belonging to a different harness (e.g. after transfer handoff)
+      if (importedHarnessId && evt.harnessId !== importedHarnessId) {
+        return true;
+      }
+      // When disk transcript synced events for the imported harness, fold its ephemeral execution traces
       if (normalizedSyncedEvents.length > 0) {
         if (evt.type === "tool_call" || evt.type === "tool_result" || evt.type === "plan_steps") {
           return false;
@@ -267,15 +376,31 @@ export class StateStore {
         }
       }
       if (evt.type === "user_message") {
-        const norm = normalizeMessageForDedup(evt.content);
-        if (syncedContentKeys.has(`user_message::${norm}`)) {
-          return false;
-        }
-        if (evt.attachments?.some((att) => syncedAttachmentPaths.has(att.filePath))) {
+        const matchedIdx = findMatchingSyncedUserIndex(evt);
+        if (matchedIdx >= 0) {
+          consumedSyncedUserIndices.add(matchedIdx);
+          const syncedUser = normalizedSyncedEvents[matchedIdx] as Extract<
+            UnifiedEvent,
+            { type: "user_message" }
+          >;
+          if (
+            (evt.attachments?.length && !syncedUser.attachments?.length) ||
+            evt.isHandoffPayload ||
+            evt.handoffPacketId
+          ) {
+            normalizedSyncedEvents[matchedIdx] = {
+              ...syncedUser,
+              attachments: syncedUser.attachments?.length ? syncedUser.attachments : evt.attachments,
+              isHandoffPayload: syncedUser.isHandoffPayload ?? evt.isHandoffPayload,
+              handoffPacketId: syncedUser.handoffPacketId ?? evt.handoffPacketId,
+            };
+          }
           return false;
         }
       } else if (evt.type === "assistant_message") {
-        if (syncedContentKeys.has(`assistant_message::${evt.content.trim()}`)) {
+        const matchedIdx = findMatchingSyncedAssistantIndex(evt);
+        if (matchedIdx >= 0) {
+          consumedSyncedAssistantIndices.add(matchedIdx);
           return false;
         }
       }
@@ -378,9 +503,18 @@ export class StateStore {
   }
 
   getAttachmentFile(filename: string): { filePath: string; mimeType: string } | null {
-    if (!/^[a-zA-Z0-9._-]+$/.test(filename)) return null;
-    const filePath = join(this.attachmentsDir, filename);
-    if (!existsSync(filePath)) return null;
+    if (!filename || filename === "." || filename === ".." || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
+      return null;
+    }
+    const root = resolve(this.attachmentsDir);
+    const filePath = resolve(root, filename);
+    const rel = relative(root, filePath);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
+    try {
+      if (!existsSync(filePath) || !statSync(filePath).isFile()) return null;
+    } catch {
+      return null;
+    }
     const mimeType = EXT_TO_IMAGE_MIME[extname(filename).toLowerCase()] ?? "application/octet-stream";
     return { filePath, mimeType };
   }
@@ -424,13 +558,17 @@ export class StateStore {
   }
 
   flushSync(): void {
+    const tmp = `${this.stateFile}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     try {
       mkdirSync(this.dataDir, { recursive: true });
-      const tmp = `${this.stateFile}.tmp`;
       writeFileSync(tmp, JSON.stringify(this.state, null, 2), "utf-8");
       renameSync(tmp, this.stateFile);
     } catch {
-      // ignore disk write issues in ephemeral test dirs
+      try {
+        if (existsSync(tmp)) unlinkSync(tmp);
+      } catch {
+        // ignore ephemeral cleanup error
+      }
     }
   }
 }

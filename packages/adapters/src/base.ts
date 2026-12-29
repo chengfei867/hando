@@ -11,6 +11,13 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_REGEX = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\))/g;
+
+export function stripAnsi(input: string): string {
+  return input.replace(ANSI_ESCAPE_REGEX, "");
+}
+
 export interface DiscoveredModelsResult {
   models: string[];
   defaultModel?: string;

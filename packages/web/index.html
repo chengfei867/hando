@@ -4,6 +4,35 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Hando — 多 Agent 协同与交接工作台</title>
+    <style>
+      html[data-hando-theme="dark"],
+      html[data-hando-theme="dark"] body {
+        background-color: #0F1115;
+        color: #ECEEF2;
+        color-scheme: dark;
+      }
+    </style>
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem("hando:themeMode");
+          if (mode === "dark") {
+            document.documentElement.setAttribute("data-hando-theme", "dark");
+            document.documentElement.style.backgroundColor = "#0F1115";
+            document.addEventListener("DOMContentLoaded", function () {
+              if (document.body) document.body.style.backgroundColor = "#0F1115";
+            });
+          }
+          var loc = localStorage.getItem("hando:locale");
+          if (loc === "en") {
+            document.documentElement.lang = "en-US";
+            document.title = "Hando — Multi-Agent Orchestration & Handoff Workbench";
+          } else {
+            document.documentElement.lang = "zh-CN";
+          }
+        } catch (e) {}
+      })();
+    </script>
     <link
       rel="icon"
       type="image/svg+xml"

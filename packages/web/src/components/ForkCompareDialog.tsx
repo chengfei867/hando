@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Alert,
   Avatar,
   Box,
   Button,
@@ -33,6 +34,7 @@ import type {
   UnifiedEvent,
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
+import { formatTaskStatus } from "../i18n.js";
 import { DirectoryPickerDialog } from "./DirectoryPickerDialog.js";
 
 interface ForkCompareDialogProps {
@@ -120,7 +122,9 @@ export function ForkCompareDialog({
   const [prompt, setPrompt] = useState("");
   const [useWorktrees, setUseWorktrees] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [activeGroupId, setActiveGroupId] = useState<string>("");
+  const wasOpenRef = useRef(false);
 
   // Cascading Level 1 -> Level 2 -> Level 3 options
   const workspacesForSrcHarness = useMemo(() => {
@@ -138,29 +142,32 @@ export function ForkCompareDialog({
   );
 
   useEffect(() => {
-    if (!open) return;
-    if (initialGroupId) {
-      setActiveGroupId(initialGroupId);
-    } else if (forkGroups.length > 0 && !activeGroupId) {
-      setActiveGroupId(forkGroups[0].id);
-    }
+    if (open && !wasOpenRef.current) {
+      setSubmitError(null);
+      if (initialGroupId) {
+        setActiveGroupId(initialGroupId);
+      } else if (forkGroups.length > 0 && !activeGroupId) {
+        setActiveGroupId(forkGroups[0].id);
+      }
 
-    if (sourceTask) {
-      setContextMode("session");
-      setSrcHarnessId(sourceTask.activeHarnessId);
-      setSrcWorkspace(sourceTask.repoPath);
-      setSrcSessionId(sourceTask.id);
-      setFreshRepoPath(sourceTask.repoPath);
-    } else {
-      setContextMode("none");
-      setFreshRepoPath(defaultRepoPath);
-    }
+      if (sourceTask) {
+        setContextMode("session");
+        setSrcHarnessId(sourceTask.activeHarnessId);
+        setSrcWorkspace(sourceTask.repoPath);
+        setSrcSessionId(sourceTask.id);
+        setFreshRepoPath(sourceTask.repoPath);
+      } else {
+        setContextMode("none");
+        setFreshRepoPath(defaultRepoPath);
+      }
 
-    if (availableHarnesses.length >= 2) {
-      setHarnessA(availableHarnesses[0].id);
-      setHarnessB(availableHarnesses[1].id);
+      if (availableHarnesses.length >= 2) {
+        setHarnessA(availableHarnesses[0].id);
+        setHarnessB(availableHarnesses[1].id);
+      }
     }
-  }, [open, initialGroupId, sourceTask?.id, defaultRepoPath]);
+    wasOpenRef.current = open;
+  }, [open, initialGroupId, sourceTask, defaultRepoPath, availableHarnesses, forkGroups, activeGroupId]);
 
   // Keep cascading level 2 & 3 valid when level 1 changes
   useEffect(() => {
@@ -197,6 +204,7 @@ export function ForkCompareDialog({
     e.preventDefault();
     if (!prompt.trim()) return;
     setBusy(true);
+    setSubmitError(null);
     try {
       const res = await fetch("/api/fork-compare", {
         method: "POST",
@@ -209,18 +217,32 @@ export function ForkCompareDialog({
           harnessB,
           useWorktrees,
           autoRun: true,
+          locale: isZh ? "zh" : "en",
         }),
       });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          group: ForkCompareGroup;
-          leftTask: TaskWorkspace;
-          rightTask: TaskWorkspace;
-        };
-        onForkCreated(data);
-        setActiveGroupId(data.group.id);
-        setPrompt("");
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setSubmitError(
+          err.error || (isZh ? "启动分叉对比失败，请检查工作区路径。" : "Failed to start Fork & Compare."),
+        );
+        return;
       }
+      const data = (await res.json()) as {
+        group: ForkCompareGroup;
+        leftTask: TaskWorkspace;
+        rightTask: TaskWorkspace;
+      };
+      onForkCreated(data);
+      setActiveGroupId(data.group.id);
+      setPrompt("");
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error
+          ? err.message
+          : isZh
+            ? "启动分叉对比失败，请检查守护进程连接。"
+            : "Failed to start Fork & Compare.",
+      );
     } finally {
       setBusy(false);
     }
@@ -263,9 +285,11 @@ export function ForkCompareDialog({
                   ? "success"
                   : task.status === "failed"
                     ? "error"
-                    : "default"
+                    : task.status === "waiting_approval" || task.status === "blocked"
+                      ? "warning"
+                      : "default"
             }
-            label={task.status}
+            label={formatTaskStatus(task.status, isZh)}
           />
         </Stack>
 
@@ -330,6 +354,12 @@ export function ForkCompareDialog({
           <Stack spacing={2.25}>
             <form onSubmit={handleStartFork}>
               <Stack spacing={2}>
+                {submitError && (
+                  <Alert severity="error" variant="outlined" sx={{ borderRadius: "10px", fontSize: 12.5 }}>
+                    {submitError}
+                  </Alert>
+                )}
+
                 {/* Context Mode Switcher Cards */}
                 <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 1.25 }}>
                   <Paper

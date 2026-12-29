@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type {
   HarnessDescriptor,
@@ -11,11 +11,21 @@ import type {
   HarnessQuotaSnapshot,
 } from "@hando/protocol";
 
+import {
+  BaseCliHarnessAdapter,
+  dedupeModels,
+  probeBinaryVersion,
+  resolveBinary,
+  stripAnsi,
+  type DiscoveredModelsResult,
+} from "../base.js";
+
 const execFileAsync = promisify(execFile);
 
 export function parseAgyUsageOutput(raw: string): HarnessQuotaBucket[] {
   const buckets: HarnessQuotaBucket[] = [];
-  for (const line of raw.split(/\r?\n/)) {
+  const cleanRaw = stripAnsi(raw);
+  for (const line of cleanRaw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     const cols = trimmed.split("\t").map((c) => c.trim());
@@ -53,12 +63,36 @@ export function parseAgyUsageOutput(raw: string): HarnessQuotaBucket[] {
     return rank(a.label) - rank(b.label);
   });
 }
-import {
-  BaseCliHarnessAdapter,
-  dedupeModels,
-  resolveBinary,
-  type DiscoveredModelsResult,
-} from "../base.js";
+
+async function resolveConfiguredAgyBinary(): Promise<
+  { name: string; path: string; isDuagy: boolean } | undefined
+> {
+  const envBin = process.env.HANDO_AGY_BIN?.trim();
+  if (envBin) {
+    const resolved =
+      envBin.includes("/") || envBin.includes("\\")
+        ? existsSync(envBin)
+          ? envBin
+          : undefined
+        : await resolveBinary(envBin);
+    if (resolved) {
+      return {
+        name: envBin,
+        path: resolved,
+        isDuagy: basename(envBin) === "duagy" || basename(resolved) === "duagy",
+      };
+    }
+  }
+  const agyPath = await resolveBinary("agy");
+  if (agyPath) {
+    return { name: "agy", path: agyPath, isDuagy: false };
+  }
+  const duagyPath = await resolveBinary("duagy");
+  if (duagyPath) {
+    return { name: "duagy", path: duagyPath, isDuagy: true };
+  }
+  return undefined;
+}
 
 export class AntigravityAdapter extends BaseCliHarnessAdapter {
   readonly descriptor: HarnessDescriptor = {
@@ -135,11 +169,49 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
     };
   }
 
+  override async detect() {
+    const envBin = process.env.HANDO_AGY_BIN?.trim();
+    if (!envBin) {
+      return super.detect();
+    }
+    const checkedAt = new Date().toISOString();
+    const resolved = await resolveConfiguredAgyBinary();
+    const discovered = await this.discoverModels().catch(
+      (): DiscoveredModelsResult => ({ models: [] }),
+    );
+    if (!resolved) {
+      return {
+        id: this.descriptor.id,
+        descriptor: this.descriptor,
+        installed: false,
+        detectedTransports: [],
+        discoveredModels: discovered.models,
+        defaultModel: discovered.defaultModel,
+        modelSource: discovered.source,
+        checkedAt,
+      };
+    }
+    const version = await probeBinaryVersion(resolved.path);
+    return {
+      id: this.descriptor.id,
+      descriptor: this.descriptor,
+      installed: true,
+      binaryName: resolved.name,
+      binaryPath: resolved.path,
+      version,
+      detectedTransports: this.inferDetectedTransports([basename(resolved.name)]),
+      discoveredModels: discovered.models,
+      defaultModel: discovered.defaultModel,
+      modelSource: discovered.source,
+      checkedAt,
+    };
+  }
+
   override async fetchQuota(): Promise<HarnessQuotaSnapshot> {
     const checkedAt = new Date().toISOString();
-    const agyBin = await resolveBinary("agy");
-    const duagyBin = agyBin ? undefined : await resolveBinary("duagy");
-    const binPath = agyBin ?? duagyBin;
+    const resolved = await resolveConfiguredAgyBinary();
+    const binPath = resolved?.path;
+    const isDuagy = resolved?.isDuagy ?? false;
     if (!binPath) {
       return {
         harnessId: "agy",
@@ -151,7 +223,8 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
       };
     }
 
-    const args = agyBin ? ["usage"] : ["--", "usage"];
+    const args = isDuagy ? ["--", "usage"] : ["usage"];
+    const sourceLabel = isDuagy ? "duagy -- usage" : `${basename(resolved!.name)} usage`;
     try {
       const { stdout, stderr } = await execFileAsync(binPath, args, {
         timeout: 12000,
@@ -164,7 +237,7 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
           status: "unavailable",
           buckets: [],
           metrics: [],
-          source: agyBin ? "agy usage" : "duagy -- usage",
+          source: sourceLabel,
           note: "暂未获取到 Antigravity 额度信息（请确认已登录）",
           checkedAt,
         };
@@ -190,7 +263,7 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
         primaryPercent: primary.remainingPercent,
         buckets,
         metrics: [],
-        source: agyBin ? "agy usage" : "duagy -- usage",
+        source: sourceLabel,
         checkedAt,
       };
     } catch (err) {
@@ -199,7 +272,7 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
         status: "error",
         buckets: [],
         metrics: [],
-        source: agyBin ? "agy usage" : "duagy -- usage",
+        source: sourceLabel,
         note: err instanceof Error ? err.message.slice(0, 180) : "查询额度超时或失败",
         checkedAt,
       };
@@ -207,8 +280,9 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
   }
 
   async buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan> {
-    const command = (await resolveBinary("agy")) ? "agy" : "duagy";
-    const isDuagy = command === "duagy";
+    const envBin = process.env.HANDO_AGY_BIN?.trim();
+    const command = envBin || ((await resolveBinary("agy")) ? "agy" : "duagy");
+    const isDuagy = basename(command) === "duagy";
     const transport =
       request.transport ?? (request.prompt ? "stream-json" : "pty");
     const env = request.model?.trim() ? { AGY_MODEL: request.model.trim() } : undefined;
@@ -230,12 +304,13 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
         effectivePrompt,
         "--output-format",
         "stream-json",
+        ...(!request.readonly ? ["--mode", "accept-edits"] : []),
         ...extraDirs.flatMap((dir) => ["--add-dir", dir]),
       ];
       if (request.model?.trim()) {
         agyArgs.push("--model", request.model.trim());
       }
-      if (request.sessionId?.trim()) {
+      if (!request.readonly && request.sessionId?.trim()) {
         agyArgs.push("--resume", request.sessionId.trim());
       }
       return {

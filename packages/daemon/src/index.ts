@@ -25,6 +25,11 @@ const { server, shutdown } = createDaemonServer({ host, port, workspaceRoot });
 server.listen(port, host, () => {
   console.log(`[hando-daemon] listening on http://${host}:${port}`);
   console.log(`[hando-daemon] workspace root: ${workspaceRoot}`);
+  // Pre-warm harness detection and live quota cache in background so initial UI loads are instant
+  const baseUrl = `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${port}`;
+  setTimeout(() => {
+    void fetch(`${baseUrl}/api/quotas`).catch(() => undefined);
+  }, 150);
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
