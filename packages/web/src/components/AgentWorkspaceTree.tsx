@@ -171,8 +171,14 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
     return filtered.length > 0 ? filtered : harnesses.filter((h) => h.installed);
   }, [harnesses, tasks]);
 
+  const lastHandledExpandAllRef = useRef(0);
+  const lastAutoExpandedTaskKeyRef = useRef("");
+
+  // Only expand all once when expandAllSignal actually increments (e.g. after import/fork),
+  // NEVER re-expand all folders on subsequent `tasks` updates while conversations are running!
   useEffect(() => {
-    if (expandAllSignal === 0) return;
+    if (expandAllSignal === 0 || expandAllSignal === lastHandledExpandAllRef.current) return;
+    lastHandledExpandAllRef.current = expandAllSignal;
     const nextAgents: Record<string, boolean> = {};
     const nextWorkspaces: Record<string, boolean> = {};
     for (const h of visibleHarnesses) {
@@ -186,15 +192,27 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
     setExpandedWorkspaces(nextWorkspaces);
   }, [expandAllSignal, visibleHarnesses, tasks]);
 
+  // Only auto-expand the active session's own Agent & Workspace when switching sessions
+  // (or when a session moves to a different harness/repo), preserving user collapse choices during runs.
+  const activeTask = useMemo(
+    () => tasks.find((t) => t.id === selectedTaskId),
+    [tasks, selectedTaskId],
+  );
+  const activeTaskLocationKey = activeTask
+    ? `${activeTask.id}::${activeTask.activeHarnessId}::${activeTask.repoPath}`
+    : "";
+
   useEffect(() => {
-    const active = tasks.find((t) => t.id === selectedTaskId);
-    if (!active) return;
-    const wsKey = `${active.activeHarnessId}::${active.repoPath}`;
+    if (!activeTask || !activeTaskLocationKey) return;
+    if (activeTaskLocationKey === lastAutoExpandedTaskKeyRef.current) return;
+    lastAutoExpandedTaskKeyRef.current = activeTaskLocationKey;
+
+    const wsKey = `${activeTask.activeHarnessId}::${activeTask.repoPath}`;
     setExpandedAgents((prev) =>
-      prev[active.activeHarnessId] ? prev : { ...prev, [active.activeHarnessId]: true },
+      prev[activeTask.activeHarnessId] ? prev : { ...prev, [activeTask.activeHarnessId]: true },
     );
     setExpandedWorkspaces((prev) => (prev[wsKey] ? prev : { ...prev, [wsKey]: true }));
-  }, [selectedTaskId, tasks]);
+  }, [activeTask, activeTaskLocationKey]);
 
   const query = filterText.trim().toLowerCase();
 
