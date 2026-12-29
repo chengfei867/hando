@@ -49,7 +49,7 @@ import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import CloudDownloadOutlinedIcon from "@mui/icons-material/CloudDownloadOutlined";
 import SyncRoundedIcon from "@mui/icons-material/SyncRounded";
-import { AnimatePresence, motion } from "framer-motion";
+import { motion } from "framer-motion";
 import type {
   BrowserStageState,
   ForkCompareGroup,
@@ -84,6 +84,27 @@ type PtyHandlers = {
 };
 
 const EASE_SILK: [number, number, number, number] = [0.22, 1, 0.36, 1];
+const LAST_SELECTED_TASK_KEY = "hando:lastSelectedTaskId";
+
+function readSavedTaskId(): string {
+  try {
+    return window.localStorage.getItem(LAST_SELECTED_TASK_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeSavedTaskId(taskId: string): void {
+  try {
+    if (taskId) {
+      window.localStorage.setItem(LAST_SELECTED_TASK_KEY, taskId);
+    } else {
+      window.localStorage.removeItem(LAST_SELECTED_TASK_KEY);
+    }
+  } catch {
+    // ignore private browsing / quota errors
+  }
+}
 
 export function App() {
   const [locale, setLocale] = useState<HandoffLocale>("zh");
@@ -93,6 +114,7 @@ export function App() {
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [stageOpen, setStageOpen] = useState(false);
+  const [hasOpenedStage, setHasOpenedStage] = useState(false);
   const [stageSize, setStageSize] = useState<StageSizeMode>("side");
   const [stageTab, setStageTab] = useState<StageTab>("browser");
   const [terminalAutoLaunchSignal, setTerminalAutoLaunchSignal] = useState(0);
@@ -102,7 +124,7 @@ export function App() {
   const [tasks, setTasks] = useState<TaskWorkspace[]>([]);
   const [eventsByTask, setEventsByTask] = useState<Record<string, UnifiedEvent[]>>({});
   const [forkGroups, setForkGroups] = useState<ForkCompareGroup[]>([]);
-  const [selectedTaskId, setSelectedTaskId] = useState<string>("");
+  const [selectedTaskId, setSelectedTaskId] = useState<string>(() => readSavedTaskId());
   const [workspaceRoot, setWorkspaceRoot] = useState<string>("");
   const [browser, setBrowser] = useState<BrowserStageState | null>(null);
   const [latestFrame, setLatestFrame] = useState<{
@@ -247,13 +269,21 @@ export function App() {
         setTasks(tData.tasks);
         setEventsByTask(tData.eventsByTask ?? {});
         setForkGroups(tData.forkGroups ?? []);
-        setSelectedTaskId((prev) => prev || tData.tasks[0]?.id || "");
+        const savedId = readSavedTaskId();
+        setSelectedTaskId((prev) => {
+          const preferred = prev || savedId;
+          if (preferred && tData.tasks.some((t) => t.id === preferred)) {
+            return preferred;
+          }
+          return tData.tasks[0]?.id || "";
+        });
         setBrowser(bData.browser);
         setDaemonError(null);
 
-        const firstTask = tData.tasks[0];
-        if (firstTask) {
-          await loadGitSnapshot(firstTask.worktreePath || firstTask.repoPath);
+        const activeTask =
+          (savedId ? tData.tasks.find((t) => t.id === savedId) : undefined) ?? tData.tasks[0];
+        if (activeTask) {
+          await loadGitSnapshot(activeTask.worktreePath || activeTask.repoPath);
         }
 
         if (refreshHarnesses) {
@@ -272,6 +302,18 @@ export function App() {
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (stageOpen) {
+      setHasOpenedStage(true);
+    }
+  }, [stageOpen]);
+
+  useEffect(() => {
+    if (selectedTask?.id) {
+      writeSavedTaskId(selectedTask.id);
+    }
+  }, [selectedTask?.id]);
 
   useEffect(() => {
     if (selectedTask) {
@@ -1140,7 +1182,7 @@ export function App() {
             })}
         </Menu>
 
-        {/* Main 3-region studio layout with silky Framer Motion transitions */}
+        {/* Main 3-region studio layout with unified width+margin transitions (zero center snap) */}
         <Box
           sx={{
             flex: 1,
@@ -1148,23 +1190,27 @@ export function App() {
             minHeight: 0,
             px: 1.5,
             pb: 1.5,
-            gap: 1.5,
             position: "relative",
+            overflow: "hidden",
           }}
         >
-          <AnimatePresence initial={false}>
-            {sidebarOpen && stageSize !== "fullscreen" && (
-              <motion.aside
-                key="sidebar"
-                initial={{ width: 0, opacity: 0 }}
-                animate={{ width: 268, opacity: 1 }}
-                exit={{ width: 0, opacity: 0 }}
-                transition={{ duration: 0.24, ease: EASE_SILK }}
-                style={{
+          {/* Left Sidebar Wrapper — stays mounted and smoothly animates width + right margin in lockstep */}
+          {(() => {
+            const showSidebar = sidebarOpen && stageSize !== "fullscreen";
+            return (
+              <Box
+                component="aside"
+                aria-hidden={!showSidebar}
+                sx={{
+                  width: showSidebar ? 268 : 0,
+                  mr: showSidebar ? 1.5 : 0,
                   flexShrink: 0,
                   overflow: "hidden",
                   display: "flex",
                   flexDirection: "column",
+                  transition:
+                    "width 280ms cubic-bezier(0.22, 1, 0.36, 1), margin-right 280ms cubic-bezier(0.22, 1, 0.36, 1)",
+                  willChange: "width, margin-right",
                 }}
               >
                 <Box
@@ -1175,6 +1221,11 @@ export function App() {
                     flexDirection: "column",
                     minHeight: 0,
                     py: 0.25,
+                    opacity: showSidebar ? 1 : 0,
+                    transform: showSidebar ? "translateX(0)" : "translateX(-14px)",
+                    pointerEvents: showSidebar ? "auto" : "none",
+                    transition:
+                      "opacity 200ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1)",
                   }}
                 >
                   {/* Clean two-action tonal header: New Session + One-Click Import */}
@@ -1249,9 +1300,9 @@ export function App() {
                     isZh={isZh}
                   />
                 </Box>
-              </motion.aside>
-            )}
-          </AnimatePresence>
+              </Box>
+            );
+          })()}
 
           {/* Main Serene Conversation Canvas */}
           {stageSize !== "fullscreen" && (
@@ -1270,7 +1321,6 @@ export function App() {
                   t.palette.mode === "dark"
                     ? "0 4px 24px rgba(0,0,0,0.28)"
                     : "0 1px 2px rgba(15,23,42,0.03), 0 8px 28px rgba(15,23,42,0.04)",
-                transition: "all 280ms cubic-bezier(0.22, 1, 0.36, 1)",
               }}
             >
               {isTaskRunning && <LinearProgress sx={{ height: 2.5 }} />}
@@ -1530,41 +1580,48 @@ export function App() {
             </Paper>
           )}
 
-          {/* Collapsible & Smoothly Expandable Right Stage Card */}
-          <AnimatePresence initial={false}>
-            {stageOpen && (
-              <motion.section
-                key="stage"
-                initial={{ opacity: 0, x: 18 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 18 }}
-                transition={{ duration: 0.28, ease: EASE_SILK }}
-                style={{
-                  width: computedStageWidth,
-                  flexShrink: 0,
-                  minWidth: 0,
+          {/* Collapsible & Smoothly Expandable Right Stage Card — animated width + margin, zero jump */}
+          <Box
+            component="section"
+            aria-hidden={!stageOpen}
+            sx={{
+              width: stageOpen ? computedStageWidth : stageSize === "side" ? "0px" : "0%",
+              ml: stageOpen && stageSize !== "fullscreen" ? 1.5 : 0,
+              flexShrink: 0,
+              minWidth: 0,
+              overflow: "hidden",
+              display: "flex",
+              flexDirection: "column",
+              transition:
+                "width 300ms cubic-bezier(0.22, 1, 0.36, 1), margin-left 300ms cubic-bezier(0.22, 1, 0.36, 1)",
+              willChange: "width, margin-left",
+            }}
+          >
+            {hasOpenedStage && (
+              <Paper
+                elevation={0}
+                sx={{
+                  flex: 1,
+                  minHeight: 0,
+                  width: "100%",
+                  minWidth: stageSize === "fullscreen" ? "100%" : 420,
+                  borderRadius: "18px",
                   display: "flex",
                   flexDirection: "column",
-                  transition: "width 300ms cubic-bezier(0.22, 1, 0.36, 1)",
+                  overflow: "hidden",
+                  border: "1px solid",
+                  borderColor: "divider",
+                  opacity: stageOpen ? 1 : 0,
+                  transform: stageOpen ? "translateX(0)" : "translateX(16px)",
+                  pointerEvents: stageOpen ? "auto" : "none",
+                  transition:
+                    "opacity 220ms ease, transform 300ms cubic-bezier(0.22, 1, 0.36, 1)",
+                  boxShadow: (t) =>
+                    t.palette.mode === "dark"
+                      ? "0 4px 24px rgba(0,0,0,0.28)"
+                      : "0 1px 2px rgba(15,23,42,0.03), 0 8px 28px rgba(15,23,42,0.04)",
                 }}
               >
-                <Paper
-                  elevation={0}
-                  sx={{
-                    flex: 1,
-                    minHeight: 0,
-                    borderRadius: "18px",
-                    display: "flex",
-                    flexDirection: "column",
-                    overflow: "hidden",
-                    border: "1px solid",
-                    borderColor: "divider",
-                    boxShadow: (t) =>
-                      t.palette.mode === "dark"
-                        ? "0 4px 24px rgba(0,0,0,0.28)"
-                        : "0 1px 2px rgba(15,23,42,0.03), 0 8px 28px rgba(15,23,42,0.04)",
-                  }}
-                >
                   <Box
                     sx={{
                       display: "flex",
@@ -1779,9 +1836,8 @@ export function App() {
                     )}
                   </Box>
                 </Paper>
-              </motion.section>
             )}
-          </AnimatePresence>
+          </Box>
         </Box>
 
         <NewTaskDialog
