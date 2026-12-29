@@ -9,11 +9,13 @@ import {
   DialogContent,
   DialogTitle,
   FormControl,
+  FormControlLabel,
   InputLabel,
   MenuItem,
   Paper,
   Select,
   Stack,
+  Switch,
   TextField,
   Typography,
 } from "@mui/material";
@@ -21,12 +23,15 @@ import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
 import SwapHorizRoundedIcon from "@mui/icons-material/SwapHorizRounded";
+import CallSplitRoundedIcon from "@mui/icons-material/CallSplitRounded";
 import type {
   HandoffLocale,
   HandoffPacket,
+  HandoffTransferMode,
   HarnessDetectionResult,
   HarnessId,
   TaskWorkspace,
+  UnifiedEvent,
 } from "@hando/protocol";
 
 interface HandoffDialogProps {
@@ -38,7 +43,10 @@ interface HandoffDialogProps {
   onCommitted: (result: {
     packet: HandoffPacket;
     markdown: string;
+    mode: HandoffTransferMode;
     toHarnessId: HarnessId;
+    targetTask?: TaskWorkspace;
+    targetEvents?: UnifiedEvent[];
     autoRun: boolean;
   }) => void;
   onCopy: (text: string) => void;
@@ -57,6 +65,8 @@ export function HandoffDialog({
 }: HandoffDialogProps) {
   const isZh = locale === "zh";
   const [targetHarness, setTargetHarness] = useState<HarnessId>("codex");
+  const [handoffMode, setHandoffMode] = useState<HandoffTransferMode>("fork");
+  const [useWorktree, setUseWorktree] = useState(false);
   const [handoffNote, setHandoffNote] = useState("");
   const [previewMarkdown, setPreviewMarkdown] = useState("");
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -64,9 +74,12 @@ export function HandoffDialog({
 
   useEffect(() => {
     if (!open || !task) return;
-    const alt = harnesses.find((h) => h.id !== task.activeHarnessId && h.installed)?.id
-      ?? (task.activeHarnessId === "codex" ? "claude-code" : "codex");
+    const alt =
+      harnesses.find((h) => h.id !== task.activeHarnessId && h.installed)?.id ??
+      (task.activeHarnessId === "codex" ? "claude-code" : "codex");
     setTargetHarness(alt);
+    setHandoffMode("fork");
+    setUseWorktree(false);
     setHandoffNote("");
   }, [open, task, harnesses]);
 
@@ -83,6 +96,7 @@ export function HandoffDialog({
             taskId: task.id,
             fromHarnessId: task.activeHarnessId,
             toHarnessId: targetHarness,
+            handoffMode,
             handoffNote: handoffNote.trim() || undefined,
             locale,
             commit: false,
@@ -101,7 +115,7 @@ export function HandoffDialog({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [open, task, targetHarness, handoffNote, locale]);
+  }, [open, task, targetHarness, handoffMode, handoffNote, locale]);
 
   async function commitHandoff(autoRun: boolean) {
     if (!task) return;
@@ -114,6 +128,8 @@ export function HandoffDialog({
           taskId: task.id,
           fromHarnessId: task.activeHarnessId,
           toHarnessId: targetHarness,
+          handoffMode,
+          useWorktree: handoffMode === "fork" ? useWorktree : false,
           handoffNote: handoffNote.trim() || undefined,
           overrideMarkdown: previewMarkdown,
           locale,
@@ -122,11 +138,20 @@ export function HandoffDialog({
         }),
       });
       if (res.ok) {
-        const data = (await res.json()) as { packet: HandoffPacket; markdown: string };
+        const data = (await res.json()) as {
+          packet: HandoffPacket;
+          markdown: string;
+          mode: HandoffTransferMode;
+          targetTask?: TaskWorkspace;
+          targetEvents?: UnifiedEvent[];
+        };
         onCommitted({
           packet: data.packet,
           markdown: data.markdown,
+          mode: data.mode,
           toHarnessId: targetHarness,
+          targetTask: data.targetTask,
+          targetEvents: data.targetEvents,
           autoRun,
         });
         onClose();
@@ -139,15 +164,16 @@ export function HandoffDialog({
   return (
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="md">
       <DialogTitle sx={{ fontWeight: 600 }}>
-        {isZh ? "跨 Agent 无损交接（handoff/v0.1）" : "Cross-Agent Handoff (handoff/v0.1)"}
+        {isZh ? "跨 Agent 交接（handoff/v0.1）" : "Cross-Agent Handoff (handoff/v0.1)"}
       </DialogTitle>
       <DialogContent>
-        <Stack spacing={2.5} sx={{ mt: 1 }}>
+        <Stack spacing={2.25} sx={{ mt: 1 }}>
+          {/* Source -> Target */}
           <Paper
             variant="outlined"
             sx={{
               p: 2,
-              borderRadius: 3,
+              borderRadius: "14px",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
@@ -189,8 +215,101 @@ export function HandoffDialog({
             </FormControl>
           </Paper>
 
+          {/* Fork vs Transfer Mode Selection */}
+          <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 1.5 }}>
+            <Paper
+              variant="outlined"
+              onClick={() => setHandoffMode("fork")}
+              sx={{
+                p: 1.75,
+                borderRadius: "14px",
+                cursor: "pointer",
+                borderWidth: handoffMode === "fork" ? 2 : 1,
+                borderColor: handoffMode === "fork" ? "primary.main" : "divider",
+                bgcolor:
+                  handoffMode === "fork"
+                    ? (t) =>
+                        t.palette.mode === "dark"
+                          ? "rgba(138,180,248,0.10)"
+                          : "rgba(26,115,232,0.05)"
+                    : "transparent",
+                transition: "all 160ms ease",
+              }}
+            >
+              <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.5 }}>
+                <CallSplitRoundedIcon
+                  fontSize="small"
+                  color={handoffMode === "fork" ? "primary" : "action"}
+                />
+                <Typography variant="subtitle2" fontWeight={600}>
+                  {isZh ? "Fork 复制交接" : "Fork (Copy)"}
+                </Typography>
+              </Stack>
+              <Typography variant="caption" color="text.secondary" sx={{ display: "block", lineHeight: 1.5 }}>
+                {isZh
+                  ? "保留当前 Agent 下的原 Session 不变，在目标 Agent 同工作区下复制一个新 Session 继续推进。"
+                  : "Keep the original session intact and create a forked session under the target agent in the same workspace."}
+              </Typography>
+            </Paper>
+
+            <Paper
+              variant="outlined"
+              onClick={() => setHandoffMode("transfer")}
+              sx={{
+                p: 1.75,
+                borderRadius: "14px",
+                cursor: "pointer",
+                borderWidth: handoffMode === "transfer" ? 2 : 1,
+                borderColor: handoffMode === "transfer" ? "primary.main" : "divider",
+                bgcolor:
+                  handoffMode === "transfer"
+                    ? (t) =>
+                        t.palette.mode === "dark"
+                          ? "rgba(138,180,248,0.10)"
+                          : "rgba(26,115,232,0.05)"
+                    : "transparent",
+                transition: "all 160ms ease",
+              }}
+            >
+              <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.5 }}>
+                <SwapHorizRoundedIcon
+                  fontSize="small"
+                  color={handoffMode === "transfer" ? "primary" : "action"}
+                />
+                <Typography variant="subtitle2" fontWeight={600}>
+                  {isZh ? "完全交接（转移）" : "Full Transfer"}
+                </Typography>
+              </Stack>
+              <Typography variant="caption" color="text.secondary" sx={{ display: "block", lineHeight: 1.5 }}>
+                {isZh
+                  ? "将当前 Session 完整转移到目标 Agent 的同一工作区下，保留完整上下文历史并由其彻底接管。"
+                  : "Move this session completely to the target agent's workspace with full history preserved."}
+              </Typography>
+            </Paper>
+          </Box>
+
+          {handoffMode === "fork" && (
+            <FormControlLabel
+              control={
+                <Switch
+                  size="small"
+                  checked={useWorktree}
+                  onChange={(e) => setUseWorktree(e.target.checked)}
+                />
+              }
+              label={
+                <Typography variant="body2" color="text.secondary">
+                  {isZh
+                    ? "为复制出的新 Session 同时切出独立 Git Worktree（并行修改不冲突）"
+                    : "Isolate the forked session in its own Git Worktree"}
+                </Typography>
+              }
+            />
+          )}
+
           <TextField
             fullWidth
+            size="small"
             label={isZh ? "给下一棒的交接说明（可选）" : "Handoff Instruction (optional)"}
             placeholder={
               isZh
@@ -210,13 +329,13 @@ export function HandoffDialog({
             >
               <Stack direction="row" spacing={1} alignItems="center">
                 <Typography variant="subtitle2">
-                  {isZh ? "自动打包的交接上下文（发送前可直接微调）" : "Editable Handoff Packet"}
+                  {isZh ? "自动打包的交接上下文（可直接微调）" : "Editable Handoff Packet"}
                 </Typography>
                 {loadingPreview && <CircularProgress size={14} />}
                 <Chip
                   size="small"
                   variant="outlined"
-                  label={isZh ? "含实时 Git 快照与共享浏览器句柄" : "Live Git + Browser Handles"}
+                  label={isZh ? "含实时 Git 快照与共享浏览器句柄" : "Live Git + Browser"}
                 />
               </Stack>
               <Button
@@ -232,8 +351,8 @@ export function HandoffDialog({
             <TextField
               fullWidth
               multiline
-              minRows={10}
-              maxRows={16}
+              minRows={8}
+              maxRows={14}
               value={previewMarkdown}
               onChange={(e) => setPreviewMarkdown(e.target.value)}
               InputProps={{
@@ -254,10 +373,18 @@ export function HandoffDialog({
         <Button
           variant="outlined"
           disabled={submitting}
-          startIcon={<SwapHorizRoundedIcon />}
+          startIcon={
+            handoffMode === "fork" ? <CallSplitRoundedIcon /> : <SwapHorizRoundedIcon />
+          }
           onClick={() => void commitHandoff(false)}
         >
-          {isZh ? "保存交接包并切换" : "Save & Switch"}
+          {handoffMode === "fork"
+            ? isZh
+              ? "仅 Fork 复制过去"
+              : "Fork Only"
+            : isZh
+              ? "仅完全交接过去"
+              : "Transfer Only"}
         </Button>
         <Button
           variant="contained"
@@ -269,9 +396,13 @@ export function HandoffDialog({
             ? isZh
               ? "交接中…"
               : "Handing off…"
-            : isZh
-              ? "交接并立即让目标 Agent 执行"
-              : "Handoff & Run Now"}
+            : handoffMode === "fork"
+              ? isZh
+                ? "Fork 并立即让目标 Agent 执行"
+                : "Fork & Run Now"
+              : isZh
+                ? "完全交接并立即执行"
+                : "Transfer & Run Now"}
         </Button>
       </DialogActions>
     </Dialog>

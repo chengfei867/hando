@@ -17,6 +17,7 @@ test("claude-code adapter builds stream-json launch plan when prompt is provided
   const plan = await claude.buildLaunchPlan({
     cwd: "/tmp/demo",
     prompt: "Inspect failing tests",
+    model: "claude-sonnet-4-6",
     transport: "stream-json",
   });
 
@@ -28,5 +29,8 @@ test("claude-code adapter builds stream-json launch plan when prompt is provided
     "--output-format",
     "stream-json",
     "--verbose",
+    "--include-partial-messages",
+    "--model",
+    "claude-sonnet-4-6",
   ]);
 });

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   Box,
@@ -7,6 +7,7 @@ import {
   CircularProgress,
   IconButton,
   InputBase,
+  LinearProgress,
   Paper,
   Stack,
   Tooltip,
@@ -21,11 +22,13 @@ import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
 import StopRoundedIcon from "@mui/icons-material/StopRounded";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import PublicRoundedIcon from "@mui/icons-material/PublicRounded";
+import KeyboardReturnRoundedIcon from "@mui/icons-material/KeyboardReturnRounded";
 import type { BrowserStageState, WsClientMessage } from "@hando/protocol";
 
 interface BrowserStagePaneProps {
   browser: BrowserStageState | null;
   latestFrame: { data: string; width: number; height: number } | null;
+  stageSize: string;
   sendWs: (msg: WsClientMessage) => void;
   onStart: (url?: string) => Promise<void>;
   onStop: () => Promise<void>;
@@ -40,6 +43,7 @@ interface BrowserStagePaneProps {
 export function BrowserStagePane({
   browser,
   latestFrame,
+  stageSize,
   sendWs,
   onStart,
   onStop,
@@ -50,15 +54,53 @@ export function BrowserStagePane({
   getHarnessLabel,
   isZh,
 }: BrowserStagePaneProps) {
+  const viewportBoxRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [urlDraft, setUrlDraft] = useState(browser?.currentUrl ?? "https://example.com");
+  const [editingUrl, setEditingUrl] = useState(false);
+  const [navigating, setNavigating] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (browser?.currentUrl) {
+    if (!editingUrl && browser?.currentUrl) {
       setUrlDraft(browser.currentUrl);
     }
-  }, [browser?.currentUrl]);
+  }, [browser?.currentUrl, editingUrl]);
+
+  const isRunning = browser?.status === "running";
+  const isStarting = browser?.status === "starting" || busy;
+  const isHuman = browser?.takeoverMode === "human";
+
+  // Dynamically sync real Chromium viewport to fill 100% of the canvas area cleanly.
+  // Guard against recursive webdriver pages (e.g. if shared browser ever opens Hando itself).
+  const syncViewportSize = useCallback(() => {
+    if ((window as unknown as Record<string, unknown>).__HANDO_MANAGED_BROWSER__) return;
+    const box = viewportBoxRef.current;
+    if (!box) return;
+    const rect = box.getBoundingClientRect();
+    if (rect.width < 200 || rect.height < 280) return;
+    const targetW = Math.round(rect.width);
+    const targetH = Math.round(rect.height);
+    sendWs({ type: "browser_resize", width: targetW, height: targetH });
+  }, [sendWs]);
+
+  useEffect(() => {
+    const box = viewportBoxRef.current;
+    if (!box) return;
+    let timer: number | undefined;
+    const observer = new ResizeObserver(() => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(syncViewportSize, 180);
+    });
+    observer.observe(box);
+    if (isRunning) {
+      timer = window.setTimeout(syncViewportSize, 140);
+    }
+    return () => {
+      window.clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [isRunning, stageSize, syncViewportSize]);
 
   useEffect(() => {
     if (!latestFrame || !canvasRef.current) return;
@@ -68,28 +110,35 @@ export function BrowserStagePane({
 
     const img = new Image();
     img.onload = () => {
-      if (canvas.width !== latestFrame.width || canvas.height !== latestFrame.height) {
-        canvas.width = latestFrame.width;
-        canvas.height = latestFrame.height;
+      if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+        canvas.width = img.naturalWidth || latestFrame.width;
+        canvas.height = img.naturalHeight || latestFrame.height;
       }
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     };
     img.src = `data:image/jpeg;base64,${latestFrame.data}`;
   }, [latestFrame]);
 
-  const isRunning = browser?.status === "running";
-  const isStarting = browser?.status === "starting" || busy;
-  const isHuman = browser?.takeoverMode === "human";
-
   function toViewportCoords(e: React.MouseEvent<HTMLCanvasElement>) {
     const canvas = canvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
-    const scaleX = (browser?.viewportWidth ?? 1280) / rect.width;
-    const scaleY = (browser?.viewportHeight ?? 800) / rect.height;
+    const viewW = browser?.viewportWidth ?? canvas.width ?? 960;
+    const viewH = browser?.viewportHeight ?? canvas.height ?? 760;
+
+    // Account for object-fit: contain letterboxing if any
+    const scale = Math.min(rect.width / viewW, rect.height / viewH);
+    const renderedW = viewW * scale;
+    const renderedH = viewH * scale;
+    const offsetX = (rect.width - renderedW) / 2;
+    const offsetY = (rect.height - renderedH) / 2;
+
+    const relX = (e.clientX - rect.left - offsetX) / scale;
+    const relY = (e.clientY - rect.top - offsetY) / scale;
+
     return {
-      x: Math.max(0, (e.clientX - rect.left) * scaleX),
-      y: Math.max(0, (e.clientY - rect.top) * scaleY),
+      x: Math.max(0, Math.min(viewW, relX)),
+      y: Math.max(0, Math.min(viewH, relY)),
     };
   }
 
@@ -134,60 +183,93 @@ export function BrowserStagePane({
     setBusy(true);
     try {
       await onStart(urlDraft);
+      window.setTimeout(syncViewportSize, 220);
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleNavigateSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!urlDraft.trim()) return;
-    await onNavigate(urlDraft.trim());
+  async function submitNavigate(e?: React.FormEvent) {
+    e?.preventDefault();
+    const target = urlDraft.trim();
+    if (!target) return;
+    setEditingUrl(false);
+    setNavigating(true);
+    try {
+      await onNavigate(target);
+      window.setTimeout(syncViewportSize, 200);
+    } finally {
+      setNavigating(false);
+    }
   }
 
   return (
-    <Box sx={{ display: "flex", flexDirection: "column", height: "100%", gap: 1.5 }}>
+    <Box sx={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, gap: 1.25 }}>
       <Paper
         variant="outlined"
         component="form"
-        onSubmit={handleNavigateSubmit}
+        onSubmit={submitNavigate}
         sx={{
           display: "flex",
           alignItems: "center",
           gap: 0.5,
-          px: 1,
-          py: 0.5,
-          borderRadius: 999,
+          px: 0.75,
+          py: 0.4,
+          borderRadius: "12px",
           bgcolor: "action.hover",
-          borderColor: "divider",
+          borderColor: editingUrl ? "primary.main" : "divider",
+          transition: "border-color 160ms ease",
         }}
       >
         <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("back")}>
-          <ArrowBackRoundedIcon fontSize="small" />
+          <ArrowBackRoundedIcon sx={{ fontSize: 17 }} />
         </IconButton>
         <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("forward")}>
-          <ArrowForwardRoundedIcon fontSize="small" />
+          <ArrowForwardRoundedIcon sx={{ fontSize: 17 }} />
         </IconButton>
         <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("reload")}>
-          <RefreshRoundedIcon fontSize="small" />
+          <RefreshRoundedIcon sx={{ fontSize: 17 }} />
         </IconButton>
 
         <InputBase
           value={urlDraft}
+          onFocus={() => setEditingUrl(true)}
+          onBlur={() => setEditingUrl(false)}
           onChange={(e) => setUrlDraft(e.target.value)}
-          placeholder="https://..."
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              void submitNavigate();
+            }
+          }}
+          placeholder={isZh ? "输入网址并按 Enter 访问…" : "Enter URL and press Enter…"}
           sx={{
             flex: 1,
             fontSize: 12.5,
             fontFamily: '"JetBrains Mono", monospace',
-            px: 1,
+            px: 0.75,
           }}
         />
+
+        <Tooltip title={isZh ? "访问该网址 (Enter)" : "Go (Enter)"}>
+          <IconButton
+            type="submit"
+            size="small"
+            color="primary"
+            disabled={navigating || !urlDraft.trim()}
+          >
+            {navigating ? (
+              <CircularProgress size={14} />
+            ) : (
+              <KeyboardReturnRoundedIcon sx={{ fontSize: 17 }} />
+            )}
+          </IconButton>
+        </Tooltip>
 
         {isRunning ? (
           <Tooltip title={isZh ? "关闭共享浏览器" : "Stop browser"}>
             <IconButton size="small" color="error" onClick={() => void onStop()}>
-              <StopRoundedIcon fontSize="small" />
+              <StopRoundedIcon sx={{ fontSize: 17 }} />
             </IconButton>
           </Tooltip>
         ) : (
@@ -199,7 +281,7 @@ export function BrowserStagePane({
               isStarting ? <CircularProgress size={14} color="inherit" /> : <PlayArrowRoundedIcon />
             }
             onClick={() => void handleStartClick()}
-            sx={{ px: 1.75 }}
+            sx={{ px: 1.5, height: 30 }}
           >
             {isStarting ? (isZh ? "启动中…" : "Starting…") : isZh ? "启动" : "Start"}
           </Button>
@@ -236,24 +318,25 @@ export function BrowserStagePane({
       </Stack>
 
       {isHuman && isRunning && (
-        <Alert severity="warning" sx={{ py: 0.25, borderRadius: 3, fontSize: 12.5 }}>
+        <Alert severity="warning" sx={{ py: 0.25, borderRadius: "10px", fontSize: 12 }}>
           {isZh
-            ? "点击下方实时画面即可操作网页、完成登录或验证码；交还后登录态与页面现场会完整保留给当前或交接后的 Agent。"
-            : "Click the live canvas to interact, log in, or solve prompts. State stays preserved on hand back."}
+            ? "点击下方画面即可操作网页、登录或输入；提示：点右上角「宽屏」或「全屏展开」可获得完整大屏浏览体验。"
+            : "Click the live canvas to interact directly. Use Wide or Fullscreen for full desktop browsing."}
         </Alert>
       )}
 
       {browser?.lastError && (
-        <Alert severity="error" sx={{ py: 0.25, borderRadius: 3, fontSize: 12.5 }}>
+        <Alert severity="error" sx={{ py: 0.25, borderRadius: "10px", fontSize: 12 }}>
           {browser.lastError}
         </Alert>
       )}
 
       <Box
+        ref={viewportBoxRef}
         sx={{
           flex: 1,
-          minHeight: 300,
-          borderRadius: 4,
+          minHeight: 0,
+          borderRadius: "12px",
           overflow: "hidden",
           border: "1px solid",
           borderColor: isHuman && isRunning ? "warning.main" : "divider",
@@ -264,6 +347,12 @@ export function BrowserStagePane({
           position: "relative",
         }}
       >
+        {(navigating || isStarting) && (
+          <LinearProgress
+            sx={{ position: "absolute", top: 0, left: 0, right: 0, height: 2.5, zIndex: 2 }}
+          />
+        )}
+
         {isRunning ? (
           <canvas
             ref={canvasRef}
@@ -293,8 +382,8 @@ export function BrowserStagePane({
               </Typography>
               <Typography variant="body2" color="text.secondary">
                 {isZh
-                  ? "点击启动后将自动拉起持久化 Chromium（CDP + Browser MCP），所有 Agent 共用登录态，支持随时人工接管。"
-                  : "Launch a persistent Chromium instance exposed via CDP & Browser MCP with instant human takeover."}
+                  ? "点击启动后将拉起自适应分辨率的持久化 Chromium（CDP + Browser MCP），换 Agent 不丢登录态，支持随时人工接管。"
+                  : "Launch a responsive persistent Chromium instance exposed via CDP & Browser MCP."}
               </Typography>
             </Box>
             <Button
@@ -317,24 +406,20 @@ export function BrowserStagePane({
         )}
       </Box>
 
-      <Stack
-        direction="row"
-        alignItems="center"
-        justifyContent="space-between"
-        sx={{ px: 0.5 }}
-      >
+      <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ px: 0.5 }}>
         <Typography variant="caption" color="text.secondary" noWrap>
-          CDP: <code>{browser?.cdpEndpoint ?? "http://127.0.0.1:9222"}</code>
+          {browser?.viewportWidth}×{browser?.viewportHeight} · CDP{" "}
+          <code>{browser?.cdpEndpoint ?? "http://127.0.0.1:9222"}</code>
         </Typography>
         {browser?.mcpConfigPath && (
           <Button
             size="small"
             variant="text"
-            endIcon={<ContentCopyRoundedIcon sx={{ fontSize: 14 }} />}
+            endIcon={<ContentCopyRoundedIcon sx={{ fontSize: 13 }} />}
             onClick={() => onCopy(browser.mcpConfigPath!)}
-            sx={{ fontSize: 12 }}
+            sx={{ fontSize: 11.5 }}
           >
-            {isZh ? "复制 Browser MCP 配置路径" : "Copy MCP Config"}
+            {isZh ? "复制 MCP 路径" : "Copy MCP"}
           </Button>
         )}
       </Stack>

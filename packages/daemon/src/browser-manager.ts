@@ -144,8 +144,8 @@ export class BrowserManager {
       executablePath: findBrowserExecutable(),
       takeoverMode: "agent",
       attachedHarnessId: "claude-code",
-      viewportWidth: 1280,
-      viewportHeight: 800,
+      viewportWidth: 960,
+      viewportHeight: 760,
       consoleLogs: [],
     };
   }
@@ -206,6 +206,9 @@ export class BrowserManager {
       });
 
       const page = context.pages()[0] ?? (await context.newPage());
+      await context.addInitScript(() => {
+        (globalThis as Record<string, unknown>).__HANDO_MANAGED_BROWSER__ = true;
+      });
       const cdp = await context.newCDPSession(page);
 
       this.context = context;
@@ -258,7 +261,7 @@ export class BrowserManager {
 
       await cdp.send("Page.startScreencast", {
         format: "jpeg",
-        quality: 68,
+        quality: 85,
         maxWidth: this.state.viewportWidth,
         maxHeight: this.state.viewportHeight,
         everyNthFrame: 1,
@@ -268,9 +271,12 @@ export class BrowserManager {
       this.state.status = "running";
       this.emitState();
 
-      await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+      await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 20000 }).catch((err) => {
+        this.state.lastError = err instanceof Error ? err.message : String(err);
+      });
       this.state.currentUrl = page.url();
       this.state.title = await page.title().catch(() => undefined);
+      await this.pushSnapshotFrame();
       this.emitState();
 
       return this.state;
@@ -298,37 +304,98 @@ export class BrowserManager {
     return this.state;
   }
 
+  async resizeViewport(rawWidth: number, rawHeight: number): Promise<BrowserStageState> {
+    const width = Math.max(420, Math.min(1920, Math.round(rawWidth)));
+    const height = Math.max(460, Math.min(1400, Math.round(rawHeight)));
+
+    if (
+      Math.abs(width - this.state.viewportWidth) < 16 &&
+      Math.abs(height - this.state.viewportHeight) < 16
+    ) {
+      return this.state;
+    }
+
+    this.state.viewportWidth = width;
+    this.state.viewportHeight = height;
+
+    if (this.page && this.cdp && this.state.status === "running") {
+      await this.page.setViewportSize({ width, height }).catch(() => {});
+      await this.cdp.send("Page.stopScreencast").catch(() => {});
+      await this.cdp
+        .send("Page.startScreencast", {
+          format: "jpeg",
+          quality: 85,
+          maxWidth: width,
+          maxHeight: height,
+          everyNthFrame: 1,
+        })
+        .catch(() => {});
+      await this.pushSnapshotFrame();
+    }
+    this.emitState();
+    return this.state;
+  }
+
+  private async pushSnapshotFrame(): Promise<void> {
+    if (!this.cdp || this.state.status !== "running") return;
+    try {
+      const shot = (await this.cdp.send("Page.captureScreenshot", {
+        format: "jpeg",
+        quality: 85,
+      })) as { data?: string };
+      if (shot?.data) {
+        const frame = {
+          data: shot.data,
+          width: this.state.viewportWidth,
+          height: this.state.viewportHeight,
+        };
+        this.lastFrame = frame;
+        this.callbacks.onFrame(frame);
+      }
+    } catch {
+      // ignore if page is mid-navigation
+    }
+  }
+
   async navigate(rawUrl: string): Promise<BrowserStageState> {
+    const trimmed = rawUrl.trim();
     const normalized =
-      rawUrl.startsWith("http://") || rawUrl.startsWith("https://") || rawUrl.startsWith("about:")
-        ? rawUrl
-        : `https://${rawUrl}`;
+      trimmed.startsWith("http://") ||
+      trimmed.startsWith("https://") ||
+      trimmed.startsWith("about:") ||
+      trimmed.startsWith("data:")
+        ? trimmed
+        : `https://${trimmed}`;
     this.state.currentUrl = normalized;
+    this.state.lastError = undefined;
 
     if (!this.page || this.state.status !== "running") {
       return this.start(normalized);
     }
 
-    await this.page.goto(normalized, { waitUntil: "domcontentloaded", timeout: 15000 }).catch((err) => {
+    await this.page.goto(normalized, { waitUntil: "domcontentloaded", timeout: 20000 }).catch((err) => {
       this.state.lastError = err instanceof Error ? err.message : String(err);
     });
     this.state.currentUrl = this.page.url();
     this.state.title = await this.page.title().catch(() => undefined);
+    await this.pushSnapshotFrame();
     this.emitState();
     return this.state;
   }
 
   async pageAction(action: "back" | "forward" | "reload"): Promise<BrowserStageState> {
     if (!this.page) return this.state;
+    this.state.lastError = undefined;
     if (action === "back") {
       await this.page.goBack({ timeout: 8000 }).catch(() => {});
     } else if (action === "forward") {
       await this.page.goForward({ timeout: 8000 }).catch(() => {});
     } else {
-      await this.page.reload({ waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
+      await this.page.reload({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
     }
     this.state.currentUrl = this.page.url();
     this.state.title = await this.page.title().catch(() => undefined);
+    await this.pushSnapshotFrame();
     this.emitState();
     return this.state;
   }

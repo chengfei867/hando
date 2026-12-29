@@ -8,6 +8,28 @@ export type TaskStatus =
   | "completed"
   | "failed";
 
+export type HandoffTransferMode = "fork" | "transfer";
+
+export interface ImportedSessionOrigin {
+  harnessId: HarnessId;
+  externalId: string;
+  sourcePath: string;
+  importedAt: string;
+}
+
+export interface DiscoveredExternalSession {
+  harnessId: HarnessId;
+  externalId: string;
+  title: string;
+  repoPath: string;
+  branch?: string;
+  model?: string;
+  messageCount: number;
+  updatedAt: string;
+  sourcePath: string;
+  alreadyImported: boolean;
+}
+
 export interface TaskWorkspace {
   id: string;
   title: string;
@@ -20,6 +42,13 @@ export interface TaskWorkspace {
   deadEnds: string[];
   parentTaskId?: string;
   forkGroupId?: string;
+  handoffOrigin?: {
+    mode: HandoffTransferMode;
+    fromTaskId: string;
+    fromHarnessId: HarnessId;
+    packetId: string;
+  };
+  importedFrom?: ImportedSessionOrigin;
   status: TaskStatus;
   createdAt: string;
   updatedAt: string;
@@ -45,10 +74,15 @@ export type UnifiedEvent =
   | (BaseUnifiedEvent & {
       type: "user_message";
       content: string;
+      isHandoffPayload?: boolean;
+      handoffPacketId?: string;
     })
   | (BaseUnifiedEvent & {
       type: "assistant_message";
       content: string;
+      thinking?: string;
+      thinkingStreaming?: boolean;
+      model?: string;
       streaming?: boolean;
     })
   | (BaseUnifiedEvent & {
@@ -72,8 +106,10 @@ export type UnifiedEvent =
   | (BaseUnifiedEvent & {
       type: "handoff_created";
       packetId: string;
+      mode?: HandoffTransferMode;
       fromHarnessId: HarnessId;
       toHarnessId: HarnessId;
+      targetTaskId?: string;
       filePath?: string;
       markdown?: string;
     })

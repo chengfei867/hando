@@ -54,7 +54,7 @@ export function DiffStagePane({ git, worktreePath, onRefresh, isZh }: DiffStageP
         </Tooltip>
       </Stack>
 
-      <Paper variant="outlined" sx={{ p: 2, borderRadius: 3 }}>
+      <Paper variant="outlined" sx={{ p: 2, borderRadius: "12px" }}>
         <Typography variant="subtitle2" gutterBottom>
           {isZh
             ? `未提交变更文件 (${git?.changedFiles.length ?? 0})`
@@ -91,7 +91,7 @@ export function DiffStagePane({ git, worktreePath, onRefresh, isZh }: DiffStageP
           variant="outlined"
           sx={{
             p: 1.5,
-            borderRadius: 3,
+            borderRadius: "12px",
             flex: 1,
             overflow: "auto",
             bgcolor: (theme) => (theme.palette.mode === "dark" ? "#111318" : "#FAFBFD"),

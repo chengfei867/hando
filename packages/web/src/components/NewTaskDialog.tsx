@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Button,
   Dialog,
@@ -20,6 +20,7 @@ import type { HarnessDetectionResult, HarnessId } from "@hando/protocol";
 interface NewTaskDialogProps {
   open: boolean;
   defaultRepoPath: string;
+  defaultHarnessId?: HarnessId;
   harnesses: HarnessDetectionResult[];
   onClose: () => void;
   onCreate: (input: {
@@ -34,6 +35,7 @@ interface NewTaskDialogProps {
 export function NewTaskDialog({
   open,
   defaultRepoPath,
+  defaultHarnessId,
   harnesses,
   onClose,
   onCreate,
@@ -41,9 +43,16 @@ export function NewTaskDialog({
 }: NewTaskDialogProps) {
   const [title, setTitle] = useState("");
   const [repoPath, setRepoPath] = useState(defaultRepoPath);
-  const [harnessId, setHarnessId] = useState<HarnessId>("claude-code");
-  const [useWorktree, setUseWorktree] = useState(true);
+  const [harnessId, setHarnessId] = useState<HarnessId>(defaultHarnessId ?? "claude-code");
+  const [useWorktree, setUseWorktree] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setRepoPath(defaultRepoPath);
+      if (defaultHarnessId) setHarnessId(defaultHarnessId);
+    }
+  }, [open, defaultRepoPath, defaultHarnessId]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -67,14 +76,14 @@ export function NewTaskDialog({
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
       <form onSubmit={handleSubmit}>
         <DialogTitle sx={{ fontWeight: 600 }}>
-          {isZh ? "新建 Agent 任务工作区" : "New Agent Task"}
+          {isZh ? "新建 Agent Session" : "New Agent Session"}
         </DialogTitle>
         <DialogContent>
-          <Stack spacing={2.5} sx={{ mt: 1 }}>
+          <Stack spacing={2.25} sx={{ mt: 1 }}>
             <TextField
               autoFocus
               fullWidth
-              label={isZh ? "任务标题" : "Task Title"}
+              label={isZh ? "会话标题" : "Session Title"}
               placeholder={
                 isZh ? "例如：重构支付回调重试逻辑并补齐单测" : "e.g. Refactor webhook retries"
               }
@@ -85,19 +94,21 @@ export function NewTaskDialog({
 
             <TextField
               fullWidth
-              label={isZh ? "本地代码仓库目录" : "Repository Directory"}
+              label={isZh ? "所属工作区 / 本地项目路径" : "Workspace / Repo Path"}
               value={repoPath}
               onChange={(e) => setRepoPath(e.target.value)}
               helperText={
-                isZh ? "默认使用当前守护进程所在工作区" : "Defaults to current daemon workspace"
+                isZh
+                  ? "会话将归档在左侧「对应 Agent → 该项目目录」下"
+                  : "Grouped under Agent → Workspace in the left tree"
               }
             />
 
             <FormControl fullWidth>
-              <InputLabel>{isZh ? "初始执行 Harness" : "Initial Harness"}</InputLabel>
+              <InputLabel>{isZh ? "所属 Agent Harness" : "Agent Harness"}</InputLabel>
               <Select
                 value={harnessId}
-                label={isZh ? "初始执行 Harness" : "Initial Harness"}
+                label={isZh ? "所属 Agent Harness" : "Agent Harness"}
                 onChange={(e) => setHarnessId(e.target.value as HarnessId)}
               >
                 {harnesses.map((h) => (
@@ -125,12 +136,12 @@ export function NewTaskDialog({
               label={
                 <span>
                   <Typography variant="body2" fontWeight={500}>
-                    {isZh ? "创建独立 Git Worktree 隔离工作区" : "Isolate in dedicated Git Worktree"}
+                    {isZh ? "创建独立 Git Worktree 隔离分支" : "Isolate in dedicated Git Worktree"}
                   </Typography>
                   <Typography variant="caption" color="text.secondary">
                     {isZh
-                      ? "多 Agent 并行改代码时互不冲突，删除任务时自动清理 Worktree"
-                      : "Prevents branch conflicts when multiple agents run concurrently"}
+                      ? "多 Agent 并行修改同一仓库时互不冲突，删除会话时自动清理"
+                      : "Prevents conflicts when multiple agents edit the same repo"}
                   </Typography>
                 </span>
               }
@@ -142,7 +153,7 @@ export function NewTaskDialog({
             {isZh ? "取消" : "Cancel"}
           </Button>
           <Button type="submit" variant="contained" disabled={busy || !title.trim()}>
-            {busy ? (isZh ? "创建中…" : "Creating…") : isZh ? "创建任务" : "Create"}
+            {busy ? (isZh ? "创建中…" : "Creating…") : isZh ? "创建会话" : "Create"}
           </Button>
         </DialogActions>
       </form>

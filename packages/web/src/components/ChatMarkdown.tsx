@@ -1,0 +1,163 @@
+import { Box, IconButton, Tooltip, Typography } from "@mui/material";
+import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+
+interface ChatMarkdownProps {
+  content: string;
+  onCopy?: (text: string) => void;
+  isZh?: boolean;
+}
+
+export function ChatMarkdown({ content, onCopy, isZh = true }: ChatMarkdownProps) {
+  return (
+    <Box
+      sx={{
+        fontSize: 14.5,
+        lineHeight: 1.75,
+        color: "text.primary",
+        wordBreak: "break-word",
+        "& > *:first-of-type": { mt: 0 },
+        "& > *:last-child": { mb: 0 },
+        "& p": { my: 1 },
+        "& h1, & h2, & h3": {
+          mt: 2,
+          mb: 1,
+          fontWeight: 650,
+          letterSpacing: "-0.015em",
+        },
+        "& h1": { fontSize: "1.2rem" },
+        "& h2": { fontSize: "1.08rem" },
+        "& h3": { fontSize: "0.98rem" },
+        "& ul, & ol": { pl: 2.75, my: 1 },
+        "& li": { my: 0.4 },
+        "& blockquote": {
+          m: 0,
+          my: 1.25,
+          pl: 2,
+          borderLeft: "3px solid",
+          borderColor: "primary.main",
+          color: "text.secondary",
+        },
+        "& table": {
+          width: "100%",
+          borderCollapse: "collapse",
+          my: 1.5,
+          fontSize: 13,
+        },
+        "& th, & td": {
+          border: "1px solid",
+          borderColor: "divider",
+          px: 1.25,
+          py: 0.75,
+          textAlign: "left",
+        },
+        "& th": {
+          bgcolor: "action.hover",
+          fontWeight: 600,
+        },
+        "& a": {
+          color: "primary.main",
+          textDecoration: "none",
+          "&:hover": { textDecoration: "underline" },
+        },
+      }}
+    >
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          code({ className, children, ...props }) {
+            const match = /language-(\w+)/.exec(className || "");
+            const rawText = String(children).replace(/\n$/, "");
+            const isBlock = Boolean(match) || rawText.includes("\n");
+
+            if (!isBlock) {
+              return (
+                <Box
+                  component="code"
+                  sx={{
+                    fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+                    fontSize: "0.86em",
+                    px: 0.75,
+                    py: 0.15,
+                    borderRadius: "6px",
+                    bgcolor: (t) =>
+                      t.palette.mode === "dark"
+                        ? "rgba(255,255,255,0.09)"
+                        : "rgba(15,23,42,0.06)",
+                  }}
+                  {...props}
+                >
+                  {children}
+                </Box>
+              );
+            }
+
+            return (
+              <Box
+                sx={{
+                  my: 1.5,
+                  borderRadius: "10px",
+                  overflow: "hidden",
+                  border: "1px solid",
+                  borderColor: "divider",
+                  bgcolor: (t) => (t.palette.mode === "dark" ? "#0D1016" : "#161922"),
+                  color: "#E8EAED",
+                }}
+              >
+                <Box
+                  sx={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    px: 1.5,
+                    py: 0.5,
+                    bgcolor: "rgba(255,255,255,0.05)",
+                    borderBottom: "1px solid rgba(255,255,255,0.08)",
+                  }}
+                >
+                  <Typography
+                    variant="caption"
+                    sx={{
+                      fontFamily: '"JetBrains Mono", monospace',
+                      color: "rgba(232,234,237,0.68)",
+                      fontSize: 11.5,
+                    }}
+                  >
+                    {match ? match[1] : "code"}
+                  </Typography>
+                  {onCopy && (
+                    <Tooltip title={isZh ? "复制代码" : "Copy code"}>
+                      <IconButton
+                        size="small"
+                        onClick={() => onCopy(rawText)}
+                        sx={{ color: "rgba(232,234,237,0.7)", p: 0.35 }}
+                      >
+                        <ContentCopyRoundedIcon sx={{ fontSize: 14 }} />
+                      </IconButton>
+                    </Tooltip>
+                  )}
+                </Box>
+                <Box
+                  component="pre"
+                  sx={{
+                    m: 0,
+                    p: 1.5,
+                    overflowX: "auto",
+                    fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+                    fontSize: 12.5,
+                    lineHeight: 1.6,
+                  }}
+                >
+                  <code>{rawText}</code>
+                </Box>
+              </Box>
+            );
+          },
+        }}
+      >
+        {content}
+      </ReactMarkdown>
+    </Box>
+  );
+}

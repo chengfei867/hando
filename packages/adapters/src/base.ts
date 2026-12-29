@@ -10,6 +10,12 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+export interface DiscoveredModelsResult {
+  models: string[];
+  defaultModel?: string;
+  source?: string;
+}
+
 export interface HarnessAdapter {
   readonly descriptor: HarnessDescriptor;
   detect(): Promise<HarnessDetectionResult>;
@@ -43,6 +49,18 @@ export async function probeBinaryVersion(binaryPath: string): Promise<string | u
   }
 }
 
+export function dedupeModels(list: Array<string | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of list) {
+    const trimmed = item?.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 export abstract class BaseCliHarnessAdapter implements HarnessAdapter {
   abstract readonly descriptor: HarnessDescriptor;
 
@@ -58,12 +76,19 @@ export abstract class BaseCliHarnessAdapter implements HarnessAdapter {
     }
 
     const primary = foundBinaries[0];
+    const discovered = await this.discoverModels(primary?.path).catch(
+      (): DiscoveredModelsResult => ({ models: [] }),
+    );
+
     if (!primary) {
       return {
         id: this.descriptor.id,
         descriptor: this.descriptor,
         installed: false,
         detectedTransports: [],
+        discoveredModels: discovered.models,
+        defaultModel: discovered.defaultModel,
+        modelSource: discovered.source,
         checkedAt,
       };
     }
@@ -81,8 +106,15 @@ export abstract class BaseCliHarnessAdapter implements HarnessAdapter {
       binaryPath: primary.path,
       version,
       detectedTransports,
+      discoveredModels: discovered.models,
+      defaultModel: discovered.defaultModel,
+      modelSource: discovered.source,
       checkedAt,
     };
+  }
+
+  protected async discoverModels(_binaryPath?: string): Promise<DiscoveredModelsResult> {
+    return { models: [] };
   }
 
   protected inferDetectedTransports(_foundBinaryNames: string[]): HarnessTransport[] {

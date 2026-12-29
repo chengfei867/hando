@@ -16,9 +16,6 @@ import {
   IconButton,
   InputBase,
   LinearProgress,
-  List,
-  ListItemButton,
-  ListItemText,
   Menu,
   MenuItem,
   Paper,
@@ -40,40 +37,53 @@ import ViewSidebarOutlinedIcon from "@mui/icons-material/ViewSidebarOutlined";
 import HelpOutlineRoundedIcon from "@mui/icons-material/HelpOutlineRounded";
 import LightModeOutlinedIcon from "@mui/icons-material/LightModeOutlined";
 import DarkModeOutlinedIcon from "@mui/icons-material/DarkModeOutlined";
-import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
-import SendRoundedIcon from "@mui/icons-material/SendRounded";
+import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import StopRoundedIcon from "@mui/icons-material/StopRounded";
-import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import BuildOutlinedIcon from "@mui/icons-material/BuildOutlined";
 import PublicRoundedIcon from "@mui/icons-material/PublicRounded";
 import TerminalRoundedIcon from "@mui/icons-material/TerminalRounded";
 import DifferenceOutlinedIcon from "@mui/icons-material/DifferenceOutlined";
-import SmartToyOutlinedIcon from "@mui/icons-material/SmartToyOutlined";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import CheckCircleOutlineRoundedIcon from "@mui/icons-material/CheckCircleOutlineRounded";
 import ReportProblemOutlinedIcon from "@mui/icons-material/ReportProblemOutlined";
 import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
+import ArchitectureRoundedIcon from "@mui/icons-material/ArchitectureRounded";
+import RateReviewOutlinedIcon from "@mui/icons-material/RateReviewOutlined";
+import OpenInFullRoundedIcon from "@mui/icons-material/OpenInFullRounded";
+import CloseFullscreenRoundedIcon from "@mui/icons-material/CloseFullscreenRounded";
+import WidthWideRoundedIcon from "@mui/icons-material/WidthWideRounded";
+import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
+import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
+import PsychologyOutlinedIcon from "@mui/icons-material/PsychologyOutlined";
+import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
+import CloudDownloadOutlinedIcon from "@mui/icons-material/CloudDownloadOutlined";
+import { AnimatePresence, motion } from "framer-motion";
 import type {
   BrowserStageState,
   ForkCompareGroup,
   HandoffLocale,
   HarnessDetectionResult,
   HarnessId,
+  HarnessModelConfig,
   StageTab,
   TaskWorkspace,
   UnifiedEvent,
   WsClientMessage,
   WsServerMessage,
 } from "@hando/protocol";
-import { createHandoTheme } from "./theme.js";
+import { createHandoTheme, HARNESS_ACCENTS } from "./theme.js";
+import { AgentWorkspaceTree } from "./components/AgentWorkspaceTree.js";
 import { BrowserStagePane } from "./components/BrowserStagePane.js";
+import { ChatMarkdown } from "./components/ChatMarkdown.js";
 import { DiffStagePane, type GitSnapshotData } from "./components/DiffStagePane.js";
 import { ForkCompareDialog } from "./components/ForkCompareDialog.js";
 import { GuideDialog } from "./components/GuideDialog.js";
 import { HandoffDialog } from "./components/HandoffDialog.js";
+import { ImportSessionsDialog } from "./components/ImportSessionsDialog.js";
+import { ModelSettingsDialog } from "./components/ModelSettingsDialog.js";
 import { NewTaskDialog } from "./components/NewTaskDialog.js";
-import { TerminalPane } from "./components/TerminalPane.js";
+import { TerminalPane, type StageSizeMode } from "./components/TerminalPane.js";
 
 type ComposerMode = "run" | "decision" | "deadEnd";
 
@@ -83,6 +93,8 @@ type PtyHandlers = {
   onExit?: (code: number | null) => void;
 };
 
+const EASE_SILK: [number, number, number, number] = [0.22, 1, 0.36, 1];
+
 export function App() {
   const [locale, setLocale] = useState<HandoffLocale>("zh");
   const [themeMode, setThemeMode] = useState<PaletteMode>("light");
@@ -91,29 +103,41 @@ export function App() {
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [stageOpen, setStageOpen] = useState(true);
+  const [stageSize, setStageSize] = useState<StageSizeMode>("side");
   const [stageTab, setStageTab] = useState<StageTab>("browser");
+  const [terminalAutoLaunchSignal, setTerminalAutoLaunchSignal] = useState(0);
 
   const [harnesses, setHarnesses] = useState<HarnessDetectionResult[]>([]);
+  const [harnessModels, setHarnessModels] = useState<HarnessModelConfig>({});
   const [tasks, setTasks] = useState<TaskWorkspace[]>([]);
   const [eventsByTask, setEventsByTask] = useState<Record<string, UnifiedEvent[]>>({});
   const [forkGroups, setForkGroups] = useState<ForkCompareGroup[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string>("");
   const [workspaceRoot, setWorkspaceRoot] = useState<string>("");
   const [browser, setBrowser] = useState<BrowserStageState | null>(null);
-  const [latestFrame, setLatestFrame] = useState<{ data: string; width: number; height: number } | null>(
-    null,
-  );
+  const [latestFrame, setLatestFrame] = useState<{
+    data: string;
+    width: number;
+    height: number;
+  } | null>(null);
   const [gitSnapshot, setGitSnapshot] = useState<GitSnapshotData | null>(null);
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
 
   const [composerMode, setComposerMode] = useState<ComposerMode>("run");
   const [composerText, setComposerText] = useState("");
+  const [composerFocused, setComposerFocused] = useState(false);
   const [harnessMenuAnchor, setHarnessMenuAnchor] = useState<HTMLElement | null>(null);
 
   const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const [newTaskPreset, setNewTaskPreset] = useState<{
+    harnessId?: HarnessId;
+    repoPath?: string;
+  }>({});
+  const [importOpen, setImportOpen] = useState(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
+  const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [expandedNotes, setExpandedNotes] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -121,6 +145,8 @@ export function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const ptyListenersRef = useRef<Map<string, PtyHandlers>>(new Map());
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
+  const isZhRef = useRef(isZh);
+  isZhRef.current = isZh;
 
   const selectedTask = useMemo(
     () => tasks.find((t) => t.id === selectedTaskId) ?? tasks[0] ?? null,
@@ -130,6 +156,18 @@ export function App() {
   const currentEvents = useMemo(
     () => (selectedTask ? (eventsByTask[selectedTask.id] ?? []) : []),
     [eventsByTask, selectedTask],
+  );
+
+  const hasConversation = useMemo(
+    () =>
+      currentEvents.some(
+        (e) =>
+          e.type === "user_message" ||
+          e.type === "assistant_message" ||
+          e.type === "handoff_created" ||
+          e.type === "tool_call",
+      ),
+    [currentEvents],
   );
 
   const harnessLabelMap = useMemo(() => {
@@ -184,16 +222,21 @@ export function App() {
           throw new Error("Daemon API unavailable");
         }
         const healthData = (await healthRes.json()) as { workspaceRoot: string };
-        const hData = (await hRes.json()) as { harnesses: HarnessDetectionResult[] };
+        const hData = (await hRes.json()) as {
+          harnesses: HarnessDetectionResult[];
+          harnessModels?: HarnessModelConfig;
+        };
         const tData = (await tRes.json()) as {
           tasks: TaskWorkspace[];
           eventsByTask?: Record<string, UnifiedEvent[]>;
           forkGroups?: ForkCompareGroup[];
+          harnessModels?: HarnessModelConfig;
         };
         const bData = (await bRes.json()) as { browser: BrowserStageState };
 
         setWorkspaceRoot(healthData.workspaceRoot);
         setHarnesses(hData.harnesses);
+        setHarnessModels(hData.harnessModels ?? tData.harnessModels ?? {});
         setTasks(tData.tasks);
         setEventsByTask(tData.eventsByTask ?? {});
         setForkGroups(tData.forkGroups ?? []);
@@ -208,7 +251,7 @@ export function App() {
 
         if (refreshHarnesses) {
           const count = hData.harnesses.filter((h) => h.installed).length;
-          setToast(isZh ? `已探测到 ${count} 个可用 Harness` : `Detected ${count} harnesses`);
+          setToast(isZhRef.current ? `已探测到 ${count} 个可用 Harness` : `Detected ${count} harnesses`);
         }
       } catch (err) {
         setDaemonError(err instanceof Error ? err.message : "Daemon offline");
@@ -216,7 +259,7 @@ export function App() {
         setScanningHarnesses(false);
       }
     },
-    [loadGitSnapshot, isZh],
+    [loadGitSnapshot],
   );
 
   useEffect(() => {
@@ -229,7 +272,18 @@ export function App() {
     }
   }, [selectedTask?.id, selectedTask?.worktreePath, selectedTask?.repoPath, loadGitSnapshot]);
 
-  // Real-time WebSocket connection for streaming output, browser frames, and PTY
+  // Esc exits fullscreen stage smoothly
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && stageSize === "fullscreen") {
+        setStageSize("side");
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [stageSize]);
+
+  // WebSocket live event stream
   useEffect(() => {
     let closed = false;
     let reconnectTimer: number | undefined;
@@ -238,6 +292,10 @@ export function App() {
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
       wsRef.current = ws;
+
+      ws.onopen = () => {
+        setDaemonError(null);
+      };
 
       ws.onmessage = (evt) => {
         let msg: WsServerMessage;
@@ -260,6 +318,11 @@ export function App() {
           return;
         }
 
+        if (msg.type === "models_updated") {
+          setHarnessModels(msg.harnessModels);
+          return;
+        }
+
         if (msg.type === "task_event") {
           setEventsByTask((prev) => {
             const list = prev[msg.taskId] ?? [];
@@ -277,7 +340,14 @@ export function App() {
               ...prev,
               [msg.taskId]: list.map((e) =>
                 e.id === msg.eventId && e.type === "assistant_message"
-                  ? { ...e, content: msg.content, streaming: msg.streaming }
+                  ? {
+                      ...e,
+                      content: msg.content,
+                      thinking: msg.thinking ?? e.thinking,
+                      thinkingStreaming: msg.thinkingStreaming ?? e.thinkingStreaming,
+                      model: msg.model ?? e.model,
+                      streaming: msg.streaming,
+                    }
                   : e,
               ),
             };
@@ -389,6 +459,24 @@ export function App() {
     }
   }
 
+  async function dispatchPrompt(promptText: string) {
+    if (!selectedTask || !promptText.trim()) return;
+    const res = await fetch(`/api/tasks/${encodeURIComponent(selectedTask.id)}/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        prompt: promptText.trim(),
+        harnessId: selectedTask.activeHarnessId,
+      }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { started: boolean; error?: string };
+      if (!data.started && data.error) {
+        setToast(data.error);
+      }
+    }
+  }
+
   async function handleComposerSubmit(e?: React.FormEvent) {
     e?.preventDefault();
     if (!selectedTask || !composerText.trim()) return;
@@ -422,25 +510,25 @@ export function App() {
       return;
     }
 
-    const res = await fetch(`/api/tasks/${encodeURIComponent(selectedTask.id)}/run`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        prompt: text,
-        harnessId: selectedTask.activeHarnessId,
-      }),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { started: boolean; error?: string };
-      if (!data.started && data.error) {
-        setToast(data.error);
-      }
-    }
+    await dispatchPrompt(text);
   }
 
   async function handleStopRun() {
     if (!selectedTask) return;
     await fetch(`/api/tasks/${encodeURIComponent(selectedTask.id)}/stop`, { method: "POST" });
+  }
+
+  async function handleSaveModels(nextModels: HarnessModelConfig) {
+    const res = await fetch("/api/models", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ harnessModels: nextModels }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { harnessModels: HarnessModelConfig };
+      setHarnessModels(data.harnessModels);
+      setToast(isZh ? "各 Agent 模型配置已保存" : "Model settings saved");
+    }
   }
 
   async function copyText(text: string) {
@@ -454,6 +542,72 @@ export function App() {
 
   const isTaskRunning = selectedTask?.status === "running";
   const noteCount = (selectedTask?.decisions.length ?? 0) + (selectedTask?.deadEnds.length ?? 0);
+  const activeAccent =
+    HARNESS_ACCENTS[selectedTask?.activeHarnessId ?? "claude-code"] ?? HARNESS_ACCENTS.custom;
+
+  const starterCards = [
+    {
+      icon: <ArchitectureRoundedIcon fontSize="small" />,
+      title: isZh ? "梳理架构并给出优化建议" : "Inspect repo architecture",
+      desc: isZh ? "让当前 Agent 快速理解目录结构与改进点" : "Analyze modules and propose clean improvements",
+      onClick: () =>
+        void dispatchPrompt(
+          isZh
+            ? "请快速梳理当前仓库的核心目录结构，并指出最值得优先优化的 3 个工程点。"
+            : "Summarize this repository architecture and highlight the top 3 engineering improvements.",
+        ),
+    },
+    {
+      icon: <RateReviewOutlinedIcon fontSize="small" />,
+      title: isZh ? "审查近期 Git 代码变更" : "Review recent Git changes",
+      desc: isZh ? "排查潜在缺陷、边界条件与测试缺口" : "Audit current diff for risks and missing tests",
+      onClick: () =>
+        void dispatchPrompt(
+          isZh
+            ? "请检查当前仓库最近的 Git 改动，做一次简洁严谨的 Code Review 并指出潜在风险。"
+            : "Inspect the current Git diff and perform a concise code review.",
+        ),
+    },
+    {
+      icon: <TerminalRoundedIcon fontSize="small" />,
+      title: isZh ? "在宽屏交互终端运行 Harness" : "Launch wide interactive PTY",
+      desc: isZh ? "原生运行 Claude / Codex / agy / dsh 完整 TUI" : "Run full native TUI with zero bottom clipping",
+      onClick: () => {
+        setStageOpen(true);
+        setStageTab("terminal");
+        handleStageSizeChange("wide");
+        setTerminalAutoLaunchSignal((v) => v + 1);
+      },
+    },
+    {
+      icon: <PublicRoundedIcon fontSize="small" />,
+      title: isZh ? "启动共享浏览器舞台" : "Launch shared browser stage",
+      desc: isZh ? "持久化 Chromium + 随时人工接管登录与调试" : "Persistent Chromium with instant human takeover",
+      onClick: async () => {
+        setStageOpen(true);
+        setStageTab("browser");
+        const res = await fetch("/api/stage/browser/start", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ url: browser?.currentUrl || "https://example.com" }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { browser: BrowserStageState };
+          setBrowser(data.browser);
+        }
+      },
+    },
+  ];
+
+  const handleStageSizeChange = useCallback((next: StageSizeMode) => {
+    setStageSize(next);
+    if (next === "wide" && window.innerWidth < 1600) {
+      setSidebarOpen(false);
+    }
+  }, []);
+
+  const computedStageWidth =
+    stageSize === "fullscreen" ? "100%" : stageSize === "wide" ? "58%" : "476px";
 
   return (
     <ThemeProvider theme={theme}>
@@ -471,28 +625,32 @@ export function App() {
           position="static"
           elevation={0}
           color="transparent"
-          sx={{
-            px: 1.5,
-            height: 60,
-            justifyContent: "center",
-          }}
+          sx={{ px: 1.5, height: 56, justifyContent: "center" }}
         >
-          <Toolbar disableGutters sx={{ minHeight: 56, gap: 1.25 }}>
-            <IconButton onClick={() => setSidebarOpen((v) => !v)} size="small">
-              <MenuRoundedIcon />
-            </IconButton>
+          <Toolbar disableGutters sx={{ minHeight: 52, gap: 1 }}>
+            <Tooltip title={sidebarOpen ? (isZh ? "收起左侧栏" : "Collapse sidebar") : isZh ? "展开左侧栏" : "Expand sidebar"}>
+              <IconButton onClick={() => setSidebarOpen((v) => !v)} size="small">
+                <MenuRoundedIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
 
-            <Typography
-              variant="h6"
-              sx={{
-                fontWeight: 700,
-                letterSpacing: "-0.02em",
-                mr: 1,
-                color: "text.primary",
-              }}
-            >
-              Hando
-            </Typography>
+            <Stack direction="row" spacing={0.9} alignItems="center" sx={{ mr: 1 }}>
+              <Box
+                sx={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: "7px",
+                  background: "linear-gradient(135deg, #1A73E8 0%, #4285F4 60%, #34A853 100%)",
+                  display: "grid",
+                  placeItems: "center",
+                }}
+              >
+                <AutoAwesomeRoundedIcon sx={{ fontSize: 13, color: "#fff" }} />
+              </Box>
+              <Typography variant="subtitle1" sx={{ fontWeight: 700, letterSpacing: "-0.02em" }}>
+                Hando
+              </Typography>
+            </Stack>
 
             {selectedTask && (
               <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0 }}>
@@ -500,40 +658,97 @@ export function App() {
                   variant="body2"
                   color="text.secondary"
                   noWrap
-                  sx={{ maxWidth: 260, display: { xs: "none", sm: "block" } }}
+                  sx={{ maxWidth: 240, display: { xs: "none", sm: "block" } }}
                 >
                   {selectedTask.title}
                 </Typography>
 
                 <Chip
                   size="small"
+                  avatar={
+                    <Avatar
+                      sx={{
+                        bgcolor: `${activeAccent.bg} !important`,
+                        color: `${activeAccent.fg} !important`,
+                        fontSize: "10px !important",
+                        fontWeight: 700,
+                      }}
+                    >
+                      {activeAccent.short}
+                    </Avatar>
+                  }
                   label={getHarnessLabel(selectedTask.activeHarnessId)}
                   deleteIcon={<KeyboardArrowDownRoundedIcon />}
                   onDelete={(e) => setHarnessMenuAnchor(e.currentTarget as HTMLElement)}
                   onClick={(e) => setHarnessMenuAnchor(e.currentTarget)}
-                  color="primary"
                   variant="outlined"
+                  sx={{
+                    bgcolor: "background.paper",
+                    borderColor: "divider",
+                    height: 28,
+                  }}
                 />
+
+                <Tooltip title={isZh ? "配置各个 Agent 的真实模型型号" : "Configure per-agent model"}>
+                  <Chip
+                    size="small"
+                    icon={<TuneRoundedIcon sx={{ fontSize: "14px !important" }} />}
+                    label={
+                      harnessModels[selectedTask.activeHarnessId]
+                        ? harnessModels[selectedTask.activeHarnessId]
+                        : (() => {
+                            const detectedDefault = harnesses.find(
+                              (h) => h.id === selectedTask.activeHarnessId,
+                            )?.defaultModel;
+                            return detectedDefault
+                              ? `${isZh ? "默认" : "Default"}: ${detectedDefault}`
+                              : isZh
+                                ? "模型：默认"
+                                : "Model: Default";
+                          })()
+                    }
+                    onClick={() => setModelSettingsOpen(true)}
+                    variant="outlined"
+                    sx={{
+                      bgcolor: "background.paper",
+                      borderColor: "divider",
+                      height: 28,
+                      fontFamily: '"JetBrains Mono", monospace',
+                      fontSize: 11.5,
+                    }}
+                  />
+                </Tooltip>
               </Stack>
             )}
 
             <Box sx={{ flex: 1 }} />
 
             {daemonError && (
-              <Chip
-                size="small"
-                color="error"
-                label={isZh ? "控制面离线" : "Daemon Offline"}
-              />
+              <Chip size="small" color="error" label={isZh ? "控制面离线" : "Daemon Offline"} />
             )}
 
             <Button
               size="small"
-              variant="contained"
+              variant="outlined"
               startIcon={<SwapHorizRoundedIcon />}
               disabled={!selectedTask}
               onClick={() => setHandoffOpen(true)}
-              sx={{ px: 2 }}
+              sx={{
+                px: 1.75,
+                height: 34,
+                borderRadius: "999px",
+                borderColor: (t) =>
+                  t.palette.mode === "dark" ? "rgba(138,180,248,0.35)" : "rgba(26,115,232,0.28)",
+                bgcolor: (t) =>
+                  t.palette.mode === "dark" ? "rgba(138,180,248,0.10)" : "#EDF3FE",
+                color: "primary.main",
+                fontWeight: 600,
+                "&:hover": {
+                  bgcolor: (t) =>
+                    t.palette.mode === "dark" ? "rgba(138,180,248,0.18)" : "#DCE9FD",
+                  borderColor: "primary.main",
+                },
+              }}
             >
               {isZh ? "跨 Agent 交接" : "Handoff"}
             </Button>
@@ -544,11 +759,27 @@ export function App() {
               </IconButton>
             </Tooltip>
 
-            <Tooltip title={stageOpen ? (isZh ? "收起右侧舞台" : "Hide stage") : isZh ? "展开右侧舞台" : "Show stage"}>
+            <Tooltip
+              title={
+                stageOpen
+                  ? isZh
+                    ? "收起右侧舞台"
+                    : "Hide stage"
+                  : isZh
+                    ? "展开右侧舞台"
+                    : "Show stage"
+              }
+            >
               <IconButton
                 size="small"
                 color={stageOpen ? "primary" : "default"}
-                onClick={() => setStageOpen((v) => !v)}
+                onClick={() => {
+                  if (stageOpen && stageSize === "fullscreen") {
+                    setStageSize("side");
+                  } else {
+                    setStageOpen((v) => !v);
+                  }
+                }}
               >
                 <ViewSidebarOutlinedIcon fontSize="small" />
               </IconButton>
@@ -564,12 +795,22 @@ export function App() {
               size="small"
               color="inherit"
               onClick={() => setLocale((v) => (v === "zh" ? "en" : "zh"))}
-              sx={{ minWidth: 44, px: 1, fontSize: 12.5 }}
+              sx={{ minWidth: 38, px: 0.75, fontSize: 12, color: "text.secondary" }}
             >
               {isZh ? "EN" : "中"}
             </Button>
 
-            <Tooltip title={themeMode === "light" ? (isZh ? "深色模式" : "Dark mode") : isZh ? "浅色模式" : "Light mode"}>
+            <Tooltip
+              title={
+                themeMode === "light"
+                  ? isZh
+                    ? "切换到深色模式"
+                    : "Dark mode"
+                  : isZh
+                    ? "切换到浅色模式"
+                    : "Light mode"
+              }
+            >
               <IconButton
                 size="small"
                 onClick={() => setThemeMode((v) => (v === "light" ? "dark" : "light"))}
@@ -588,28 +829,47 @@ export function App() {
           anchorEl={harnessMenuAnchor}
           open={Boolean(harnessMenuAnchor)}
           onClose={() => setHarnessMenuAnchor(null)}
+          slotProps={{ paper: { sx: { borderRadius: "14px", mt: 0.75, minWidth: 200 } } }}
         >
-          {harnesses.map((h) => (
-            <MenuItem
-              key={h.id}
-              selected={h.id === selectedTask?.activeHarnessId}
-              onClick={() => void handleSwitchHarness(h.id)}
-            >
-              <Stack direction="row" spacing={1} alignItems="center" sx={{ width: "100%" }}>
-                <Box
-                  sx={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: "50%",
-                    bgcolor: h.installed ? "success.main" : "text.disabled",
-                  }}
-                />
-                <Typography variant="body2">{h.descriptor.displayName}</Typography>
-              </Stack>
-            </MenuItem>
-          ))}
+          {harnesses.map((h) => {
+            const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
+            return (
+              <MenuItem
+                key={h.id}
+                selected={h.id === selectedTask?.activeHarnessId}
+                onClick={() => void handleSwitchHarness(h.id)}
+              >
+                <Stack direction="row" spacing={1.25} alignItems="center" sx={{ width: "100%" }}>
+                  <Avatar
+                    sx={{
+                      width: 22,
+                      height: 22,
+                      fontSize: 10,
+                      fontWeight: 700,
+                      bgcolor: acc.bg,
+                      color: acc.fg,
+                    }}
+                  >
+                    {acc.short}
+                  </Avatar>
+                  <Typography variant="body2" sx={{ flex: 1 }}>
+                    {h.descriptor.displayName}
+                  </Typography>
+                  <Box
+                    sx={{
+                      width: 7,
+                      height: 7,
+                      borderRadius: "50%",
+                      bgcolor: h.installed ? "success.main" : "text.disabled",
+                    }}
+                  />
+                </Stack>
+              </MenuItem>
+            );
+          })}
         </Menu>
 
+        {/* Main 3-region studio layout with silky Framer Motion transitions */}
         <Box
           sx={{
             flex: 1,
@@ -618,658 +878,1192 @@ export function App() {
             px: 1.5,
             pb: 1.5,
             gap: 1.5,
+            position: "relative",
           }}
         >
-          {sidebarOpen && (
-            <Box
-              sx={{
-                width: 256,
-                flexShrink: 0,
-                display: "flex",
-                flexDirection: "column",
-                minHeight: 0,
-                py: 0.5,
-              }}
-            >
-              <Button
-                variant="contained"
-                startIcon={<AddRoundedIcon />}
-                onClick={() => setNewTaskOpen(true)}
-                sx={{ mb: 2, py: 1.1, justifyContent: "flex-start", px: 2.25 }}
-              >
-                {isZh ? "新建任务" : "New Task"}
-              </Button>
-
-              <Typography
-                variant="caption"
-                color="text.secondary"
-                sx={{ px: 1.25, mb: 0.5, fontWeight: 600 }}
-              >
-                {isZh ? "任务列表" : "Tasks"}
-              </Typography>
-
-              <List dense sx={{ flex: 1, overflowY: "auto", px: 0.25 }}>
-                {tasks.map((task) => {
-                  const selected = task.id === selectedTask?.id;
-                  return (
-                    <ListItemButton
-                      key={task.id}
-                      selected={selected}
-                      onClick={() => setSelectedTaskId(task.id)}
-                      sx={{
-                        borderRadius: 3,
-                        mb: 0.5,
-                        pr: 1,
-                        "& .delete-btn": { opacity: 0, transition: "opacity 150ms" },
-                        "&:hover .delete-btn": { opacity: 0.7 },
-                      }}
-                    >
-                      <ListItemText
-                        primary={
-                          <Stack direction="row" spacing={0.75} alignItems="center">
-                            {task.status === "running" && <CircularProgress size={12} />}
-                            <Typography variant="body2" fontWeight={selected ? 600 : 500} noWrap>
-                              {task.title}
-                            </Typography>
-                          </Stack>
-                        }
-                        secondary={
-                          <Typography variant="caption" color="text.secondary" noWrap>
-                            {getHarnessLabel(task.activeHarnessId)} · {task.branch ?? "main"}
-                          </Typography>
-                        }
-                      />
-                      {tasks.length > 1 && (
-                        <IconButton
-                          className="delete-btn"
-                          size="small"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDeleteTask(task.id);
-                          }}
-                        >
-                          <DeleteOutlineRoundedIcon sx={{ fontSize: 16 }} />
-                        </IconButton>
-                      )}
-                    </ListItemButton>
-                  );
-                })}
-              </List>
-
-              <Divider sx={{ my: 1.25 }} />
-
-              <Stack
-                direction="row"
-                alignItems="center"
-                justifyContent="space-between"
-                sx={{ px: 1.25, mb: 0.5 }}
-              >
-                <Typography variant="caption" color="text.secondary" fontWeight={600}>
-                  {isZh ? "本机 Harness" : "Local Harnesses"}
-                </Typography>
-                <IconButton
-                  size="small"
-                  disabled={scanningHarnesses}
-                  onClick={() => void loadAll(true)}
-                >
-                  <RefreshRoundedIcon sx={{ fontSize: 15 }} />
-                </IconButton>
-              </Stack>
-
-              <Stack spacing={0.25} sx={{ px: 0.5 }}>
-                {harnesses.map((h) => (
-                  <Tooltip
-                    key={h.id}
-                    placement="right"
-                    title={
-                      h.installed
-                        ? `${h.binaryPath} (${h.detectedTransports.join(", ")})`
-                        : isZh
-                          ? `未检测到 (${h.descriptor.binaries.join(" / ")})`
-                          : `Not found (${h.descriptor.binaries.join(" / ")})`
-                    }
-                  >
-                    <Stack
-                      direction="row"
-                      alignItems="center"
-                      justifyContent="space-between"
-                      sx={{
-                        px: 1,
-                        py: 0.65,
-                        borderRadius: 2,
-                        "&:hover": { bgcolor: "action.hover" },
-                      }}
-                    >
-                      <Stack direction="row" spacing={1} alignItems="center" minWidth={0}>
-                        <Box
-                          sx={{
-                            width: 7,
-                            height: 7,
-                            borderRadius: "50%",
-                            flexShrink: 0,
-                            bgcolor: h.installed ? "success.main" : "text.disabled",
-                          }}
-                        />
-                        <Typography variant="body2" fontSize={12.5} noWrap>
-                          {h.descriptor.displayName}
-                        </Typography>
-                      </Stack>
-                      <Typography variant="caption" color="text.secondary" fontSize={11}>
-                        {h.installed ? (isZh ? "就绪" : "Ready") : "-"}
-                      </Typography>
-                    </Stack>
-                  </Tooltip>
-                ))}
-              </Stack>
-            </Box>
-          )}
-
-          {/* Main serene conversation & execution card */}
-          <Paper
-            elevation={0}
-            sx={{
-              flex: 1,
-              minWidth: 0,
-              borderRadius: 6,
-              display: "flex",
-              flexDirection: "column",
-              overflow: "hidden",
-              border: "1px solid",
-              borderColor: "divider",
-            }}
-          >
-            {isTaskRunning && <LinearProgress />}
-
-            {noteCount > 0 && selectedTask && (
-              <Box sx={{ px: 3, pt: 1.25 }}>
-                <Button
-                  size="small"
-                  color="inherit"
-                  endIcon={
-                    <ExpandMoreRoundedIcon
-                      sx={{
-                        transform: expandedNotes ? "rotate(180deg)" : "none",
-                        transition: "transform 180ms",
-                      }}
-                    />
-                  }
-                  onClick={() => setExpandedNotes((v) => !v)}
-                  sx={{ fontSize: 12, color: "text.secondary" }}
-                >
-                  {isZh
-                    ? `交接上下文摘要：${selectedTask.decisions.length} 条决策 · ${selectedTask.deadEnds.length} 条避坑点`
-                    : `Handoff context: ${selectedTask.decisions.length} decisions · ${selectedTask.deadEnds.length} dead ends`}
-                </Button>
-                <Collapse in={expandedNotes}>
-                  <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap sx={{ py: 1 }}>
-                    {selectedTask.decisions.map((d, i) => (
-                      <Chip
-                        key={`d-${i}`}
-                        size="small"
-                        color="success"
-                        variant="outlined"
-                        icon={<CheckCircleOutlineRoundedIcon />}
-                        label={d}
-                      />
-                    ))}
-                    {selectedTask.deadEnds.map((d, i) => (
-                      <Chip
-                        key={`e-${i}`}
-                        size="small"
-                        color="warning"
-                        variant="outlined"
-                        icon={<ReportProblemOutlinedIcon />}
-                        label={d}
-                      />
-                    ))}
-                  </Stack>
-                </Collapse>
-                <Divider />
-              </Box>
-            )}
-
-            <Box
-              sx={{
-                flex: 1,
-                overflowY: "auto",
-                px: { xs: 2, md: 4 },
-                py: 3,
-              }}
-            >
-              <Stack spacing={2.25} sx={{ maxWidth: 820, mx: "auto" }}>
-                {currentEvents.map((evt) => {
-                  if (evt.type === "user_message") {
-                    return (
-                      <Box key={evt.id} sx={{ display: "flex", justifyContent: "flex-end" }}>
-                        <Paper
-                          elevation={0}
-                          sx={{
-                            px: 2.25,
-                            py: 1.4,
-                            maxWidth: "78%",
-                            borderRadius: "20px 20px 6px 20px",
-                            bgcolor: (t) =>
-                              t.palette.mode === "dark" ? "#282A2C" : "#E8F0FE",
-                            color: "text.primary",
-                          }}
-                        >
-                          <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", lineHeight: 1.65 }}>
-                            {evt.content}
-                          </Typography>
-                        </Paper>
-                      </Box>
-                    );
-                  }
-
-                  if (evt.type === "assistant_message") {
-                    return (
-                      <Stack key={evt.id} direction="row" spacing={1.5} alignItems="flex-start">
-                        <Avatar
-                          sx={{
-                            width: 30,
-                            height: 30,
-                            bgcolor: "primary.main",
-                            color: "primary.contrastText",
-                            mt: 0.25,
-                          }}
-                        >
-                          <SmartToyOutlinedIcon sx={{ fontSize: 17 }} />
-                        </Avatar>
-                        <Box sx={{ flex: 1, minWidth: 0 }}>
-                          <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.5 }}>
-                            <Typography variant="caption" fontWeight={600} color="text.secondary">
-                              {getHarnessLabel(evt.harnessId)}
-                            </Typography>
-                            {evt.streaming && <CircularProgress size={11} />}
-                          </Stack>
-                          <Typography
-                            variant="body2"
-                            sx={{
-                              whiteSpace: "pre-wrap",
-                              wordBreak: "break-word",
-                              lineHeight: 1.75,
-                              fontSize: 14,
-                            }}
-                          >
-                            {evt.content}
-                          </Typography>
-                        </Box>
-                      </Stack>
-                    );
-                  }
-
-                  if (evt.type === "tool_call" || evt.type === "tool_result") {
-                    return (
-                      <Accordion
-                        key={evt.id}
-                        disableGutters
-                        elevation={0}
-                        sx={{
-                          border: "1px solid",
-                          borderColor: "divider",
-                          borderRadius: "14px !important",
-                          "&::before": { display: "none" },
-                          bgcolor: "action.hover",
-                        }}
-                      >
-                        <AccordionSummary expandIcon={<ExpandMoreRoundedIcon />} sx={{ minHeight: 40 }}>
-                          <Stack direction="row" spacing={1} alignItems="center">
-                            <BuildOutlinedIcon sx={{ fontSize: 15, color: "text.secondary" }} />
-                            <Typography variant="caption" fontWeight={600}>
-                              {evt.type === "tool_call"
-                                ? `${isZh ? "调用工具" : "Tool"}: ${evt.toolName}`
-                                : `${isZh ? "工具结果" : "Result"}: ${evt.toolName}`}
-                            </Typography>
-                          </Stack>
-                        </AccordionSummary>
-                        <AccordionDetails sx={{ pt: 0 }}>
-                          <Box
-                            component="pre"
-                            sx={{
-                              m: 0,
-                              fontSize: 12,
-                              fontFamily: '"JetBrains Mono", monospace',
-                              whiteSpace: "pre-wrap",
-                              wordBreak: "break-word",
-                              color: "text.secondary",
-                            }}
-                          >
-                            {evt.type === "tool_call" ? evt.inputSummary : evt.outputSummary}
-                          </Box>
-                        </AccordionDetails>
-                      </Accordion>
-                    );
-                  }
-
-                  if (evt.type === "handoff_created") {
-                    return (
-                      <Paper
-                        key={evt.id}
-                        variant="outlined"
-                        sx={{
-                          px: 2,
-                          py: 1.25,
-                          borderRadius: 3,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 1.5,
-                          bgcolor: "action.hover",
-                        }}
-                      >
-                        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-                          <SwapHorizRoundedIcon color="primary" fontSize="small" />
-                          <Typography variant="body2" fontWeight={500}>
-                            {isZh ? "已完成跨 Agent 交接：" : "Handed off: "}
-                            {getHarnessLabel(evt.fromHarnessId)} → {getHarnessLabel(evt.toHarnessId)}
-                          </Typography>
-                          <Chip
-                            size="small"
-                            label={evt.packetId}
-                            sx={{ fontFamily: '"JetBrains Mono", monospace' }}
-                          />
-                        </Stack>
-                        {evt.markdown && (
-                          <Button
-                            size="small"
-                            startIcon={<ContentCopyRoundedIcon sx={{ fontSize: 14 }} />}
-                            onClick={() => void copyText(evt.markdown!)}
-                          >
-                            {isZh ? "复制交接包" : "Copy"}
-                          </Button>
-                        )}
-                      </Paper>
-                    );
-                  }
-
-                  if (evt.type === "system_notice") {
-                    return (
-                      <Alert
-                        key={evt.id}
-                        severity={evt.level === "error" ? "error" : evt.level === "warn" ? "warning" : "info"}
-                        variant="outlined"
-                        sx={{ borderRadius: 3, fontSize: 13 }}
-                      >
-                        {evt.message}
-                      </Alert>
-                    );
-                  }
-
-                  return null;
-                })}
-                <div ref={chatBottomRef} />
-              </Stack>
-            </Box>
-
-            {/* Clean Gemini-style rounded composer */}
-            <Box sx={{ px: { xs: 2, md: 4 }, pb: 2.5, pt: 1 }}>
-              <Paper
-                component="form"
-                onSubmit={handleComposerSubmit}
-                elevation={0}
-                sx={{
-                  maxWidth: 820,
-                  mx: "auto",
-                  borderRadius: 6,
-                  p: 1.25,
-                  pl: 2.25,
-                  bgcolor: (t) => (t.palette.mode === "dark" ? "#282A2C" : "#F0F4F9"),
-                  border: "1px solid",
-                  borderColor: "divider",
+          <AnimatePresence initial={false}>
+            {sidebarOpen && stageSize !== "fullscreen" && (
+              <motion.aside
+                key="sidebar"
+                initial={{ width: 0, opacity: 0 }}
+                animate={{ width: 268, opacity: 1 }}
+                exit={{ width: 0, opacity: 0 }}
+                transition={{ duration: 0.24, ease: EASE_SILK }}
+                style={{
+                  flexShrink: 0,
+                  overflow: "hidden",
+                  display: "flex",
+                  flexDirection: "column",
                 }}
               >
-                <InputBase
-                  fullWidth
-                  multiline
-                  maxRows={6}
-                  value={composerText}
-                  onChange={(e) => setComposerText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void handleComposerSubmit();
-                    }
+                <Box
+                  sx={{
+                    width: 268,
+                    height: "100%",
+                    display: "flex",
+                    flexDirection: "column",
+                    minHeight: 0,
+                    py: 0.25,
                   }}
-                  placeholder={
-                    composerMode === "decision"
-                      ? isZh
-                        ? "记录一条已确认的设计决策，交接时自动带入…"
-                        : "Record a confirmed decision…"
-                      : composerMode === "deadEnd"
-                        ? isZh
-                          ? "记录一条已排除的踩坑路线，避免下一棒重复试错…"
-                          : "Record a dead end to avoid…"
-                        : isZh
-                          ? `输入任务指令发送给 ${selectedTask ? getHarnessLabel(selectedTask.activeHarnessId) : "Agent"}（Enter 发送，Shift+Enter 换行）…`
-                          : `Message ${selectedTask ? getHarnessLabel(selectedTask.activeHarnessId) : "Agent"}…`
-                  }
-                  sx={{ fontSize: 14, py: 0.75 }}
-                />
-
-                <Stack
-                  direction="row"
-                  alignItems="center"
-                  justifyContent="space-between"
-                  sx={{ mt: 0.75 }}
                 >
-                  <Stack direction="row" spacing={0.75} alignItems="center">
-                    <Chip
-                      size="small"
-                      label={isZh ? "发给 Agent" : "Run Agent"}
-                      color={composerMode === "run" ? "primary" : "default"}
-                      variant={composerMode === "run" ? "filled" : "outlined"}
-                      onClick={() => setComposerMode("run")}
-                    />
-                    <Chip
-                      size="small"
-                      label={isZh ? "+ 决策" : "+ Decision"}
-                      color={composerMode === "decision" ? "success" : "default"}
-                      variant={composerMode === "decision" ? "filled" : "outlined"}
-                      onClick={() => setComposerMode("decision")}
-                    />
-                    <Chip
-                      size="small"
-                      label={isZh ? "+ 避坑" : "+ Dead End"}
-                      color={composerMode === "deadEnd" ? "warning" : "default"}
-                      variant={composerMode === "deadEnd" ? "filled" : "outlined"}
-                      onClick={() => setComposerMode("deadEnd")}
-                    />
-                  </Stack>
-
-                  <Stack direction="row" spacing={1} alignItems="center">
+                  {/* Clean two-action tonal header: New Session + One-Click Import */}
+                  <Stack direction="row" spacing={1} sx={{ mb: 1.75 }}>
                     <Button
-                      size="small"
-                      color="inherit"
-                      startIcon={<TerminalRoundedIcon sx={{ fontSize: 16 }} />}
+                      startIcon={<AddRoundedIcon />}
                       onClick={() => {
-                        setStageOpen(true);
-                        setStageTab("terminal");
+                        setNewTaskPreset({
+                          harnessId: selectedTask?.activeHarnessId,
+                          repoPath: selectedTask?.repoPath || workspaceRoot,
+                        });
+                        setNewTaskOpen(true);
                       }}
-                      sx={{ fontSize: 12, color: "text.secondary" }}
+                      sx={{
+                        flex: 1,
+                        py: 0.9,
+                        px: 1.5,
+                        borderRadius: "12px",
+                        fontWeight: 600,
+                        fontSize: 13,
+                        bgcolor: (t) =>
+                          t.palette.mode === "dark" ? "rgba(138,180,248,0.14)" : "#E3EEFF",
+                        color: (t) => (t.palette.mode === "dark" ? "#A8C7FA" : "#0B57D0"),
+                        "&:hover": {
+                          bgcolor: (t) =>
+                            t.palette.mode === "dark" ? "rgba(138,180,248,0.22)" : "#D3E3FD",
+                        },
+                      }}
                     >
-                      {isZh ? "终端运行" : "PTY"}
+                      {isZh ? "新建" : "New"}
                     </Button>
 
-                    {isTaskRunning ? (
-                      <Tooltip title={isZh ? "停止执行" : "Stop"}>
-                        <IconButton color="error" onClick={() => void handleStopRun()}>
-                          <StopRoundedIcon />
-                        </IconButton>
-                      </Tooltip>
-                    ) : (
-                      <IconButton
-                        type="submit"
-                        color="primary"
-                        disabled={!composerText.trim() || !selectedTask}
-                        sx={{
-                          bgcolor: composerText.trim() ? "primary.main" : "transparent",
-                          color: composerText.trim() ? "primary.contrastText" : "text.disabled",
-                          "&:hover": {
-                            bgcolor: composerText.trim() ? "primary.dark" : "transparent",
-                          },
-                        }}
-                      >
-                        <SendRoundedIcon fontSize="small" />
-                      </IconButton>
-                    )}
+                    <Button
+                      variant="outlined"
+                      startIcon={<CloudDownloadOutlinedIcon sx={{ fontSize: 17 }} />}
+                      onClick={() => setImportOpen(true)}
+                      sx={{
+                        flex: 1,
+                        py: 0.9,
+                        px: 1.25,
+                        borderRadius: "12px",
+                        fontWeight: 600,
+                        fontSize: 13,
+                        borderColor: "divider",
+                        bgcolor: "background.paper",
+                        color: "text.primary",
+                        "&:hover": {
+                          borderColor: "primary.main",
+                          bgcolor: "action.hover",
+                        },
+                      }}
+                    >
+                      {isZh ? "一键导入" : "Import"}
+                    </Button>
                   </Stack>
-                </Stack>
-              </Paper>
-            </Box>
-          </Paper>
 
-          {/* Collapsible Right Interactive Stage Card */}
-          {stageOpen && (
+                  <AgentWorkspaceTree
+                    harnesses={harnesses}
+                    tasks={tasks}
+                    selectedTaskId={selectedTask?.id ?? ""}
+                    scanningHarnesses={scanningHarnesses}
+                    onSelectTask={(id) => setSelectedTaskId(id)}
+                    onDeleteTask={(id) => void handleDeleteTask(id)}
+                    onNewTaskForWorkspace={(harnessId, repoPath) => {
+                      setNewTaskPreset({ harnessId, repoPath: repoPath ?? workspaceRoot });
+                      setNewTaskOpen(true);
+                    }}
+                    onRefreshHarnesses={() => void loadAll(true)}
+                    isZh={isZh}
+                  />
+                </Box>
+              </motion.aside>
+            )}
+          </AnimatePresence>
+
+          {/* Main Serene Conversation Canvas */}
+          {stageSize !== "fullscreen" && (
             <Paper
               elevation={0}
               sx={{
-                width: { xs: 360, lg: 480 },
-                flexShrink: 0,
-                borderRadius: 6,
+                flex: 1,
+                minWidth: 0,
+                borderRadius: "18px",
                 display: "flex",
                 flexDirection: "column",
                 overflow: "hidden",
                 border: "1px solid",
                 borderColor: "divider",
+                boxShadow: (t) =>
+                  t.palette.mode === "dark"
+                    ? "0 4px 24px rgba(0,0,0,0.28)"
+                    : "0 1px 2px rgba(15,23,42,0.03), 0 8px 28px rgba(15,23,42,0.04)",
+                transition: "all 280ms cubic-bezier(0.22, 1, 0.36, 1)",
               }}
             >
-              <Tabs
-                value={stageTab}
-                onChange={(_, v: StageTab) => setStageTab(v)}
-                variant="fullWidth"
-                sx={{ borderBottom: "1px solid", borderColor: "divider", minHeight: 48 }}
-              >
-                <Tab
-                  value="browser"
-                  icon={<PublicRoundedIcon sx={{ fontSize: 17 }} />}
-                  iconPosition="start"
-                  label={isZh ? "共享浏览器" : "Browser"}
-                  sx={{ minHeight: 48, fontSize: 13 }}
-                />
-                <Tab
-                  value="terminal"
-                  icon={<TerminalRoundedIcon sx={{ fontSize: 17 }} />}
-                  iconPosition="start"
-                  label={isZh ? "交互终端" : "Terminal"}
-                  sx={{ minHeight: 48, fontSize: 13 }}
-                />
-                <Tab
-                  value="diff"
-                  icon={<DifferenceOutlinedIcon sx={{ fontSize: 17 }} />}
-                  iconPosition="start"
-                  label={isZh ? "代码变更" : "Diff"}
-                  sx={{ minHeight: 48, fontSize: 13 }}
-                />
-              </Tabs>
+              {isTaskRunning && <LinearProgress sx={{ height: 2.5 }} />}
 
-              <Box sx={{ flex: 1, minHeight: 0, p: 2 }}>
-                {stageTab === "browser" && (
-                  <BrowserStagePane
-                    browser={browser}
-                    latestFrame={latestFrame}
-                    sendWs={sendWs}
-                    onStart={async (url) => {
-                      const res = await fetch("/api/stage/browser/start", {
-                        method: "POST",
-                        headers: { "content-type": "application/json" },
-                        body: JSON.stringify({ url }),
-                      });
-                      if (res.ok) {
-                        const data = (await res.json()) as { browser: BrowserStageState };
-                        setBrowser(data.browser);
-                      }
-                    }}
-                    onStop={async () => {
-                      const res = await fetch("/api/stage/browser/stop", { method: "POST" });
-                      if (res.ok) {
-                        const data = (await res.json()) as { browser: BrowserStageState };
-                        setBrowser(data.browser);
-                        setLatestFrame(null);
-                      }
-                    }}
-                    onNavigate={async (url) => {
-                      const res = await fetch("/api/stage/browser/navigate", {
-                        method: "POST",
-                        headers: { "content-type": "application/json" },
-                        body: JSON.stringify({ url }),
-                      });
-                      if (res.ok) {
-                        const data = (await res.json()) as { browser: BrowserStageState };
-                        setBrowser(data.browser);
-                      }
-                    }}
-                    onPageAction={async (action) => {
-                      const res = await fetch("/api/stage/browser/action", {
-                        method: "POST",
-                        headers: { "content-type": "application/json" },
-                        body: JSON.stringify({ action }),
-                      });
-                      if (res.ok) {
-                        const data = (await res.json()) as { browser: BrowserStageState };
-                        setBrowser(data.browser);
-                      }
-                    }}
-                    onToggleTakeover={async () => {
-                      if (!browser) return;
-                      const nextMode = browser.takeoverMode === "human" ? "agent" : "human";
-                      const res = await fetch("/api/stage/browser/mode", {
-                        method: "POST",
-                        headers: { "content-type": "application/json" },
-                        body: JSON.stringify({ takeoverMode: nextMode }),
-                      });
-                      if (res.ok) {
-                        const data = (await res.json()) as { browser: BrowserStageState };
-                        setBrowser(data.browser);
-                        setToast(
-                          nextMode === "human"
-                            ? isZh
-                              ? "已进入人工接管模式"
-                              : "Human takeover active"
-                            : isZh
-                              ? "已将共享浏览器交还给 Agent"
-                              : "Handed back to agent",
-                        );
-                      }
-                    }}
-                    onCopy={(text) => void copyText(text)}
-                    getHarnessLabel={getHarnessLabel}
-                    isZh={isZh}
-                  />
-                )}
-
-                {stageTab === "terminal" && selectedTask && (
-                  <TerminalPane
-                    taskId={selectedTask.id}
-                    cwd={selectedTask.worktreePath || selectedTask.repoPath}
-                    activeHarnessId={selectedTask.activeHarnessId}
-                    harnesses={harnesses}
-                    sendWs={sendWs}
-                    subscribePty={subscribePty}
-                    isZh={isZh}
-                  />
-                )}
-
-                {stageTab === "diff" && (
-                  <DiffStagePane
-                    git={gitSnapshot}
-                    worktreePath={selectedTask?.worktreePath}
-                    onRefresh={() =>
-                      void loadGitSnapshot(selectedTask?.worktreePath || selectedTask?.repoPath)
+              {noteCount > 0 && selectedTask && (
+                <Box sx={{ px: 3, pt: 1 }}>
+                  <Button
+                    size="small"
+                    color="inherit"
+                    endIcon={
+                      <ExpandMoreRoundedIcon
+                        sx={{
+                          transform: expandedNotes ? "rotate(180deg)" : "none",
+                          transition: "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+                        }}
+                      />
                     }
-                    isZh={isZh}
-                  />
+                    onClick={() => setExpandedNotes((v) => !v)}
+                    sx={{ fontSize: 12, color: "text.secondary" }}
+                  >
+                    {isZh
+                      ? `已沉淀交接上下文：${selectedTask.decisions.length} 条决策 · ${selectedTask.deadEnds.length} 条避坑`
+                      : `Context notes: ${selectedTask.decisions.length} decisions · ${selectedTask.deadEnds.length} dead ends`}
+                  </Button>
+                  <Collapse in={expandedNotes}>
+                    <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap sx={{ py: 1 }}>
+                      {selectedTask.decisions.map((d, i) => (
+                        <Chip
+                          key={`d-${i}`}
+                          size="small"
+                          color="success"
+                          variant="outlined"
+                          icon={<CheckCircleOutlineRoundedIcon />}
+                          label={d}
+                        />
+                      ))}
+                      {selectedTask.deadEnds.map((d, i) => (
+                        <Chip
+                          key={`e-${i}`}
+                          size="small"
+                          color="warning"
+                          variant="outlined"
+                          icon={<ReportProblemOutlinedIcon />}
+                          label={d}
+                        />
+                      ))}
+                    </Stack>
+                  </Collapse>
+                  <Divider />
+                </Box>
+              )}
+
+              {/* Scrollable conversation OR elegant animated Hero Empty State */}
+              <Box
+                sx={{
+                  flex: 1,
+                  minHeight: 0,
+                  overflowY: "auto",
+                  px: { xs: 2.5, md: 4 },
+                  py: 3,
+                  display: "flex",
+                  flexDirection: "column",
+                }}
+              >
+                {!hasConversation ? (
+                  <Box
+                    sx={{
+                      flex: 1,
+                      display: "flex",
+                      flexDirection: "column",
+                      justifyContent: "center",
+                      alignItems: "center",
+                      maxWidth: 680,
+                      width: "100%",
+                      mx: "auto",
+                      py: 2,
+                    }}
+                  >
+                    <motion.div
+                      initial={{ opacity: 0, y: 12 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.42, ease: EASE_SILK }}
+                      style={{ textAlign: "center", marginBottom: 28 }}
+                    >
+                      <Box
+                        sx={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 1,
+                          px: 1.5,
+                          py: 0.5,
+                          mb: 2,
+                          borderRadius: "999px",
+                          bgcolor: (t) =>
+                            t.palette.mode === "dark"
+                              ? "rgba(138,180,248,0.10)"
+                              : "rgba(26,115,232,0.07)",
+                          color: "primary.main",
+                          fontSize: 12,
+                          fontWeight: 600,
+                        }}
+                      >
+                        <Box
+                          sx={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: "50%",
+                            bgcolor: activeAccent.bg,
+                          }}
+                        />
+                        <span>
+                          {selectedTask
+                            ? `${getHarnessLabel(selectedTask.activeHarnessId)} · ${selectedTask.branch ?? "main"}`
+                            : "Hando"}
+                        </span>
+                      </Box>
+
+                      <Typography
+                        variant="h4"
+                        sx={{
+                          fontWeight: 700,
+                          fontSize: { xs: "1.45rem", md: "1.75rem" },
+                          letterSpacing: "-0.025em",
+                          mb: 1,
+                          background: (t) =>
+                            t.palette.mode === "dark"
+                              ? "linear-gradient(120deg, #F4F6FA 10%, #8AB4F8 100%)"
+                              : "linear-gradient(120deg, #1F2329 20%, #1A73E8 100%)",
+                          WebkitBackgroundClip: "text",
+                          WebkitTextFillColor: "transparent",
+                        }}
+                      >
+                        {isZh ? "今天想让哪位 Agent 先上场？" : "Which agent should take the lead?"}
+                      </Typography>
+
+                      <Typography variant="body2" color="text.secondary" sx={{ maxWidth: 480, mx: "auto" }}>
+                        {isZh
+                          ? "统一调度 Codex、Claude Code、Antigravity 与 DeepSeek Harness，随时一键无损交接上下文与共享浏览器现场。"
+                          : "Orchestrate Codex, Claude Code, Antigravity, and DeepSeek Harness with lossless handoffs and a shared browser stage."}
+                      </Typography>
+                    </motion.div>
+
+                    <Box
+                      sx={{
+                        display: "grid",
+                        gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" },
+                        gap: 1.5,
+                        width: "100%",
+                      }}
+                    >
+                      {starterCards.map((card, idx) => (
+                        <motion.div
+                          key={card.title}
+                          initial={{ opacity: 0, y: 14 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{ duration: 0.36, delay: 0.06 * idx, ease: EASE_SILK }}
+                          whileHover={{ y: -2 }}
+                          whileTap={{ scale: 0.99 }}
+                        >
+                          <Paper
+                            variant="outlined"
+                            onClick={card.onClick}
+                            sx={{
+                              p: 2,
+                              height: "100%",
+                              borderRadius: "14px",
+                              cursor: "pointer",
+                              borderColor: "divider",
+                              bgcolor: (t) =>
+                                t.palette.mode === "dark"
+                                  ? "rgba(255,255,255,0.025)"
+                                  : "#FAFBFD",
+                              transition:
+                                "border-color 180ms ease, background-color 180ms ease, box-shadow 180ms ease",
+                              "&:hover": {
+                                borderColor: "primary.main",
+                                bgcolor: "background.paper",
+                                boxShadow: (t) =>
+                                  t.palette.mode === "dark"
+                                    ? "0 8px 24px rgba(0,0,0,0.35)"
+                                    : "0 8px 24px rgba(26,115,232,0.08)",
+                              },
+                            }}
+                          >
+                            <Stack direction="row" spacing={1.25} alignItems="flex-start">
+                              <Box
+                                sx={{
+                                  width: 34,
+                                  height: 34,
+                                  borderRadius: "10px",
+                                  flexShrink: 0,
+                                  display: "grid",
+                                  placeItems: "center",
+                                  bgcolor: (t) =>
+                                    t.palette.mode === "dark"
+                                      ? "rgba(138,180,248,0.12)"
+                                      : "#EAF2FF",
+                                  color: "primary.main",
+                                }}
+                              >
+                                {card.icon}
+                              </Box>
+                              <Box minWidth={0}>
+                                <Typography variant="subtitle2" fontWeight={600} sx={{ mb: 0.35 }}>
+                                  {card.title}
+                                </Typography>
+                                <Typography
+                                  variant="caption"
+                                  color="text.secondary"
+                                  sx={{ display: "block", lineHeight: 1.5 }}
+                                >
+                                  {card.desc}
+                                </Typography>
+                              </Box>
+                            </Stack>
+                          </Paper>
+                        </motion.div>
+                      ))}
+                    </Box>
+                  </Box>
+                ) : (
+                  <Stack spacing={2.25} sx={{ maxWidth: 800, width: "100%", mx: "auto" }}>
+                    <AnimatePresence initial={false}>
+                      {currentEvents.map((evt) => {
+                        if (evt.type === "user_message") {
+                          const trimmed = evt.content.trim();
+                          const looksLikeHandoff =
+                            evt.isHandoffPayload ||
+                            trimmed.startsWith("# 跨 Agent 交接包") ||
+                            trimmed.startsWith("# Handoff Packet") ||
+                            trimmed.includes("## 4. 共享运行现场");
+
+                          if (looksLikeHandoff) {
+                            return (
+                              <motion.div
+                                key={evt.id}
+                                initial={{ opacity: 0, y: 8 }}
+                                animate={{ opacity: 1, y: 0 }}
+                                transition={{ duration: 0.22, ease: EASE_SILK }}
+                              >
+                                <Accordion
+                                  disableGutters
+                                  elevation={0}
+                                  sx={{
+                                    border: "1px solid",
+                                    borderColor: "divider",
+                                    borderRadius: "12px !important",
+                                    "&::before": { display: "none" },
+                                    bgcolor: "action.hover",
+                                  }}
+                                >
+                                  <AccordionSummary
+                                    expandIcon={<ExpandMoreRoundedIcon sx={{ fontSize: 18 }} />}
+                                    sx={{ minHeight: 40, "& .MuiAccordionSummary-content": { my: 0.75 } }}
+                                  >
+                                    <Stack direction="row" spacing={1} alignItems="center">
+                                      <DescriptionOutlinedIcon
+                                        sx={{ fontSize: 16, color: "primary.main" }}
+                                      />
+                                      <Typography variant="caption" fontWeight={600}>
+                                        {isZh
+                                          ? `已注入交接上下文给 ${getHarnessLabel(evt.harnessId)}（点击展开完整交接包）`
+                                          : `Injected handoff context to ${getHarnessLabel(evt.harnessId)}`}
+                                      </Typography>
+                                      {evt.handoffPacketId && (
+                                        <Chip
+                                          size="small"
+                                          label={evt.handoffPacketId}
+                                          sx={{
+                                            height: 20,
+                                            fontSize: 11,
+                                            fontFamily: '"JetBrains Mono", monospace',
+                                          }}
+                                        />
+                                      )}
+                                    </Stack>
+                                  </AccordionSummary>
+                                  <AccordionDetails sx={{ pt: 0 }}>
+                                    <ChatMarkdown
+                                      content={evt.content}
+                                      onCopy={(text) => void copyText(text)}
+                                      isZh={isZh}
+                                    />
+                                  </AccordionDetails>
+                                </Accordion>
+                              </motion.div>
+                            );
+                          }
+
+                          return (
+                            <motion.div
+                              key={evt.id}
+                              initial={{ opacity: 0, y: 10 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={{ duration: 0.24, ease: EASE_SILK }}
+                              style={{ display: "flex", justifyContent: "flex-end" }}
+                            >
+                              <Paper
+                                elevation={0}
+                                sx={{
+                                  px: 2.25,
+                                  py: 1.35,
+                                  maxWidth: "78%",
+                                  borderRadius: "18px 18px 5px 18px",
+                                  bgcolor: (t) =>
+                                    t.palette.mode === "dark" ? "#252B36" : "#EAF2FF",
+                                  color: "text.primary",
+                                }}
+                              >
+                                <Typography
+                                  variant="body2"
+                                  sx={{ whiteSpace: "pre-wrap", lineHeight: 1.65, fontSize: 14 }}
+                                >
+                                  {evt.content}
+                                </Typography>
+                              </Paper>
+                            </motion.div>
+                          );
+                        }
+
+                        if (evt.type === "assistant_message") {
+                          const acc = HARNESS_ACCENTS[evt.harnessId] ?? HARNESS_ACCENTS.custom;
+                          const displayModel = evt.model || harnessModels[evt.harnessId];
+                          return (
+                            <motion.div
+                              key={evt.id}
+                              initial={{ opacity: 0, y: 10 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={{ duration: 0.26, ease: EASE_SILK }}
+                            >
+                              <Stack direction="row" spacing={1.5} alignItems="flex-start">
+                                <Avatar
+                                  sx={{
+                                    width: 28,
+                                    height: 28,
+                                    bgcolor: acc.bg,
+                                    color: acc.fg,
+                                    fontSize: 11,
+                                    fontWeight: 700,
+                                    mt: 0.3,
+                                  }}
+                                >
+                                  {acc.short}
+                                </Avatar>
+                                <Box sx={{ flex: 1, minWidth: 0 }}>
+                                  <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.75 }}>
+                                    <Typography variant="caption" fontWeight={600} color="text.secondary">
+                                      {getHarnessLabel(evt.harnessId)}
+                                    </Typography>
+                                    {displayModel && (
+                                      <Chip
+                                        size="small"
+                                        label={displayModel}
+                                        variant="outlined"
+                                        sx={{
+                                          height: 20,
+                                          fontSize: 11,
+                                          fontFamily: '"JetBrains Mono", monospace',
+                                          color: "text.secondary",
+                                        }}
+                                      />
+                                    )}
+                                    {evt.streaming && (
+                                      <Stack direction="row" spacing={0.5} alignItems="center">
+                                        <CircularProgress size={11} />
+                                        <Typography variant="caption" color="primary">
+                                          {evt.thinkingStreaming
+                                            ? isZh
+                                              ? "思考中…"
+                                              : "Thinking…"
+                                            : isZh
+                                              ? "回复中…"
+                                              : "Streaming…"}
+                                        </Typography>
+                                      </Stack>
+                                    )}
+                                  </Stack>
+
+                                  {evt.thinking && (
+                                    <Accordion
+                                      defaultExpanded={Boolean(evt.thinkingStreaming)}
+                                      disableGutters
+                                      elevation={0}
+                                      sx={{
+                                        mb: 1.25,
+                                        border: "1px solid",
+                                        borderColor: "divider",
+                                        borderRadius: "12px !important",
+                                        "&::before": { display: "none" },
+                                        bgcolor: (t) =>
+                                          t.palette.mode === "dark"
+                                            ? "rgba(255,255,255,0.03)"
+                                            : "#F8FAFD",
+                                      }}
+                                    >
+                                      <AccordionSummary
+                                        expandIcon={<ExpandMoreRoundedIcon sx={{ fontSize: 18 }} />}
+                                        sx={{
+                                          minHeight: 36,
+                                          "& .MuiAccordionSummary-content": { my: 0.6 },
+                                        }}
+                                      >
+                                        <Stack direction="row" spacing={0.85} alignItems="center">
+                                          <PsychologyOutlinedIcon
+                                            sx={{ fontSize: 16, color: "primary.main" }}
+                                          />
+                                          <Typography variant="caption" fontWeight={600} color="text.secondary">
+                                            {evt.thinkingStreaming
+                                              ? isZh
+                                                ? "正在思考…"
+                                                : "Thinking…"
+                                              : isZh
+                                                ? "思考过程"
+                                                : "Thought Process"}
+                                          </Typography>
+                                        </Stack>
+                                      </AccordionSummary>
+                                      <AccordionDetails
+                                        sx={{
+                                          pt: 0,
+                                          pb: 1.5,
+                                          pl: 2.25,
+                                          borderLeft: "2px solid",
+                                          borderColor: "primary.light",
+                                          ml: 2,
+                                          mr: 1.5,
+                                          mb: 1,
+                                        }}
+                                      >
+                                        <Typography
+                                          variant="body2"
+                                          color="text.secondary"
+                                          sx={{
+                                            whiteSpace: "pre-wrap",
+                                            fontSize: 13,
+                                            lineHeight: 1.68,
+                                          }}
+                                        >
+                                          {evt.thinking}
+                                        </Typography>
+                                      </AccordionDetails>
+                                    </Accordion>
+                                  )}
+
+                                  {evt.content && (
+                                    <ChatMarkdown
+                                      content={evt.content}
+                                      onCopy={(text) => void copyText(text)}
+                                      isZh={isZh}
+                                    />
+                                  )}
+                                </Box>
+                              </Stack>
+                            </motion.div>
+                          );
+                        }
+
+                        if (evt.type === "tool_call" || evt.type === "tool_result") {
+                          return (
+                            <motion.div
+                              key={evt.id}
+                              initial={{ opacity: 0, y: 6 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={{ duration: 0.2, ease: EASE_SILK }}
+                            >
+                              <Accordion
+                                disableGutters
+                                elevation={0}
+                                sx={{
+                                  ml: 5.25,
+                                  border: "1px solid",
+                                  borderColor: "divider",
+                                  borderRadius: "10px !important",
+                                  "&::before": { display: "none" },
+                                  bgcolor: "action.hover",
+                                }}
+                              >
+                                <AccordionSummary
+                                  expandIcon={<ExpandMoreRoundedIcon sx={{ fontSize: 18 }} />}
+                                  sx={{ minHeight: 36, "& .MuiAccordionSummary-content": { my: 0.75 } }}
+                                >
+                                  <Stack direction="row" spacing={1} alignItems="center">
+                                    <BuildOutlinedIcon sx={{ fontSize: 14, color: "text.secondary" }} />
+                                    <Typography variant="caption" fontWeight={600} color="text.secondary">
+                                      {evt.type === "tool_call"
+                                        ? `${isZh ? "调用工具" : "Tool"} · ${evt.toolName}`
+                                        : `${isZh ? "工具返回" : "Result"} · ${evt.toolName}`}
+                                    </Typography>
+                                  </Stack>
+                                </AccordionSummary>
+                                <AccordionDetails sx={{ pt: 0, pb: 1.5 }}>
+                                  <Box
+                                    component="pre"
+                                    sx={{
+                                      m: 0,
+                                      fontSize: 12,
+                                      fontFamily: '"JetBrains Mono", monospace',
+                                      whiteSpace: "pre-wrap",
+                                      wordBreak: "break-word",
+                                      color: "text.secondary",
+                                    }}
+                                  >
+                                    {evt.type === "tool_call" ? evt.inputSummary : evt.outputSummary}
+                                  </Box>
+                                </AccordionDetails>
+                              </Accordion>
+                            </motion.div>
+                          );
+                        }
+
+                        if (evt.type === "handoff_created") {
+                          return (
+                            <motion.div
+                              key={evt.id}
+                              initial={{ opacity: 0, scale: 0.98 }}
+                              animate={{ opacity: 1, scale: 1 }}
+                              transition={{ duration: 0.28, ease: EASE_SILK }}
+                            >
+                              <Paper
+                                variant="outlined"
+                                sx={{
+                                  px: 2,
+                                  py: 1.25,
+                                  borderRadius: "12px",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 1.5,
+                                  borderColor: (t) =>
+                                    t.palette.mode === "dark"
+                                      ? "rgba(138,180,248,0.28)"
+                                      : "rgba(26,115,232,0.24)",
+                                  bgcolor: (t) =>
+                                    t.palette.mode === "dark"
+                                      ? "rgba(138,180,248,0.08)"
+                                      : "#F3F7FF",
+                                }}
+                              >
+                                <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+                                  {evt.mode === "fork" ? (
+                                    <CallSplitRoundedIcon color="primary" fontSize="small" />
+                                  ) : (
+                                    <SwapHorizRoundedIcon color="primary" fontSize="small" />
+                                  )}
+                                  <Typography variant="body2" fontWeight={600}>
+                                    {evt.mode === "fork"
+                                      ? isZh
+                                        ? "Fork 复制交接："
+                                        : "Fork Handoff: "
+                                      : isZh
+                                        ? "完全交接："
+                                        : "Transferred: "}
+                                    {getHarnessLabel(evt.fromHarnessId)} →{" "}
+                                    {getHarnessLabel(evt.toHarnessId)}
+                                  </Typography>
+                                  <Chip
+                                    size="small"
+                                    label={evt.packetId}
+                                    sx={{ fontFamily: '"JetBrains Mono", monospace', height: 22 }}
+                                  />
+                                </Stack>
+                                <Stack direction="row" spacing={0.5} alignItems="center">
+                                  {evt.targetTaskId && evt.targetTaskId !== selectedTask?.id && (
+                                    <Button
+                                      size="small"
+                                      onClick={() => setSelectedTaskId(evt.targetTaskId!)}
+                                    >
+                                      {isZh ? "跳转到副本" : "Open Fork"}
+                                    </Button>
+                                  )}
+                                  {evt.markdown && (
+                                    <Button
+                                      size="small"
+                                      startIcon={<ContentCopyRoundedIcon sx={{ fontSize: 14 }} />}
+                                      onClick={() => void copyText(evt.markdown!)}
+                                    >
+                                      {isZh ? "复制交接包" : "Copy"}
+                                    </Button>
+                                  )}
+                                </Stack>
+                              </Paper>
+                            </motion.div>
+                          );
+                        }
+
+                        if (evt.type === "system_notice" && evt.id !== "evt_welcome_1") {
+                          return (
+                            <motion.div
+                              key={evt.id}
+                              initial={{ opacity: 0, y: 6 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={{ duration: 0.2 }}
+                            >
+                              <Alert
+                                severity={
+                                  evt.level === "error"
+                                    ? "error"
+                                    : evt.level === "warn"
+                                      ? "warning"
+                                      : "info"
+                                }
+                                variant="outlined"
+                                sx={{ borderRadius: "12px", fontSize: 13 }}
+                              >
+                                {evt.message}
+                              </Alert>
+                            </motion.div>
+                          );
+                        }
+
+                        return null;
+                      })}
+                    </AnimatePresence>
+                    <div ref={chatBottomRef} />
+                  </Stack>
                 )}
+              </Box>
+
+              {/* Floating Gemini-inspired refined composer */}
+              <Box sx={{ px: { xs: 2, md: 4 }, pb: 2.5, pt: 1 }}>
+                <Paper
+                  component="form"
+                  onSubmit={handleComposerSubmit}
+                  elevation={0}
+                  sx={{
+                    maxWidth: 800,
+                    mx: "auto",
+                    borderRadius: "18px",
+                    p: 1.25,
+                    pl: 2,
+                    bgcolor: (t) => (t.palette.mode === "dark" ? "#20232A" : "#F8FAFD"),
+                    border: "1px solid",
+                    borderColor: composerFocused ? "primary.main" : "divider",
+                    boxShadow: composerFocused
+                      ? (t) =>
+                          t.palette.mode === "dark"
+                            ? "0 0 0 3px rgba(138,180,248,0.16)"
+                            : "0 0 0 3px rgba(26,115,232,0.12), 0 6px 20px rgba(15,23,42,0.06)"
+                      : (t) =>
+                          t.palette.mode === "dark"
+                            ? "0 4px 16px rgba(0,0,0,0.22)"
+                            : "0 2px 12px rgba(15,23,42,0.04)",
+                    transition: "all 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+                  }}
+                >
+                  <InputBase
+                    fullWidth
+                    multiline
+                    maxRows={6}
+                    value={composerText}
+                    onFocus={() => setComposerFocused(true)}
+                    onBlur={() => setComposerFocused(false)}
+                    onChange={(e) => setComposerText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void handleComposerSubmit();
+                      }
+                    }}
+                    placeholder={
+                      composerMode === "decision"
+                        ? isZh
+                          ? "记录一条已确认的设计决策，交接时自动打包…"
+                          : "Record a confirmed decision…"
+                        : composerMode === "deadEnd"
+                          ? isZh
+                            ? "记录一条已排除的踩坑路线，避免下一棒重复试错…"
+                            : "Record a dead end to avoid…"
+                          : isZh
+                            ? `给 ${selectedTask ? getHarnessLabel(selectedTask.activeHarnessId) : "Agent"} 发指令（Enter 发送，Shift+Enter 换行）…`
+                            : `Message ${selectedTask ? getHarnessLabel(selectedTask.activeHarnessId) : "Agent"}…`
+                    }
+                    sx={{ fontSize: 14, py: 0.75 }}
+                  />
+
+                  <Stack
+                    direction="row"
+                    alignItems="center"
+                    justifyContent="space-between"
+                    flexWrap="wrap"
+                    useFlexGap
+                    spacing={0.75}
+                    sx={{ mt: 0.75 }}
+                  >
+                    <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" useFlexGap>
+                      {(
+                        [
+                          { id: "run", label: isZh ? "执行指令" : "Run" },
+                          { id: "decision", label: isZh ? "+ 决策" : "+ Decision" },
+                          { id: "deadEnd", label: isZh ? "+ 避坑" : "+ Dead End" },
+                        ] as const
+                      ).map((m) => {
+                        const active = composerMode === m.id;
+                        return (
+                          <Button
+                            key={m.id}
+                            size="small"
+                            onClick={() => setComposerMode(m.id)}
+                            sx={{
+                              minWidth: 0,
+                              px: 1.2,
+                              py: 0.35,
+                              fontSize: 12,
+                              whiteSpace: "nowrap",
+                              flexShrink: 0,
+                              borderRadius: "999px",
+                              color: active ? "primary.main" : "text.secondary",
+                              bgcolor: active
+                                ? (t) =>
+                                    t.palette.mode === "dark"
+                                      ? "rgba(138,180,248,0.16)"
+                                      : "#E4EEFF"
+                                : "transparent",
+                              "&:hover": {
+                                bgcolor: active
+                                  ? (t) =>
+                                      t.palette.mode === "dark"
+                                        ? "rgba(138,180,248,0.22)"
+                                        : "#D6E6FF"
+                                  : "action.hover",
+                              },
+                            }}
+                          >
+                            {m.label}
+                          </Button>
+                        );
+                      })}
+                    </Stack>
+
+                    <Stack direction="row" spacing={0.75} alignItems="center" flexShrink={0}>
+                      <Button
+                        size="small"
+                        color="inherit"
+                        startIcon={<TerminalRoundedIcon sx={{ fontSize: 15 }} />}
+                        onClick={() => {
+                          setStageOpen(true);
+                          setStageTab("terminal");
+                          if (stageSize === "side") handleStageSizeChange("wide");
+                        }}
+                        sx={{
+                          fontSize: 12,
+                          color: "text.secondary",
+                          px: 1.1,
+                          whiteSpace: "nowrap",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {isZh ? "展开终端" : "Terminal"}
+                      </Button>
+
+                      {isTaskRunning ? (
+                        <Tooltip title={isZh ? "停止执行" : "Stop"}>
+                          <IconButton
+                            size="small"
+                            color="error"
+                            onClick={() => void handleStopRun()}
+                            sx={{
+                              width: 34,
+                              height: 34,
+                              bgcolor: "rgba(217,48,37,0.12)",
+                            }}
+                          >
+                            <StopRoundedIcon fontSize="small" />
+                          </IconButton>
+                        </Tooltip>
+                      ) : (
+                        <motion.div whileTap={{ scale: 0.9 }}>
+                          <IconButton
+                            type="submit"
+                            size="small"
+                            disabled={!composerText.trim() || !selectedTask}
+                            sx={{
+                              width: 34,
+                              height: 34,
+                              borderRadius: "50%",
+                              bgcolor: composerText.trim() ? "primary.main" : "action.disabledBackground",
+                              color: composerText.trim() ? "primary.contrastText" : "text.disabled",
+                              transition: "all 180ms cubic-bezier(0.22, 1, 0.36, 1)",
+                              "&:hover": {
+                                bgcolor: composerText.trim() ? "primary.dark" : "action.disabledBackground",
+                              },
+                            }}
+                          >
+                            <ArrowUpwardRoundedIcon fontSize="small" />
+                          </IconButton>
+                        </motion.div>
+                      )}
+                    </Stack>
+                  </Stack>
+                </Paper>
               </Box>
             </Paper>
           )}
+
+          {/* Collapsible & Smoothly Expandable Right Stage Card */}
+          <AnimatePresence initial={false}>
+            {stageOpen && (
+              <motion.section
+                key="stage"
+                initial={{ opacity: 0, x: 18 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 18 }}
+                transition={{ duration: 0.28, ease: EASE_SILK }}
+                style={{
+                  width: computedStageWidth,
+                  flexShrink: 0,
+                  minWidth: 0,
+                  display: "flex",
+                  flexDirection: "column",
+                  transition: "width 300ms cubic-bezier(0.22, 1, 0.36, 1)",
+                }}
+              >
+                <Paper
+                  elevation={0}
+                  sx={{
+                    flex: 1,
+                    minHeight: 0,
+                    borderRadius: "18px",
+                    display: "flex",
+                    flexDirection: "column",
+                    overflow: "hidden",
+                    border: "1px solid",
+                    borderColor: "divider",
+                    boxShadow: (t) =>
+                      t.palette.mode === "dark"
+                        ? "0 4px 24px rgba(0,0,0,0.28)"
+                        : "0 1px 2px rgba(15,23,42,0.03), 0 8px 28px rgba(15,23,42,0.04)",
+                  }}
+                >
+                  <Box
+                    sx={{
+                      display: "flex",
+                      alignItems: "center",
+                      borderBottom: "1px solid",
+                      borderColor: "divider",
+                      pr: 1,
+                    }}
+                  >
+                    <Tabs
+                      value={stageTab}
+                      onChange={(_, v: StageTab) => setStageTab(v)}
+                      sx={{
+                        flex: 1,
+                        minHeight: 46,
+                        "& .MuiTab-root": {
+                          minHeight: 46,
+                          fontSize: 13,
+                          px: 1.5,
+                        },
+                      }}
+                    >
+                      <Tab
+                        value="browser"
+                        icon={<PublicRoundedIcon sx={{ fontSize: 16 }} />}
+                        iconPosition="start"
+                        label={isZh ? "共享浏览器" : "Browser"}
+                      />
+                      <Tab
+                        value="terminal"
+                        icon={<TerminalRoundedIcon sx={{ fontSize: 16 }} />}
+                        iconPosition="start"
+                        label={isZh ? "交互终端" : "Terminal"}
+                      />
+                      <Tab
+                        value="diff"
+                        icon={<DifferenceOutlinedIcon sx={{ fontSize: 16 }} />}
+                        iconPosition="start"
+                        label={isZh ? "代码变更" : "Diff"}
+                      />
+                    </Tabs>
+
+                    <Stack direction="row" spacing={0.25} alignItems="center">
+                      <Tooltip
+                        title={
+                          stageSize === "wide"
+                            ? isZh
+                              ? "标准宽度"
+                              : "Standard width"
+                            : isZh
+                              ? "宽屏展开"
+                              : "Wide panel"
+                        }
+                      >
+                        <IconButton
+                          size="small"
+                          color={stageSize === "wide" ? "primary" : "default"}
+                          onClick={() =>
+                            handleStageSizeChange(stageSize === "wide" ? "side" : "wide")
+                          }
+                        >
+                          <WidthWideRoundedIcon sx={{ fontSize: 18 }} />
+                        </IconButton>
+                      </Tooltip>
+                      <Tooltip
+                        title={
+                          stageSize === "fullscreen"
+                            ? isZh
+                              ? "退出全屏 (Esc)"
+                              : "Exit fullscreen"
+                            : isZh
+                              ? "全屏展开"
+                              : "Fullscreen"
+                        }
+                      >
+                        <IconButton
+                          size="small"
+                          color={stageSize === "fullscreen" ? "primary" : "default"}
+                          onClick={() =>
+                            handleStageSizeChange(stageSize === "fullscreen" ? "side" : "fullscreen")
+                          }
+                        >
+                          {stageSize === "fullscreen" ? (
+                            <CloseFullscreenRoundedIcon sx={{ fontSize: 17 }} />
+                          ) : (
+                            <OpenInFullRoundedIcon sx={{ fontSize: 17 }} />
+                          )}
+                        </IconButton>
+                      </Tooltip>
+                    </Stack>
+                  </Box>
+
+                  <Box sx={{ flex: 1, minHeight: 0, p: 1.75, display: "flex", flexDirection: "column" }}>
+                    {stageTab === "browser" && (
+                      <BrowserStagePane
+                        browser={
+                          browser
+                            ? {
+                                ...browser,
+                                attachedHarnessId:
+                                  selectedTask?.activeHarnessId ?? browser.attachedHarnessId,
+                              }
+                            : null
+                        }
+                        latestFrame={latestFrame}
+                        stageSize={stageSize}
+                        sendWs={sendWs}
+                        onStart={async (url) => {
+                          const res = await fetch("/api/stage/browser/start", {
+                            method: "POST",
+                            headers: { "content-type": "application/json" },
+                            body: JSON.stringify({ url }),
+                          });
+                          if (res.ok) {
+                            const data = (await res.json()) as { browser: BrowserStageState };
+                            setBrowser(data.browser);
+                          }
+                        }}
+                        onStop={async () => {
+                          const res = await fetch("/api/stage/browser/stop", { method: "POST" });
+                          if (res.ok) {
+                            const data = (await res.json()) as { browser: BrowserStageState };
+                            setBrowser(data.browser);
+                            setLatestFrame(null);
+                          }
+                        }}
+                        onNavigate={async (url) => {
+                          const res = await fetch("/api/stage/browser/navigate", {
+                            method: "POST",
+                            headers: { "content-type": "application/json" },
+                            body: JSON.stringify({ url }),
+                          });
+                          if (res.ok) {
+                            const data = (await res.json()) as { browser: BrowserStageState };
+                            setBrowser(data.browser);
+                          }
+                        }}
+                        onPageAction={async (action) => {
+                          const res = await fetch("/api/stage/browser/action", {
+                            method: "POST",
+                            headers: { "content-type": "application/json" },
+                            body: JSON.stringify({ action }),
+                          });
+                          if (res.ok) {
+                            const data = (await res.json()) as { browser: BrowserStageState };
+                            setBrowser(data.browser);
+                          }
+                        }}
+                        onToggleTakeover={async () => {
+                          if (!browser) return;
+                          const nextMode = browser.takeoverMode === "human" ? "agent" : "human";
+                          const res = await fetch("/api/stage/browser/mode", {
+                            method: "POST",
+                            headers: { "content-type": "application/json" },
+                            body: JSON.stringify({ takeoverMode: nextMode }),
+                          });
+                          if (res.ok) {
+                            const data = (await res.json()) as { browser: BrowserStageState };
+                            setBrowser(data.browser);
+                            setToast(
+                              nextMode === "human"
+                                ? isZh
+                                  ? "已进入人工接管模式"
+                                  : "Human takeover active"
+                                : isZh
+                                  ? "已将共享浏览器交还给 Agent"
+                                  : "Handed back to agent",
+                            );
+                          }
+                        }}
+                        onCopy={(text) => void copyText(text)}
+                        getHarnessLabel={getHarnessLabel}
+                        isZh={isZh}
+                      />
+                    )}
+
+                    {stageTab === "terminal" && selectedTask && (
+                      <TerminalPane
+                        taskId={selectedTask.id}
+                        cwd={selectedTask.worktreePath || selectedTask.repoPath}
+                        activeHarnessId={selectedTask.activeHarnessId}
+                        harnesses={harnesses}
+                        stageSize={stageSize}
+                        onChangeStageSize={handleStageSizeChange}
+                        autoLaunchSignal={terminalAutoLaunchSignal}
+                        sendWs={sendWs}
+                        subscribePty={subscribePty}
+                        isZh={isZh}
+                      />
+                    )}
+
+                    {stageTab === "diff" && (
+                      <DiffStagePane
+                        git={gitSnapshot}
+                        worktreePath={selectedTask?.worktreePath}
+                        onRefresh={() =>
+                          void loadGitSnapshot(selectedTask?.worktreePath || selectedTask?.repoPath)
+                        }
+                        isZh={isZh}
+                      />
+                    )}
+                  </Box>
+                </Paper>
+              </motion.section>
+            )}
+          </AnimatePresence>
         </Box>
 
         <NewTaskDialog
           open={newTaskOpen}
-          defaultRepoPath={workspaceRoot}
+          defaultRepoPath={newTaskPreset.repoPath || workspaceRoot}
+          defaultHarnessId={newTaskPreset.harnessId}
           harnesses={harnesses}
           onClose={() => setNewTaskOpen(false)}
           onCreate={handleCreateTask}
+          isZh={isZh}
+        />
+
+        <ImportSessionsDialog
+          open={importOpen}
+          onClose={() => setImportOpen(false)}
+          onImported={({ importedCount, skippedCount, tasks: newTasks, eventsByTask: newEvents }) => {
+            if (newTasks.length > 0) {
+              setTasks((prev) => {
+                const existingIds = new Set(prev.map((t) => t.id));
+                const deduped = newTasks.filter((t) => !existingIds.has(t.id));
+                return [...deduped, ...prev];
+              });
+              setEventsByTask((prev) => ({ ...prev, ...newEvents }));
+              setSelectedTaskId(newTasks[0].id);
+            }
+            setToast(
+              isZh
+                ? `已导入 ${importedCount} 条历史 Session${skippedCount > 0 ? `（跳过 ${skippedCount} 条已存在）` : ""}`
+                : `Imported ${importedCount} sessions`,
+            );
+          }}
+          getHarnessLabel={getHarnessLabel}
           isZh={isZh}
         />
 
@@ -1279,15 +2073,30 @@ export function App() {
           harnesses={harnesses}
           locale={locale}
           onClose={() => setHandoffOpen(false)}
-          onCommitted={({ toHarnessId, autoRun }) => {
+          onCommitted={({ mode, toHarnessId, targetTask, targetEvents, autoRun }) => {
+            if (mode === "fork" && targetTask) {
+              setTasks((prev) => [targetTask, ...prev.filter((t) => t.id !== targetTask.id)]);
+              if (targetEvents) {
+                setEventsByTask((prev) => ({ ...prev, [targetTask.id]: targetEvents }));
+              }
+              setSelectedTaskId(targetTask.id);
+            }
             setToast(
-              autoRun
-                ? isZh
-                  ? `已交接给 ${getHarnessLabel(toHarnessId)} 并启动执行`
-                  : `Handed off and started ${getHarnessLabel(toHarnessId)}`
-                : isZh
-                  ? `交接包已保存，当前已切换至 ${getHarnessLabel(toHarnessId)}`
-                  : `Switched to ${getHarnessLabel(toHarnessId)}`,
+              mode === "fork"
+                ? autoRun
+                  ? isZh
+                    ? `已 Fork 复制到 ${getHarnessLabel(toHarnessId)} 并启动执行`
+                    : `Forked to ${getHarnessLabel(toHarnessId)} and started`
+                  : isZh
+                    ? `已 Fork 复制到 ${getHarnessLabel(toHarnessId)} 同工作区（原会话保留）`
+                    : `Forked to ${getHarnessLabel(toHarnessId)}`
+                : autoRun
+                  ? isZh
+                    ? `已完全交接给 ${getHarnessLabel(toHarnessId)} 并启动执行`
+                    : `Transferred and started ${getHarnessLabel(toHarnessId)}`
+                  : isZh
+                    ? `已完全交接转移至 ${getHarnessLabel(toHarnessId)}`
+                    : `Transferred to ${getHarnessLabel(toHarnessId)}`,
             );
           }}
           onCopy={(text) => void copyText(text)}
@@ -1309,6 +2118,17 @@ export function App() {
           }}
           onSelectTask={(id) => setSelectedTaskId(id)}
           getHarnessLabel={getHarnessLabel}
+          isZh={isZh}
+        />
+
+        <ModelSettingsDialog
+          open={modelSettingsOpen}
+          harnesses={harnesses}
+          harnessModels={harnessModels}
+          refreshing={scanningHarnesses}
+          onRefreshModels={() => void loadAll(true)}
+          onClose={() => setModelSettingsOpen(false)}
+          onSave={handleSaveModels}
           isZh={isZh}
         />
 

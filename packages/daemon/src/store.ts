@@ -1,13 +1,20 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ForkCompareGroup, TaskWorkspace, UnifiedEvent } from "@hando/protocol";
+import type {
+  ForkCompareGroup,
+  HarnessId,
+  HarnessModelConfig,
+  TaskWorkspace,
+  UnifiedEvent,
+} from "@hando/protocol";
 
 export interface PersistedState {
   version: 1;
   tasks: TaskWorkspace[];
   eventsByTask: Record<string, UnifiedEvent[]>;
   forkGroups: ForkCompareGroup[];
+  harnessModels: HarnessModelConfig;
 }
 
 export class StateStore {
@@ -51,6 +58,7 @@ export class StateStore {
             })),
             eventsByTask: parsed.eventsByTask ?? {},
             forkGroups: Array.isArray(parsed.forkGroups) ? parsed.forkGroups : [],
+            harnessModels: parsed.harnessModels ?? {},
           };
         }
       } catch {
@@ -76,20 +84,10 @@ export class StateStore {
       version: 1,
       tasks: [initialTask],
       eventsByTask: {
-        [initialTask.id]: [
-          {
-            id: "evt_welcome_1",
-            taskId: initialTask.id,
-            harnessId: "claude-code",
-            timestamp: now,
-            type: "system_notice",
-            level: "info",
-            message:
-              "欢迎使用 Hando。直接在下方输入任务发给当前 Harness（Codex / Claude Code 等），或在右侧打开交互终端运行 agy / dsh / opencode，也可启动共享浏览器随时人工接管。",
-          },
-        ],
+        [initialTask.id]: [],
       },
       forkGroups: [],
+      harnessModels: {},
     };
   }
 
@@ -103,6 +101,28 @@ export class StateStore {
 
   getTask(taskId: string): TaskWorkspace | undefined {
     return this.state.tasks.find((t) => t.id === taskId);
+  }
+
+  getHarnessModels(): HarnessModelConfig {
+    return { ...this.state.harnessModels };
+  }
+
+  getHarnessModel(id: HarnessId): string | undefined {
+    const val = this.state.harnessModels[id]?.trim();
+    return val || undefined;
+  }
+
+  setHarnessModels(patch: HarnessModelConfig): HarnessModelConfig {
+    for (const [key, value] of Object.entries(patch)) {
+      const id = key as HarnessId;
+      if (typeof value === "string" && value.trim()) {
+        this.state.harnessModels[id] = value.trim();
+      } else {
+        delete this.state.harnessModels[id];
+      }
+    }
+    this.scheduleSave();
+    return this.getHarnessModels();
   }
 
   addTask(task: TaskWorkspace, initialEvents: UnifiedEvent[] = []): void {
@@ -131,13 +151,26 @@ export class StateStore {
     this.scheduleSave();
   }
 
-  patchEventContent(taskId: string, eventId: string, content: string, streaming: boolean): void {
+  patchAssistantEvent(
+    taskId: string,
+    eventId: string,
+    patch: {
+      content: string;
+      thinking?: string;
+      thinkingStreaming?: boolean;
+      model?: string;
+      streaming: boolean;
+    },
+  ): void {
     const list = this.state.eventsByTask[taskId];
     if (!list) return;
     const target = list.find((e) => e.id === eventId);
     if (target && target.type === "assistant_message") {
-      target.content = content;
-      target.streaming = streaming;
+      target.content = patch.content;
+      if (patch.thinking !== undefined) target.thinking = patch.thinking;
+      if (patch.thinkingStreaming !== undefined) target.thinkingStreaming = patch.thinkingStreaming;
+      if (patch.model !== undefined) target.model = patch.model;
+      target.streaming = patch.streaming;
       this.scheduleSave();
     }
   }

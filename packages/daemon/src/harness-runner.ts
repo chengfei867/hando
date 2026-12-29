@@ -4,10 +4,18 @@ import type { HarnessRegistry } from "@hando/adapters";
 import type { HarnessId, TaskWorkspace, UnifiedEvent } from "@hando/protocol";
 import type { StateStore } from "./store.js";
 
+export interface AssistantPatchPayload {
+  content: string;
+  thinking?: string;
+  thinkingStreaming?: boolean;
+  model?: string;
+  streaming: boolean;
+}
+
 export interface RunnerCallbacks {
   onTaskUpdated: (task: TaskWorkspace) => void;
   onEvent: (taskId: string, event: UnifiedEvent) => void;
-  onEventPatch: (taskId: string, eventId: string, content: string, streaming: boolean) => void;
+  onEventPatch: (taskId: string, eventId: string, patch: AssistantPatchPayload) => void;
 }
 
 interface ActiveRun {
@@ -20,6 +28,25 @@ interface ActiveRun {
 function summarize(value: unknown, maxLen = 280): string {
   const str = typeof value === "string" ? value : JSON.stringify(value ?? "");
   return str.length > maxLen ? `${str.slice(0, maxLen)}…` : str;
+}
+
+function extractReasoningText(item: Record<string, unknown>): string {
+  if (typeof item.text === "string" && item.text.trim()) {
+    return item.text;
+  }
+  if (Array.isArray(item.summary)) {
+    return item.summary
+      .map((entry) => {
+        if (typeof entry === "string") return entry;
+        if (entry && typeof entry === "object" && typeof (entry as { text?: unknown }).text === "string") {
+          return (entry as { text: string }).text;
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
 }
 
 export class HarnessRunner {
@@ -62,10 +89,14 @@ export class HarnessRunner {
     task: TaskWorkspace;
     prompt: string;
     harnessId?: HarnessId;
+    model?: string;
     mcpConfigPath?: string;
+    isHandoffPayload?: boolean;
+    handoffPacketId?: string;
   }): Promise<{ started: boolean; error?: string }> {
     const { task, prompt, mcpConfigPath } = options;
     const harnessId = options.harnessId ?? task.activeHarnessId;
+    const configuredModel = options.model?.trim() || this.store.getHarnessModel(harnessId);
 
     if (this.activeRuns.has(task.id)) {
       return { started: false, error: "当前任务正在执行中，请等待完成或先点击停止。" };
@@ -78,7 +109,7 @@ export class HarnessRunner {
 
     const detection = await adapter.detect();
     if (!detection.installed) {
-      const notice = this.emitEvent(task.id, {
+      this.emitEvent(task.id, {
         id: `evt_${randomUUID().slice(0, 8)}`,
         taskId: task.id,
         harnessId,
@@ -87,11 +118,9 @@ export class HarnessRunner {
         level: "warn",
         message: `本机未检测到 ${adapter.descriptor.displayName}（期望命令：${adapter.descriptor.binaries.join(" / ")}）。请安装后刷新探测，或切换到已安装的 Harness。`,
       });
-      void notice;
       return { started: false, error: `${adapter.descriptor.displayName} 未安装` };
     }
 
-    // Record user prompt
     this.emitEvent(task.id, {
       id: `evt_${randomUUID().slice(0, 8)}`,
       taskId: task.id,
@@ -99,9 +128,10 @@ export class HarnessRunner {
       timestamp: new Date().toISOString(),
       type: "user_message",
       content: prompt,
+      isHandoffPayload: options.isHandoffPayload,
+      handoffPacketId: options.handoffPacketId,
     });
 
-    // Interactive-only TUI harnesses (agy/duagy, dsh) work best in PTY terminal
     if (harnessId === "agy" || harnessId === "dsh") {
       this.emitEvent(task.id, {
         id: `evt_${randomUUID().slice(0, 8)}`,
@@ -110,7 +140,7 @@ export class HarnessRunner {
         timestamp: new Date().toISOString(),
         type: "system_notice",
         level: "info",
-        message: `${adapter.descriptor.displayName} 为交互式 TUI Harness，请点击右侧「交互终端」一键启动原生会话；你刚刚输入的指令已记录到时间线，交接时会自动保留。`,
+        message: `${adapter.descriptor.displayName} 为交互式 TUI Harness，请点击右侧「交互终端」启动原生会话；你刚刚输入的指令已记录到时间线，交接时会自动保留。`,
       });
       return { started: false };
     }
@@ -123,6 +153,7 @@ export class HarnessRunner {
     const plan = await adapter.buildLaunchPlan({
       cwd,
       prompt,
+      model: configuredModel,
       transport,
       sessionId: existingSessionId,
       mcpConfigPath: harnessId === "claude-code" ? mcpConfigPath : undefined,
@@ -154,28 +185,67 @@ export class HarnessRunner {
     this.activeRuns.set(task.id, run);
 
     let assistantEventId: string | null = null;
-    let assistantBuffer = "";
+    let assistantContent = "";
+    let assistantThinking = "";
+    let thinkingStreaming = false;
+    let resolvedModel = configuredModel;
+    let usedPartialTextDeltas = false;
+    let usedPartialThinkingDeltas = false;
     let stdoutRemainder = "";
     let stderrBuffer = "";
 
-    const appendAssistantText = (chunk: string, replace = false) => {
-      if (!chunk) return;
+    const ensureAssistantMessage = (streaming = true) => {
       if (!assistantEventId) {
         assistantEventId = `evt_${randomUUID().slice(0, 8)}`;
-        assistantBuffer = chunk;
         this.emitEvent(task.id, {
           id: assistantEventId,
           taskId: task.id,
           harnessId,
           timestamp: new Date().toISOString(),
           type: "assistant_message",
-          content: assistantBuffer,
-          streaming: true,
+          content: assistantContent,
+          thinking: assistantThinking || undefined,
+          thinkingStreaming,
+          model: resolvedModel,
+          streaming,
         });
       } else {
-        assistantBuffer = replace ? chunk : `${assistantBuffer}${chunk}`;
-        this.store.patchEventContent(task.id, assistantEventId, assistantBuffer, true);
-        this.callbacks.onEventPatch(task.id, assistantEventId, assistantBuffer, true);
+        const patch: AssistantPatchPayload = {
+          content: assistantContent,
+          thinking: assistantThinking || undefined,
+          thinkingStreaming,
+          model: resolvedModel,
+          streaming,
+        };
+        this.store.patchAssistantEvent(task.id, assistantEventId, patch);
+        this.callbacks.onEventPatch(task.id, assistantEventId, patch);
+      }
+    };
+
+    const appendText = (chunk: string, replace = false) => {
+      if (!chunk) return;
+      thinkingStreaming = false;
+      assistantContent = replace ? chunk : `${assistantContent}${chunk}`;
+      ensureAssistantMessage(true);
+    };
+
+    const appendThinking = (chunk: string, replace = false) => {
+      if (!chunk) return;
+      thinkingStreaming = true;
+      assistantThinking = replace
+        ? chunk
+        : assistantThinking
+          ? `${assistantThinking}${chunk}`
+          : chunk;
+      ensureAssistantMessage(true);
+    };
+
+    const setModel = (modelName?: string) => {
+      if (modelName && modelName.trim()) {
+        resolvedModel = modelName.trim();
+        if (assistantEventId) {
+          ensureAssistantMessage(true);
+        }
       }
     };
 
@@ -184,16 +254,38 @@ export class HarnessRunner {
       try {
         obj = JSON.parse(line) as Record<string, unknown>;
       } catch {
-        appendAssistantText(`${assistantBuffer ? "\n" : ""}${line}`);
+        appendText(`${assistantContent ? "\n" : ""}${line}`);
         return;
       }
 
       if (harnessId === "claude-code") {
-        this.handleClaudeStreamEvent(task, obj, appendAssistantText);
+        this.handleClaudeStreamEvent(task, obj, {
+          appendText,
+          appendThinking,
+          setModel,
+          markPartialText: () => {
+            usedPartialTextDeltas = true;
+          },
+          markPartialThinking: () => {
+            usedPartialThinkingDeltas = true;
+          },
+          hasPartialText: () => usedPartialTextDeltas,
+          hasPartialThinking: () => usedPartialThinkingDeltas,
+          stopThinking: () => {
+            if (thinkingStreaming) {
+              thinkingStreaming = false;
+              if (assistantEventId) ensureAssistantMessage(true);
+            }
+          },
+        });
       } else if (harnessId === "codex") {
-        this.handleCodexStreamEvent(task, obj, appendAssistantText);
+        this.handleCodexStreamEvent(task, obj, {
+          appendText,
+          appendThinking,
+          setModel,
+        });
       } else {
-        appendAssistantText(`${assistantBuffer ? "\n" : ""}${line}`);
+        appendText(`${assistantContent ? "\n" : ""}${line}`);
       }
     };
 
@@ -209,7 +301,7 @@ export class HarnessRunner {
           nl = stdoutRemainder.indexOf("\n");
         }
       } else {
-        appendAssistantText(text);
+        appendText(text);
       }
     });
 
@@ -226,8 +318,8 @@ export class HarnessRunner {
       }
 
       if (assistantEventId) {
-        this.store.patchEventContent(task.id, assistantEventId, assistantBuffer, false);
-        this.callbacks.onEventPatch(task.id, assistantEventId, assistantBuffer, false);
+        thinkingStreaming = false;
+        ensureAssistantMessage(false);
       }
 
       if (run.cancelled) {
@@ -271,20 +363,65 @@ export class HarnessRunner {
   private handleClaudeStreamEvent(
     task: TaskWorkspace,
     obj: Record<string, unknown>,
-    appendAssistantText: (text: string, replace?: boolean) => void,
+    hooks: {
+      appendText: (text: string, replace?: boolean) => void;
+      appendThinking: (text: string, replace?: boolean) => void;
+      setModel: (model?: string) => void;
+      markPartialText: () => void;
+      markPartialThinking: () => void;
+      hasPartialText: () => boolean;
+      hasPartialThinking: () => boolean;
+      stopThinking: () => void;
+    },
   ): void {
     const type = obj.type;
-    if (type === "system" && typeof obj.session_id === "string") {
-      task.harnessSessions = { ...task.harnessSessions, "claude-code": obj.session_id };
-      this.store.markDirty();
+
+    if (type === "system") {
+      if (typeof obj.session_id === "string") {
+        task.harnessSessions = { ...task.harnessSessions, "claude-code": obj.session_id };
+        this.store.markDirty();
+      }
+      if (typeof obj.model === "string") {
+        hooks.setModel(obj.model);
+      }
+      return;
+    }
+
+    // Live token-by-token partial streaming (--include-partial-messages)
+    if (type === "stream_event" && obj.event && typeof obj.event === "object") {
+      const ev = obj.event as Record<string, unknown>;
+      if (ev.type === "message_start" && ev.message && typeof ev.message === "object") {
+        const model = (ev.message as { model?: unknown }).model;
+        if (typeof model === "string") hooks.setModel(model);
+      } else if (ev.type === "content_block_delta" && ev.delta && typeof ev.delta === "object") {
+        const delta = ev.delta as Record<string, unknown>;
+        if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+          hooks.markPartialThinking();
+          hooks.appendThinking(delta.thinking);
+        } else if (delta.type === "text_delta" && typeof delta.text === "string") {
+          hooks.markPartialText();
+          hooks.appendText(delta.text);
+        }
+      } else if (ev.type === "content_block_stop") {
+        hooks.stopThinking();
+      }
       return;
     }
 
     if (type === "assistant" && obj.message && typeof obj.message === "object") {
-      const msg = obj.message as { content?: Array<Record<string, unknown>> };
+      const msg = obj.message as { model?: unknown; content?: Array<Record<string, unknown>> };
+      if (typeof msg.model === "string") hooks.setModel(msg.model);
+
       for (const block of msg.content ?? []) {
-        if (block.type === "text" && typeof block.text === "string") {
-          appendAssistantText(block.text);
+        if (block.type === "thinking" && typeof block.thinking === "string") {
+          if (!hooks.hasPartialThinking()) {
+            hooks.appendThinking(block.thinking, true);
+          }
+          hooks.stopThinking();
+        } else if (block.type === "text" && typeof block.text === "string") {
+          if (!hooks.hasPartialText()) {
+            hooks.appendText(block.text);
+          }
         } else if (block.type === "tool_use" && typeof block.name === "string") {
           this.emitEvent(task.id, {
             id: `evt_${randomUUID().slice(0, 8)}`,
@@ -320,14 +457,19 @@ export class HarnessRunner {
     }
 
     if (type === "result" && typeof obj.result === "string" && obj.result.trim()) {
-      appendAssistantText(obj.result, true);
+      hooks.stopThinking();
+      hooks.appendText(obj.result, true);
     }
   }
 
   private handleCodexStreamEvent(
     task: TaskWorkspace,
     obj: Record<string, unknown>,
-    appendAssistantText: (text: string, replace?: boolean) => void,
+    hooks: {
+      appendText: (text: string, replace?: boolean) => void;
+      appendThinking: (text: string, replace?: boolean) => void;
+      setModel: (model?: string) => void;
+    },
   ): void {
     const type = obj.type;
     if (type === "thread.started" && typeof obj.thread_id === "string") {
@@ -336,16 +478,32 @@ export class HarnessRunner {
       return;
     }
 
+    if (typeof obj.model === "string") {
+      hooks.setModel(obj.model);
+    }
+
     if (
-      (type === "item.completed" || type === "item.started") &&
+      (type === "item.completed" || type === "item.started" || type === "item.updated") &&
       obj.item &&
       typeof obj.item === "object"
     ) {
       const item = obj.item as Record<string, unknown>;
       const itemType = item.type;
 
-      if (type === "item.completed" && itemType === "agent_message" && typeof item.text === "string") {
-        appendAssistantText(item.text);
+      if (itemType === "reasoning") {
+        const text = extractReasoningText(item);
+        if (text) {
+          hooks.appendThinking(text, type === "item.completed");
+        }
+        return;
+      }
+
+      if (
+        (type === "item.completed" || type === "item.updated") &&
+        itemType === "agent_message" &&
+        typeof item.text === "string"
+      ) {
+        hooks.appendText(item.text, true);
         return;
       }
 
@@ -360,7 +518,7 @@ export class HarnessRunner {
             toolName: "shell",
             inputSummary: summarize(item.command),
           });
-        } else {
+        } else if (type === "item.completed") {
           this.emitEvent(task.id, {
             id: `evt_${randomUUID().slice(0, 8)}`,
             taskId: task.id,

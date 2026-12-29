@@ -4,8 +4,10 @@ import { createDefaultHarnessRegistry, type HarnessRegistry } from "@hando/adapt
 import type {
   BrowserTakeoverMode,
   ForkCompareGroup,
+  HandoffTransferMode,
   HarnessDetectionResult,
   HarnessId,
+  HarnessModelConfig,
   HarnessTransport,
   TaskWorkspace,
   UnifiedEvent,
@@ -21,6 +23,7 @@ import {
 } from "./handoff-builder.js";
 import { HarnessRunner } from "./harness-runner.js";
 import { PtyManager } from "./pty-manager.js";
+import { materializeImportedTask, scanExternalSessions } from "./session-importer.js";
 import { StateStore } from "./store.js";
 import { createTaskWorktree, removeTaskWorktree } from "./worktree-manager.js";
 
@@ -100,8 +103,17 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
   const runner = new HarnessRunner(registry, store, {
     onTaskUpdated: (task) => broadcast({ type: "task_updated", task }),
     onEvent: (taskId, event) => broadcast({ type: "task_event", taskId, event }),
-    onEventPatch: (taskId, eventId, content, streaming) =>
-      broadcast({ type: "task_event_patch", taskId, eventId, content, streaming }),
+    onEventPatch: (taskId, eventId, patch) =>
+      broadcast({
+        type: "task_event_patch",
+        taskId,
+        eventId,
+        content: patch.content,
+        thinking: patch.thinking,
+        thinkingStreaming: patch.thinkingStreaming,
+        model: patch.model,
+        streaming: patch.streaming,
+      }),
   });
 
   const ptyManager = new PtyManager({
@@ -126,7 +138,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         sendJson(res, 200, {
           ok: true,
           service: "hando-daemon",
-          version: "0.2.0",
+          version: "0.3.0",
           workspaceRoot,
           mcpConfigPath,
         });
@@ -138,7 +150,23 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         if (!cachedHarnesses || refresh) {
           cachedHarnesses = await registry.detectAll();
         }
-        sendJson(res, 200, { harnesses: cachedHarnesses });
+        sendJson(res, 200, {
+          harnesses: cachedHarnesses,
+          harnessModels: store.getHarnessModels(),
+        });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/models") {
+        sendJson(res, 200, { harnessModels: store.getHarnessModels() });
+        return;
+      }
+
+      if (req.method === "PATCH" && pathname === "/api/models") {
+        const body = await readJsonBody<{ harnessModels?: HarnessModelConfig }>(req);
+        const harnessModels = store.setHarnessModels(body.harnessModels ?? {});
+        broadcast({ type: "models_updated", harnessModels });
+        sendJson(res, 200, { harnessModels });
         return;
       }
 
@@ -147,10 +175,12 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           harnessId?: HarnessId;
           cwd?: string;
           prompt?: string;
+          model?: string;
           transport?: HarnessTransport;
         }>(req);
 
-        const adapter = registry.get(body.harnessId ?? "codex");
+        const harnessId = body.harnessId ?? "codex";
+        const adapter = registry.get(harnessId);
         if (!adapter) {
           sendJson(res, 404, { error: "Unknown harness adapter" });
           return;
@@ -159,8 +189,9 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         const plan = await adapter.buildLaunchPlan({
           cwd: body.cwd?.trim() || workspaceRoot,
           prompt: body.prompt?.trim() || undefined,
+          model: body.model?.trim() || store.getHarnessModel(harnessId),
           transport: body.transport,
-          mcpConfigPath: body.harnessId === "claude-code" ? mcpConfigPath : undefined,
+          mcpConfigPath: harnessId === "claude-code" ? mcpConfigPath : undefined,
         });
         sendJson(res, 200, { plan });
         return;
@@ -172,6 +203,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           tasks: state.tasks,
           eventsByTask: state.eventsByTask,
           forkGroups: state.forkGroups,
+          harnessModels: store.getHarnessModels(),
         });
         return;
       }
@@ -222,21 +254,23 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           updatedAt: timestamp,
         };
 
-        const bootEvent: UnifiedEvent = {
-          id: `evt_${randomUUID().slice(0, 8)}`,
-          taskId,
-          harnessId: activeHarnessId,
-          timestamp,
-          type: "system_notice",
-          level: "info",
-          message: worktreePath
-            ? `已创建独立 Git Worktree 隔离工作区（分支 ${branch}），路径：${worktreePath}`
-            : `已创建任务工作区（分支 ${branch}），当前挂载 Harness：${activeHarnessId}`,
-        };
+        const initialEvents: UnifiedEvent[] = worktreePath
+          ? [
+              {
+                id: `evt_${randomUUID().slice(0, 8)}`,
+                taskId,
+                harnessId: activeHarnessId,
+                timestamp,
+                type: "system_notice",
+                level: "info",
+                message: `已创建独立 Git Worktree 隔离工作区（分支 ${branch}）`,
+              },
+            ]
+          : [];
 
-        store.addTask(task, [bootEvent]);
+        store.addTask(task, initialEvents);
         broadcast({ type: "task_updated", task });
-        sendJson(res, 201, { task, events: [bootEvent] });
+        sendJson(res, 201, { task, events: initialEvents });
         return;
       }
 
@@ -283,7 +317,11 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         }
 
         if (req.method === "POST" && subAction === "run") {
-          const body = await readJsonBody<{ prompt?: string; harnessId?: HarnessId }>(req);
+          const body = await readJsonBody<{
+            prompt?: string;
+            harnessId?: HarnessId;
+            model?: string;
+          }>(req);
           if (!body.prompt?.trim()) {
             sendJson(res, 400, { error: "prompt is required" });
             return;
@@ -292,6 +330,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
             task,
             prompt: body.prompt.trim(),
             harnessId: body.harnessId ?? task.activeHarnessId,
+            model: body.model,
             mcpConfigPath,
           });
           sendJson(res, result.started ? 202 : 200, { ...result, task });
@@ -340,18 +379,78 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         return;
       }
 
+      if (req.method === "GET" && pathname === "/api/import/scan") {
+        const maxPerHarness = Number(url.searchParams.get("limit") ?? "30");
+        const parsed = scanExternalSessions(store.getTasks(), {
+          maxPerHarness: Number.isFinite(maxPerHarness) ? Math.min(80, Math.max(5, maxPerHarness)) : 30,
+          includeEvents: false,
+        });
+        sendJson(res, 200, { sessions: parsed.map((p) => p.meta) });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/import/sessions") {
+        const body = await readJsonBody<{
+          mode?: "all" | "selected";
+          keys?: string[];
+          harnessIds?: HarnessId[];
+          maxPerHarness?: number;
+        }>(req);
+
+        const parsed = scanExternalSessions(store.getTasks(), {
+          maxPerHarness: body.maxPerHarness ?? 30,
+          includeEvents: true,
+        });
+
+        const keySet = body.keys ? new Set(body.keys) : null;
+        const harnessSet = body.harnessIds?.length ? new Set(body.harnessIds) : null;
+
+        const importedTasks: TaskWorkspace[] = [];
+        const importedEventsByTask: Record<string, UnifiedEvent[]> = {};
+        let skippedCount = 0;
+
+        for (const entry of parsed) {
+          const compositeKey = `${entry.meta.harnessId}:${entry.meta.externalId}`;
+          if (harnessSet && !harnessSet.has(entry.meta.harnessId)) continue;
+          if (body.mode === "selected" && keySet && !keySet.has(compositeKey)) continue;
+
+          if (entry.meta.alreadyImported) {
+            skippedCount++;
+            continue;
+          }
+
+          const { task, events } = materializeImportedTask(entry);
+          store.addTask(task, events);
+          importedTasks.push(task);
+          importedEventsByTask[task.id] = events;
+          broadcast({ type: "task_updated", task });
+        }
+
+        sendJson(res, 200, {
+          importedCount: importedTasks.length,
+          skippedCount,
+          tasks: importedTasks,
+          eventsByTask: importedEventsByTask,
+        });
+        return;
+      }
+
       if (req.method === "POST" && pathname === "/api/handoff/preview") {
         const body = await readJsonBody<
           Partial<BuildHandoffInput> & {
             commit?: boolean;
             autoRun?: boolean;
+            handoffMode?: HandoffTransferMode;
+            useWorktree?: boolean;
             overrideMarkdown?: string;
+            targetModel?: string;
           }
         >(req);
 
         const task = (body.taskId ? store.getTask(body.taskId) : undefined) ?? store.getTasks()[0];
         const fromHarnessId = body.fromHarnessId ?? task?.activeHarnessId ?? "claude-code";
         const toHarnessId = body.toHarnessId ?? "codex";
+        const handoffMode: HandoffTransferMode = body.handoffMode === "fork" ? "fork" : "transfer";
         const browser = browserManager.getState();
 
         const built = await buildHandoffPacket({
@@ -376,39 +475,151 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         const finalMarkdown = body.overrideMarkdown?.trim() || built.markdown;
         let filePath: string | undefined;
         let handoffEvent: UnifiedEvent | undefined;
+        let targetTask: TaskWorkspace | undefined = task;
+        let targetEvents: UnifiedEvent[] | undefined;
         let runResult: { started: boolean; error?: string } | undefined;
 
         if (body.commit !== false) {
           filePath = store.saveHandoffMarkdown(built.packet.id, finalMarkdown);
           if (task) {
             const timestamp = new Date().toISOString();
-            task.activeHarnessId = toHarnessId;
-            task.updatedAt = timestamp;
-            browserManager.setAttachedHarness(toHarnessId);
-            handoffEvent = {
-              id: `evt_${randomUUID().slice(0, 8)}`,
-              taskId: task.id,
-              harnessId: toHarnessId,
-              timestamp,
-              type: "handoff_created",
-              packetId: built.packet.id,
-              fromHarnessId,
-              toHarnessId,
-              filePath,
-              markdown: finalMarkdown,
-            };
-            store.appendEvent(task.id, handoffEvent);
-            store.markDirty();
-            broadcast({ type: "task_event", taskId: task.id, event: handoffEvent });
-            broadcast({ type: "task_updated", task });
 
-            if (body.autoRun) {
-              runResult = await runner.runPrompt({
-                task,
+            if (handoffMode === "fork") {
+              // Fork mode: keep original session intact under source harness, create a copy under target harness in the same workspace
+              const newTaskId = `task_${randomUUID().slice(0, 8)}`;
+              let worktreePath: string | undefined;
+              let branch = task.branch ?? "main";
+
+              if (body.useWorktree) {
+                const wt = await createTaskWorktree(
+                  task.repoPath,
+                  store.worktreesDir,
+                  newTaskId,
+                  `${toHarnessId}-fork`,
+                ).catch(() => null);
+                if (wt) {
+                  worktreePath = wt.worktreePath;
+                  branch = wt.branch;
+                }
+              }
+
+              const forkedTask: TaskWorkspace = {
+                id: newTaskId,
+                title: task.title.startsWith("[Fork]") ? task.title : `[Fork] ${task.title}`,
+                repoPath: task.repoPath,
+                worktreePath,
+                branch,
+                activeHarnessId: toHarnessId,
+                decisions: [...task.decisions],
+                deadEnds: [...task.deadEnds],
+                parentTaskId: task.id,
+                handoffOrigin: {
+                  mode: "fork",
+                  fromTaskId: task.id,
+                  fromHarnessId,
+                  packetId: built.packet.id,
+                },
+                status: "idle",
+                createdAt: timestamp,
+                updatedAt: timestamp,
+              };
+
+              const targetEvent: UnifiedEvent = {
+                id: `evt_${randomUUID().slice(0, 8)}`,
+                taskId: newTaskId,
                 harnessId: toHarnessId,
-                prompt: finalMarkdown,
-                mcpConfigPath,
-              });
+                timestamp,
+                type: "handoff_created",
+                packetId: built.packet.id,
+                mode: "fork",
+                fromHarnessId,
+                toHarnessId,
+                targetTaskId: newTaskId,
+                filePath,
+                markdown: finalMarkdown,
+              };
+
+              const sourceMarkerEvent: UnifiedEvent = {
+                id: `evt_${randomUUID().slice(0, 8)}`,
+                taskId: task.id,
+                harnessId: fromHarnessId,
+                timestamp,
+                type: "handoff_created",
+                packetId: built.packet.id,
+                mode: "fork",
+                fromHarnessId,
+                toHarnessId,
+                targetTaskId: newTaskId,
+                filePath,
+                markdown: finalMarkdown,
+              };
+
+              store.addTask(forkedTask, [targetEvent]);
+              store.appendEvent(task.id, sourceMarkerEvent);
+              task.updatedAt = timestamp;
+              store.markDirty();
+
+              browserManager.setAttachedHarness(toHarnessId);
+              broadcast({ type: "task_event", taskId: task.id, event: sourceMarkerEvent });
+              broadcast({ type: "task_updated", task: forkedTask });
+              broadcast({ type: "task_event", taskId: newTaskId, event: targetEvent });
+
+              targetTask = forkedTask;
+              targetEvents = [targetEvent];
+              handoffEvent = targetEvent;
+
+              if (body.autoRun) {
+                runResult = await runner.runPrompt({
+                  task: forkedTask,
+                  harnessId: toHarnessId,
+                  model: body.targetModel,
+                  prompt: finalMarkdown,
+                  mcpConfigPath,
+                  isHandoffPayload: true,
+                  handoffPacketId: built.packet.id,
+                });
+              }
+            } else {
+              // Transfer mode: move this session completely to target harness in the same workspace
+              task.activeHarnessId = toHarnessId;
+              task.handoffOrigin = {
+                mode: "transfer",
+                fromTaskId: task.id,
+                fromHarnessId,
+                packetId: built.packet.id,
+              };
+              task.updatedAt = timestamp;
+              browserManager.setAttachedHarness(toHarnessId);
+              handoffEvent = {
+                id: `evt_${randomUUID().slice(0, 8)}`,
+                taskId: task.id,
+                harnessId: toHarnessId,
+                timestamp,
+                type: "handoff_created",
+                packetId: built.packet.id,
+                mode: "transfer",
+                fromHarnessId,
+                toHarnessId,
+                targetTaskId: task.id,
+                filePath,
+                markdown: finalMarkdown,
+              };
+              store.appendEvent(task.id, handoffEvent);
+              store.markDirty();
+              broadcast({ type: "task_event", taskId: task.id, event: handoffEvent });
+              broadcast({ type: "task_updated", task });
+
+              if (body.autoRun) {
+                runResult = await runner.runPrompt({
+                  task,
+                  harnessId: toHarnessId,
+                  model: body.targetModel,
+                  prompt: finalMarkdown,
+                  mcpConfigPath,
+                  isHandoffPayload: true,
+                  handoffPacketId: built.packet.id,
+                });
+              }
             }
           }
         }
@@ -417,6 +628,9 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           packet: built.packet,
           markdown: finalMarkdown,
           filePath,
+          mode: handoffMode,
+          targetTask,
+          targetEvents,
           event: handoffEvent,
           runResult,
         });
@@ -495,7 +709,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
               type: "system_notice",
               level: "info",
               message: worktreePath
-                ? `分叉对比任务已就绪（独立分支 ${branch}，路径 ${worktreePath}）`
+                ? `分叉对比任务已就绪（独立分支 ${branch}）`
                 : `分叉对比任务已就绪（${harnessId}）`,
             },
           ]);
@@ -620,6 +834,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         const cwd = msg.cwd || task?.worktreePath || task?.repoPath || workspaceRoot;
         let command = process.env.SHELL || "/bin/zsh";
         let args: string[] = [];
+        let env: Record<string, string> | undefined;
 
         if (msg.harnessId && msg.harnessId !== "shell") {
           const adapter = registry.get(msg.harnessId);
@@ -628,11 +843,13 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
             if (det.installed && det.binaryPath) {
               const plan = await adapter.buildLaunchPlan({
                 cwd,
+                model: msg.model?.trim() || store.getHarnessModel(msg.harnessId),
                 transport: "pty",
                 mcpConfigPath: msg.harnessId === "claude-code" ? mcpConfigPath : undefined,
               });
               command = det.binaryPath;
               args = plan.args;
+              env = plan.env;
             } else {
               ws.send(
                 JSON.stringify({
@@ -652,6 +869,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           cwd,
           cols: msg.cols,
           rows: msg.rows,
+          env,
         });
         ws.send(
           JSON.stringify({
@@ -690,6 +908,11 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         if (browserManager.getState().takeoverMode === "human") {
           await browserManager.dispatchKey(msg);
         }
+        return;
+      }
+
+      if (msg.type === "browser_resize") {
+        await browserManager.resizeViewport(msg.width, msg.height);
       }
     });
 

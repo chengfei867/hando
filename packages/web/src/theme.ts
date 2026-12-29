@@ -1,4 +1,14 @@
 import { createTheme, type PaletteMode } from "@mui/material/styles";
+import type { HarnessId } from "@hando/protocol";
+
+export const HARNESS_ACCENTS: Record<HarnessId, { bg: string; fg: string; short: string }> = {
+  "claude-code": { bg: "#D97757", fg: "#FFFFFF", short: "CC" },
+  codex: { bg: "#10A37F", fg: "#FFFFFF", short: "CX" },
+  agy: { bg: "#1A73E8", fg: "#FFFFFF", short: "AG" },
+  dsh: { bg: "#4D6BFE", fg: "#FFFFFF", short: "DS" },
+  opencode: { bg: "#6366F1", fg: "#FFFFFF", short: "OC" },
+  custom: { bg: "#64748B", fg: "#FFFFFF", short: "AI" },
+};
 
 export function createHandoTheme(mode: PaletteMode) {
   const isDark = mode === "dark";
@@ -7,33 +17,35 @@ export function createHandoTheme(mode: PaletteMode) {
     palette: {
       mode,
       primary: {
-        main: isDark ? "#A8C7FA" : "#0B57D0",
-        contrastText: isDark ? "#062E6F" : "#FFFFFF",
+        main: isDark ? "#8AB4F8" : "#1A73E8",
+        dark: isDark ? "#669DF6" : "#1557B0",
+        light: isDark ? "#AECBFA" : "#E8F0FE",
+        contrastText: isDark ? "#0B1F44" : "#FFFFFF",
       },
       secondary: {
-        main: isDark ? "#7FCFB6" : "#006A6A",
+        main: isDark ? "#7FCFB6" : "#0F766E",
       },
       success: {
-        main: isDark ? "#6DD58C" : "#146C2E",
+        main: isDark ? "#6DD58C" : "#188038",
       },
       warning: {
         main: isDark ? "#FDD663" : "#B06000",
       },
       error: {
-        main: isDark ? "#F2B8B5" : "#B3261E",
+        main: isDark ? "#F28B82" : "#D93025",
       },
       background: {
-        default: isDark ? "#131314" : "#F0F4F9",
-        paper: isDark ? "#1E1F20" : "#FFFFFF",
+        default: isDark ? "#0F1115" : "#F4F6FA",
+        paper: isDark ? "#17191E" : "#FFFFFF",
       },
       text: {
-        primary: isDark ? "#E3E3E3" : "#1F1F1F",
-        secondary: isDark ? "#A8ABB0" : "#5F6368",
+        primary: isDark ? "#ECEEF2" : "#1F2329",
+        secondary: isDark ? "#9CA3AF" : "#5F6368",
       },
-      divider: isDark ? "rgba(255,255,255,0.08)" : "rgba(31,31,31,0.08)",
+      divider: isDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.08)",
     },
     shape: {
-      borderRadius: 14,
+      borderRadius: 8,
     },
     typography: {
       fontFamily: [
@@ -56,22 +68,30 @@ export function createHandoTheme(mode: PaletteMode) {
             height: "100%",
             margin: 0,
             overflow: "hidden",
+            WebkitFontSmoothing: "antialiased",
           },
           "::-webkit-scrollbar": {
             width: 6,
             height: 6,
           },
+          "::-webkit-scrollbar-track": {
+            background: "transparent",
+          },
           "::-webkit-scrollbar-thumb": {
             borderRadius: 999,
-            backgroundColor: isDark ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.16)",
+            backgroundColor: isDark ? "rgba(255,255,255,0.16)" : "rgba(15,23,42,0.15)",
+          },
+          "::-webkit-scrollbar-thumb:hover": {
+            backgroundColor: isDark ? "rgba(255,255,255,0.28)" : "rgba(15,23,42,0.26)",
           },
         },
       },
       MuiButton: {
         styleOverrides: {
           root: {
-            borderRadius: 999,
+            borderRadius: "10px",
             boxShadow: "none",
+            transition: "all 180ms cubic-bezier(0.22, 1, 0.36, 1)",
             "&:hover": { boxShadow: "none" },
           },
         },
@@ -79,8 +99,11 @@ export function createHandoTheme(mode: PaletteMode) {
       MuiDialog: {
         styleOverrides: {
           paper: {
-            borderRadius: 24,
+            borderRadius: "20px",
             backgroundImage: "none",
+            boxShadow: isDark
+              ? "0 24px 64px rgba(0,0,0,0.65)"
+              : "0 24px 64px rgba(15,23,42,0.14)",
           },
         },
       },
@@ -94,9 +117,15 @@ export function createHandoTheme(mode: PaletteMode) {
       MuiChip: {
         styleOverrides: {
           root: {
-            borderRadius: 999,
+            borderRadius: "999px",
             fontWeight: 500,
           },
+        },
+      },
+      MuiTooltip: {
+        defaultProps: {
+          arrow: true,
+          enterDelay: 250,
         },
       },
     },

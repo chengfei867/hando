@@ -1,4 +1,4 @@
-import type { HarnessId } from "./harness.js";
+import type { HarnessId, HarnessModelConfig } from "./harness.js";
 import type { TaskWorkspace, UnifiedEvent } from "./session.js";
 
 export type StageTab = "browser" | "terminal" | "diff";
@@ -29,8 +29,18 @@ export interface BrowserStageState {
 
 export type WsServerMessage =
   | { type: "task_updated"; task: TaskWorkspace }
+  | { type: "models_updated"; harnessModels: HarnessModelConfig }
   | { type: "task_event"; taskId: string; event: UnifiedEvent }
-  | { type: "task_event_patch"; taskId: string; eventId: string; content: string; streaming: boolean }
+  | {
+      type: "task_event_patch";
+      taskId: string;
+      eventId: string;
+      content: string;
+      thinking?: string;
+      thinkingStreaming?: boolean;
+      model?: string;
+      streaming: boolean;
+    }
   | { type: "browser_state"; browser: BrowserStageState }
   | { type: "browser_frame"; data: string; width: number; height: number }
   | { type: "pty_opened"; sessionId: string; command: string; cwd: string }
@@ -44,6 +54,7 @@ export type WsClientMessage =
       sessionId: string;
       taskId?: string;
       harnessId?: HarnessId | "shell";
+      model?: string;
       cwd?: string;
       cols: number;
       rows: number;
@@ -67,4 +78,9 @@ export type WsClientMessage =
       key?: string;
       code?: string;
       text?: string;
+    }
+  | {
+      type: "browser_resize";
+      width: number;
+      height: number;
     };

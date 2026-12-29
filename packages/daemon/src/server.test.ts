@@ -31,6 +31,16 @@ test("daemon supports health, persistence, handoff, fork-compare, and browser MC
     const mcpTools = (await mcpToolsRes.json()) as { tools: Array<{ name: string }> };
     assert.ok(mcpTools.tools.some((t) => t.name === "browser_navigate"));
 
+    const modelRes = await fetch(`${baseUrl}/api/models`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ harnessModels: { codex: "gpt-5.3-codex", "claude-code": "sonnet" } }),
+    });
+    assert.equal(modelRes.status, 200);
+    const modelData = (await modelRes.json()) as { harnessModels: Record<string, string> };
+    assert.equal(modelData.harnessModels.codex, "gpt-5.3-codex");
+    assert.equal(modelData.harnessModels["claude-code"], "sonnet");
+
     const handoffRes = await fetch(`${baseUrl}/api/handoff/preview`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -50,6 +60,29 @@ test("daemon supports health, persistence, handoff, fork-compare, and browser MC
     assert.equal(handoff.packet.target?.harnessId, "codex");
     assert.ok(handoff.filePath?.endsWith(".md"));
     assert.match(handoff.markdown, /# 跨 Agent 交接包/);
+
+    const forkHandoffRes = await fetch(`${baseUrl}/api/handoff/preview`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        fromHarnessId: "codex",
+        toHarnessId: "claude-code",
+        handoffMode: "fork",
+        goal: "验证 Fork 复制交接保留原会话",
+      }),
+    });
+    assert.equal(forkHandoffRes.status, 200);
+    const forkHandoff = (await forkHandoffRes.json()) as {
+      mode: string;
+      targetTask: { id: string; activeHarnessId: string };
+    };
+    assert.equal(forkHandoff.mode, "fork");
+    assert.equal(forkHandoff.targetTask.activeHarnessId, "claude-code");
+
+    const scanRes = await fetch(`${baseUrl}/api/import/scan?limit=5`);
+    assert.equal(scanRes.status, 200);
+    const scanData = (await scanRes.json()) as { sessions: unknown[] };
+    assert.ok(Array.isArray(scanData.sessions));
 
     const forkRes = await fetch(`${baseUrl}/api/fork-compare`, {
       method: "POST",
