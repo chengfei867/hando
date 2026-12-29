@@ -62,6 +62,7 @@ export interface HarnessLaunchRequest {
   mcpConfigPath?: string;
   sessionId?: string;
   images?: string[];
+  additionalDirs?: string[];
 }
 
 export interface HarnessQuotaBucket {

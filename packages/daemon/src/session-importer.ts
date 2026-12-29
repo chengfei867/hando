@@ -888,6 +888,7 @@ function parseAgyBrainDir(
 export function reparseExternalSession(
   origin: ImportedSessionOrigin,
   taskId: string,
+  options?: { maxEvents?: number },
 ): {
   events: UnifiedEvent[];
   title?: string;
@@ -917,7 +918,9 @@ export function reparseExternalSession(
 
   if (!parsed) return null;
 
-  const events: UnifiedEvent[] = parsed.events.slice(-MAX_SYNCED_EVENTS).map((evt) => ({
+  const cap = options?.maxEvents ?? MAX_SYNCED_EVENTS;
+  const sliced = cap > 0 ? parsed.events.slice(-cap) : parsed.events;
+  const events: UnifiedEvent[] = sliced.map((evt) => ({
     ...evt,
     taskId,
   }));

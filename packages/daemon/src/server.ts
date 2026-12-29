@@ -8,6 +8,7 @@ import type {
   BrowserTakeoverMode,
   ChatAttachment,
   ForkCompareGroup,
+  HandoffContextStrategy,
   HandoffTransferMode,
   HarnessDetectionResult,
   HarnessId,
@@ -23,6 +24,8 @@ import { WebSocket, WebSocketServer } from "ws";
 import { BROWSER_MCP_TOOLS, BrowserManager } from "./browser-manager.js";
 import {
   buildHandoffPacket,
+  exportCleanedSessionHistory,
+  generateSourceAgentSummary,
   inspectGitWorkspace,
   type BuildHandoffInput,
 } from "./handoff-builder.js";
@@ -683,12 +686,106 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         return;
       }
 
+      if (req.method === "POST" && pathname === "/api/handoff/summarize") {
+        const body = await readJsonBody<{
+          taskId?: string;
+          fromHarnessId?: HarnessId;
+          toHarnessId?: HarnessId;
+          handoffNote?: string;
+          locale?: "zh" | "en";
+        }>(req);
+
+        const task = (body.taskId ? store.getTask(body.taskId) : undefined) ?? store.getTasks()[0];
+        if (!task) {
+          sendJson(res, 404, { ok: false, error: "Task not found", suggestTargetDigest: true });
+          return;
+        }
+        const fromHarnessId = body.fromHarnessId ?? task.activeHarnessId;
+        const toHarnessId = body.toHarnessId ?? "codex";
+        const locale = body.locale ?? "zh";
+
+        if (runner.isRunning(task.id)) {
+          sendJson(res, 200, {
+            ok: false,
+            error: "当前会话正在运行中，请等待本轮结束或改用「新 Agent 自主消化历史」模式。",
+            suggestTargetDigest: true,
+          });
+          return;
+        }
+
+        const exported = exportCleanedSessionHistory({
+          task,
+          events: store.getEvents(task.id),
+          handoffsDir: store.handoffsDir,
+          locale,
+        });
+
+        const summaryRes = await generateSourceAgentSummary({
+          task,
+          sourceHarnessId: fromHarnessId,
+          toHarnessId,
+          handoffNote: body.handoffNote,
+          historyFilePath: exported.filePath,
+          locale,
+          registry,
+          store,
+        });
+
+        if (!summaryRes.ok || !summaryRes.summaryMarkdown) {
+          sendJson(res, 200, {
+            ...summaryRes,
+            historyFilePath: exported.filePath,
+            historyTurnCount: exported.turnCount,
+            historyCharCount: exported.charCount,
+          });
+          return;
+        }
+
+        const browser = browserManager.getState();
+        const built = await buildHandoffPacket({
+          taskId: task.id,
+          fromHarnessId,
+          toHarnessId,
+          sourceSessionId: task.harnessSessions?.[fromHarnessId],
+          repoPath: task.repoPath,
+          worktreePath: task.worktreePath,
+          goal: task.title,
+          strategy: "source_summary",
+          historyFilePath: exported.filePath,
+          historyTurnCount: exported.turnCount,
+          sourceSummaryMarkdown: summaryRes.summaryMarkdown,
+          recentEvents: store.getEvents(task.id),
+          decisions: task.decisions,
+          deadEnds: task.deadEnds,
+          handoffNote: body.handoffNote?.trim() || undefined,
+          browserCdpUrl: browser.cdpEndpoint,
+          browserCurrentUrl: browser.currentUrl,
+          locale,
+        });
+
+        sendJson(res, 200, {
+          ok: true,
+          summaryMarkdown: summaryRes.summaryMarkdown,
+          model: summaryRes.model,
+          durationMs: summaryRes.durationMs,
+          usedNativeSession: summaryRes.usedNativeSession,
+          historyFilePath: exported.filePath,
+          historyTurnCount: exported.turnCount,
+          historyCharCount: exported.charCount,
+          packet: built.packet,
+          markdown: built.markdown,
+        });
+        return;
+      }
+
       if (req.method === "POST" && pathname === "/api/handoff/preview") {
         const body = await readJsonBody<
           Partial<BuildHandoffInput> & {
             commit?: boolean;
             autoRun?: boolean;
             handoffMode?: HandoffTransferMode;
+            strategy?: HandoffContextStrategy;
+            sourceSummaryMarkdown?: string;
             useWorktree?: boolean;
             overrideMarkdown?: string;
             targetModel?: string;
@@ -699,16 +796,38 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         const fromHarnessId = body.fromHarnessId ?? task?.activeHarnessId ?? "claude-code";
         const toHarnessId = body.toHarnessId ?? "codex";
         const handoffMode: HandoffTransferMode = body.handoffMode === "fork" ? "fork" : "transfer";
+        const strategy: HandoffContextStrategy =
+          body.strategy === "source_summary" ||
+          body.strategy === "target_digest" ||
+          body.strategy === "quick_snapshot"
+            ? body.strategy
+            : "quick_snapshot";
         const browser = browserManager.getState();
+
+        // Always export a clean denoised history file for the source session so all 3 strategies
+        // have a reliable full-context reference on disk (<5ms local write)
+        const exportedHistory = task
+          ? exportCleanedSessionHistory({
+              task,
+              events: store.getEvents(task.id),
+              handoffsDir: store.handoffsDir,
+              locale: body.locale ?? "zh",
+            })
+          : undefined;
 
         const built = await buildHandoffPacket({
           taskId: task?.id ?? "task_ad_hoc",
           fromHarnessId,
           toHarnessId,
+          sourceSessionId: task?.harnessSessions?.[fromHarnessId],
           repoPath: body.repoPath ?? task?.repoPath ?? workspaceRoot,
           worktreePath: body.worktreePath ?? task?.worktreePath,
           goal: body.goal?.trim() || task?.title || "继续推进当前任务",
           summary: body.summary,
+          strategy,
+          historyFilePath: exportedHistory?.filePath,
+          historyTurnCount: exportedHistory?.turnCount,
+          sourceSummaryMarkdown: body.sourceSummaryMarkdown,
           recentEvents: task ? store.getEvents(task.id) : undefined,
           decisions: body.decisions ?? task?.decisions ?? [],
           deadEnds: body.deadEnds ?? task?.deadEnds ?? [],
@@ -822,6 +941,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
                   model: body.targetModel,
                   prompt: finalMarkdown,
                   mcpConfigPath,
+                  additionalDirs: [store.handoffsDir],
                   isHandoffPayload: true,
                   handoffPacketId: built.packet.id,
                 });
@@ -867,6 +987,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
                   model: body.targetModel,
                   prompt: finalMarkdown,
                   mcpConfigPath,
+                  additionalDirs: [store.handoffsDir],
                   isHandoffPayload: true,
                   handoffPacketId: built.packet.id,
                 });
@@ -879,6 +1000,10 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           packet: built.packet,
           markdown: finalMarkdown,
           filePath,
+          strategy,
+          historyFilePath: exportedHistory?.filePath,
+          historyTurnCount: exportedHistory?.turnCount,
+          historyCharCount: exportedHistory?.charCount,
           mode: handoffMode,
           targetTask,
           targetEvents,

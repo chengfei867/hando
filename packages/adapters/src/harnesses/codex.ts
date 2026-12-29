@@ -349,6 +349,8 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
 
     if (transport === "stream-json" && request.prompt) {
       const imageArgs = (request.images ?? []).flatMap((img) => ["-i", img]);
+      const extraDirs = Array.from(new Set((request.additionalDirs ?? []).filter(Boolean)));
+      const addDirArgs = extraDirs.flatMap((dir) => ["--add-dir", dir]);
       if (request.sessionId) {
         return {
           command: "codex",
@@ -372,6 +374,7 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
           "exec",
           ...modelArgs,
           ...imageArgs,
+          ...addDirArgs,
           "--json",
           "--skip-git-repo-check",
           "-C",

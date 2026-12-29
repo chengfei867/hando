@@ -4,6 +4,8 @@ export const HANDOFF_SCHEMA_VERSION = "handoff/v0.1" as const;
 
 export type HandoffLocale = "zh" | "en";
 
+export type HandoffContextStrategy = "source_summary" | "target_digest" | "quick_snapshot";
+
 export interface HandoffKeyFile {
   path: string;
   note?: string;
@@ -13,6 +15,10 @@ export interface HandoffPacket {
   schemaVersion: typeof HANDOFF_SCHEMA_VERSION;
   id: string;
   createdAt: string;
+  strategy?: HandoffContextStrategy;
+  historyFilePath?: string;
+  historyTurnCount?: number;
+  sourceSummaryMarkdown?: string;
   source: {
     taskId: string;
     harnessId: HarnessId;
@@ -79,14 +85,62 @@ export function renderHandoffMarkdown(
       `- **${isZh ? "接收 Harness" : "Target Harness"}**: \`${packet.target.harnessId}\``,
     );
   }
+  if (packet.strategy) {
+    const strategyLabel =
+      packet.strategy === "source_summary"
+        ? isZh
+          ? "原 Agent 深度总结"
+          : "Source Agent Summary"
+        : packet.strategy === "target_digest"
+          ? isZh
+            ? "新 Agent 读取完整清洗历史自主消化"
+            : "Target Agent Self-Digest Full History"
+          : isZh
+            ? "快速快照"
+            : "Quick Snapshot";
+    lines.push(`- **${isZh ? "交接策略" : "Strategy"}**: ${strategyLabel}`);
+  }
+  if (packet.historyFilePath) {
+    const turnsSuffix =
+      packet.historyTurnCount && packet.historyTurnCount > 0
+        ? isZh
+          ? `（共 ${packet.historyTurnCount} 轮清洗历史）`
+          : ` (${packet.historyTurnCount} cleaned turns)`
+        : "";
+    lines.push(
+      `- **${isZh ? "完整清洗历史文件" : "Cleaned Session History"}**: \`${packet.historyFilePath}\`${turnsSuffix}`,
+    );
+  }
+
+  if (packet.strategy === "target_digest" && packet.historyFilePath) {
+    lines.push(
+      "",
+      isZh ? "## 0. 接棒前置必读（自主消化旧会话历史）" : "## 0. Required Pre-Read (Digest Previous Session)",
+      isZh
+        ? `> 请先使用文件读取工具完整阅读旧会话的清洗历史文件 \`${packet.historyFilePath}\`（共 ${packet.historyTurnCount ?? 0} 轮对话），并结合下方实时 Git 工作区现场梳理出关键上下文、已完成进展与待办事项，再基于你的理解继续推进本任务（若用户无额外修改要求，请先给出简洁的交接确认摘要并直接推进或等待下一步指令）。`
+        : `> Please first read the full cleaned session history file at \`${packet.historyFilePath}\` (${packet.historyTurnCount ?? 0} turns), cross-check the live Git workspace snapshot below, summarize your understanding, and seamlessly take over the task.`,
+    );
+  }
 
   lines.push(
     "",
     isZh ? "## 1. 任务摘要" : "## 1. Task Brief",
     `**${isZh ? "核心目标" : "Goal"}**: ${packet.taskBrief.goal}`,
     "",
-    `**${isZh ? "当前进展" : "Progress Summary"}**: ${packet.taskBrief.summary}`,
-    "",
+  );
+
+  if (packet.sourceSummaryMarkdown?.trim()) {
+    lines.push(
+      isZh ? "### 原 Agent 深度交接总结" : "### Source Agent Deep Handoff Summary",
+      "",
+      packet.sourceSummaryMarkdown.trim(),
+      "",
+    );
+  } else {
+    lines.push(`**${isZh ? "当前进展" : "Progress Summary"}**: ${packet.taskBrief.summary}`, "");
+  }
+
+  lines.push(
     isZh ? "### 已确认决策" : "### Confirmed Decisions",
     renderList(packet.taskBrief.decisions, empty),
     "",

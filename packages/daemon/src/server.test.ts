@@ -85,16 +85,44 @@ test("daemon supports health, persistence, handoff, fork-compare, and browser MC
         fromHarnessId: "codex",
         toHarnessId: "claude-code",
         handoffMode: "fork",
-        goal: "验证 Fork 复制交接保留原会话",
+        strategy: "target_digest",
+        goal: "验证 Fork 复制交接保留原会话并导出清洗历史",
       }),
     });
     assert.equal(forkHandoffRes.status, 200);
     const forkHandoff = (await forkHandoffRes.json()) as {
       mode: string;
+      strategy: string;
+      historyFilePath?: string;
+      markdown: string;
       targetTask: { id: string; activeHarnessId: string };
     };
     assert.equal(forkHandoff.mode, "fork");
+    assert.equal(forkHandoff.strategy, "target_digest");
+    assert.ok(forkHandoff.historyFilePath?.endsWith(".md"));
+    assert.match(forkHandoff.markdown, /## 0\. 接棒前置必读/);
     assert.equal(forkHandoff.targetTask.activeHarnessId, "claude-code");
+
+    // Verify source-summary strategy with pre-generated summary markdown
+    const summaryHandoffRes = await fetch(`${baseUrl}/api/handoff/preview`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        fromHarnessId: "codex",
+        toHarnessId: "agy",
+        strategy: "source_summary",
+        sourceSummaryMarkdown: "1. **已完成**：核心模块验证通过\n2. **待办**：补充边界测试",
+        commit: false,
+      }),
+    });
+    assert.equal(summaryHandoffRes.status, 200);
+    const summaryHandoff = (await summaryHandoffRes.json()) as {
+      strategy: string;
+      markdown: string;
+    };
+    assert.equal(summaryHandoff.strategy, "source_summary");
+    assert.match(summaryHandoff.markdown, /### 原 Agent 深度交接总结/);
+    assert.match(summaryHandoff.markdown, /核心模块验证通过/);
 
     const scanRes = await fetch(`${baseUrl}/api/import/scan?limit=5`);
     assert.equal(scanRes.status, 200);

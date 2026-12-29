@@ -50,3 +50,25 @@ test("renderHandoffMarkdown supports English locale", () => {
   assert.match(md, /## 1\. Task Brief/);
   assert.match(md, /## 4\. Shared Runtime Handles/);
 });
+
+test("renderHandoffMarkdown renders target_digest pre-read and source_summary sections", () => {
+  const digestMd = renderHandoffMarkdown({
+    ...samplePacket,
+    strategy: "target_digest",
+    historyFilePath: "/tmp/.hando/handoffs/history_task_1.md",
+    historyTurnCount: 12,
+  });
+  assert.match(digestMd, /## 0\. 接棒前置必读/);
+  assert.match(digestMd, /history_task_1\.md/);
+  assert.match(digestMd, /共 12 轮/);
+
+  const summaryMd = renderHandoffMarkdown({
+    ...samplePacket,
+    strategy: "source_summary",
+    sourceSummaryMarkdown: "1. **已完成**：重构网关鉴权中间件\n2. **下一步**：补齐超时回归测试",
+    historyFilePath: "/tmp/.hando/handoffs/history_task_1.md",
+    historyTurnCount: 12,
+  });
+  assert.match(summaryMd, /### 原 Agent 深度交接总结/);
+  assert.match(summaryMd, /重构网关鉴权中间件/);
+});

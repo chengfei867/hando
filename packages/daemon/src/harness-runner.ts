@@ -275,6 +275,7 @@ export class HarnessRunner {
     harnessId?: HarnessId;
     model?: string;
     mcpConfigPath?: string;
+    additionalDirs?: string[];
     isHandoffPayload?: boolean;
     handoffPacketId?: string;
     deliveryMode?: "queue" | "interrupt";
@@ -398,6 +399,7 @@ export class HarnessRunner {
       sessionId: existingSessionId,
       mcpConfigPath: harnessId === "claude-code" ? mcpConfigPath : undefined,
       images: attachments?.map((a) => a.filePath),
+      additionalDirs: options.additionalDirs,
     });
 
     const commandPath =
