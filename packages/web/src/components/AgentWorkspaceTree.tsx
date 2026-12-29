@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Avatar,
   Box,
@@ -17,6 +17,8 @@ import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
 import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
+import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
+import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import CallSplitRoundedIcon from "@mui/icons-material/CallSplitRounded";
@@ -40,6 +42,7 @@ interface AgentWorkspaceTreeProps {
   scanningHarnesses: boolean;
   expandAllSignal: number;
   onSelectTask: (taskId: string) => void;
+  onRenameTask: (taskId: string, title: string) => void | Promise<void>;
   onDeleteTask: (taskId: string) => void;
   onNewTaskForWorkspace: (harnessId: HarnessId, repoPath?: string) => void;
   onOpenForkGroup: (groupId: string) => void;
@@ -54,7 +57,7 @@ function workspaceDisplayName(repoPath: string): string {
   return parts[parts.length - 1] || trimmed;
 }
 
-export function AgentWorkspaceTree({
+export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
   harnesses,
   harnessModels,
   tasks,
@@ -63,6 +66,7 @@ export function AgentWorkspaceTree({
   scanningHarnesses,
   expandAllSignal,
   onSelectTask,
+  onRenameTask,
   onDeleteTask,
   onNewTaskForWorkspace,
   onOpenForkGroup,
@@ -73,7 +77,29 @@ export function AgentWorkspaceTree({
   const [filterText, setFilterText] = useState("");
   const [expandedAgents, setExpandedAgents] = useState<Record<string, boolean>>({});
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
-  const [harnessesPanelOpen, setHarnessesPanelOpen] = useState(true);
+  const [harnessesPanelOpen, setHarnessesPanelOpen] = useState(false);
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const cancelRenameRef = useRef(false);
+
+  function startRenaming(task: TaskWorkspace) {
+    cancelRenameRef.current = false;
+    setEditingTaskId(task.id);
+    setEditingTitle(task.title);
+  }
+
+  function commitRename(task: TaskWorkspace) {
+    if (cancelRenameRef.current) {
+      cancelRenameRef.current = false;
+      setEditingTaskId(null);
+      return;
+    }
+    const trimmed = editingTitle.trim();
+    setEditingTaskId(null);
+    if (trimmed && trimmed !== task.title) {
+      void onRenameTask(task.id, trimmed);
+    }
+  }
 
   // Point 5: Only display installed harnesses (or harnesses that already own sessions)
   const visibleHarnesses = useMemo(() => {
@@ -345,18 +371,25 @@ export function AgentWorkspaceTree({
                               <Stack spacing={0.25} sx={{ pl: 2, pt: 0.2 }}>
                                 {sessionList.map((task) => {
                                   const selected = task.id === selectedTaskId;
+                                  const isEditing = editingTaskId === task.id;
                                   return (
                                     <Stack
                                       key={task.id}
                                       direction="row"
                                       alignItems="center"
                                       spacing={0.75}
-                                      onClick={() => onSelectTask(task.id)}
+                                      onClick={() => {
+                                        if (!isEditing) onSelectTask(task.id);
+                                      }}
+                                      onDoubleClick={(e) => {
+                                        e.stopPropagation();
+                                        startRenaming(task);
+                                      }}
                                       sx={{
                                         px: 1,
                                         py: 0.55,
                                         borderRadius: "9px",
-                                        cursor: "pointer",
+                                        cursor: isEditing ? "default" : "pointer",
                                         bgcolor: selected
                                           ? (t) =>
                                               t.palette.mode === "dark"
@@ -373,8 +406,8 @@ export function AgentWorkspaceTree({
                                                   : "rgba(26,115,232,0.14)"
                                             : "action.hover",
                                         },
-                                        "& .sess-del": { opacity: 0, transition: "opacity 140ms" },
-                                        "&:hover .sess-del": { opacity: 0.7 },
+                                        "& .sess-action": { opacity: 0, transition: "opacity 140ms" },
+                                        "&:hover .sess-action": { opacity: 0.75 },
                                       }}
                                     >
                                       {task.status === "running" ? (
@@ -396,40 +429,106 @@ export function AgentWorkspaceTree({
                                           }}
                                         />
                                       )}
-                                      <Typography
-                                        variant="body2"
-                                        fontSize={12.5}
-                                        fontWeight={selected ? 600 : 400}
-                                        noWrap
-                                        sx={{ flex: 1 }}
-                                      >
-                                        {task.title}
-                                      </Typography>
 
-                                      {task.handoffOrigin?.mode === "fork" && (
-                                        <Chip
-                                          size="small"
-                                          label="Fork"
-                                          sx={{
-                                            height: 17,
-                                            fontSize: 10,
-                                            "& .MuiChip-label": { px: 0.6 },
-                                          }}
-                                        />
-                                      )}
-
-                                      {tasks.length > 1 && (
-                                        <IconButton
-                                          className="sess-del"
-                                          size="small"
-                                          sx={{ p: 0.15 }}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            onDeleteTask(task.id);
-                                          }}
+                                      {isEditing ? (
+                                        <Stack
+                                          direction="row"
+                                          alignItems="center"
+                                          spacing={0.25}
+                                          sx={{ flex: 1, minWidth: 0 }}
+                                          onClick={(e) => e.stopPropagation()}
                                         >
-                                          <DeleteOutlineRoundedIcon sx={{ fontSize: 14 }} />
-                                        </IconButton>
+                                          <InputBase
+                                            autoFocus
+                                            fullWidth
+                                            value={editingTitle}
+                                            onChange={(e) => setEditingTitle(e.target.value)}
+                                            onBlur={() => commitRename(task)}
+                                            onKeyDown={(e) => {
+                                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                                e.preventDefault();
+                                                commitRename(task);
+                                              } else if (e.key === "Escape") {
+                                                e.preventDefault();
+                                                cancelRenameRef.current = true;
+                                                setEditingTaskId(null);
+                                              }
+                                            }}
+                                            sx={{
+                                              fontSize: 12.5,
+                                              px: 0.65,
+                                              py: 0.1,
+                                              borderRadius: "6px",
+                                              bgcolor: "background.paper",
+                                              border: "1px solid",
+                                              borderColor: "primary.main",
+                                              color: "text.primary",
+                                            }}
+                                          />
+                                          <IconButton
+                                            size="small"
+                                            color="primary"
+                                            sx={{ p: 0.2 }}
+                                            onMouseDown={(e) => e.preventDefault()}
+                                            onClick={() => commitRename(task)}
+                                          >
+                                            <CheckRoundedIcon sx={{ fontSize: 14 }} />
+                                          </IconButton>
+                                        </Stack>
+                                      ) : (
+                                        <>
+                                          <Typography
+                                            variant="body2"
+                                            fontSize={12.5}
+                                            fontWeight={selected ? 600 : 400}
+                                            noWrap
+                                            sx={{ flex: 1 }}
+                                          >
+                                            {task.title}
+                                          </Typography>
+
+                                          {task.handoffOrigin?.mode === "fork" && (
+                                            <Chip
+                                              size="small"
+                                              label="Fork"
+                                              sx={{
+                                                height: 17,
+                                                fontSize: 10,
+                                                "& .MuiChip-label": { px: 0.6 },
+                                              }}
+                                            />
+                                          )}
+
+                                          <Tooltip title={isZh ? "重命名会话（也可双击标题）" : "Rename session"}>
+                                            <IconButton
+                                              className="sess-action"
+                                              size="small"
+                                              sx={{ p: 0.15 }}
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                startRenaming(task);
+                                              }}
+                                            >
+                                              <EditOutlinedIcon sx={{ fontSize: 13.5 }} />
+                                            </IconButton>
+                                          </Tooltip>
+
+                                          {tasks.length > 1 && (
+                                            <Tooltip title={isZh ? "删除会话" : "Delete session"}>
+                                              <IconButton
+                                                className="sess-action"
+                                                size="small"
+                                                sx={{ p: 0.15 }}
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  onDeleteTask(task.id);
+                                                }}
+                                              >
+                                                <DeleteOutlineRoundedIcon sx={{ fontSize: 14 }} />
+                                              </IconButton>
+                                            </Tooltip>
+                                          )}
+                                        </>
                                       )}
                                     </Stack>
                                   );
@@ -653,4 +752,4 @@ export function AgentWorkspaceTree({
       </Box>
     </Box>
   );
-}
+});

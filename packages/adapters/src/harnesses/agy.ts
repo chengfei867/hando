@@ -20,10 +20,10 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
     vendor: "Google",
     description: "Antigravity CLI (agy / duagy) agent harness with local workspace and MCP workflows.",
     binaries: ["agy", "duagy"],
-    defaultTransport: "pty",
-    supportedTransports: ["acp", "pty"],
+    defaultTransport: "stream-json",
+    supportedTransports: ["stream-json", "acp", "pty"],
     capabilities: {
-      structuredStream: false,
+      structuredStream: true,
       acp: true,
       approvals: true,
       mcp: true,
@@ -90,12 +90,44 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
 
   async buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan> {
     const command = (await resolveBinary("agy")) ? "agy" : "duagy";
+    const isDuagy = command === "duagy";
+    const transport =
+      request.transport ?? (request.prompt ? "stream-json" : "pty");
     const env = request.model?.trim() ? { AGY_MODEL: request.model.trim() } : undefined;
+
+    if (request.prompt && transport !== "pty") {
+      const agyArgs = ["-p", request.prompt, "--output-format", "stream-json"];
+      if (request.model?.trim()) {
+        agyArgs.push("--model", request.model.trim());
+      }
+      if (request.sessionId?.trim()) {
+        agyArgs.push("--resume", request.sessionId.trim());
+      }
+      return {
+        command,
+        args: isDuagy ? ["--", ...agyArgs] : agyArgs,
+        cwd: request.cwd,
+        transport: "stream-json",
+        env,
+      };
+    }
+
+    const ptyArgs: string[] = [];
+    if (request.model?.trim()) {
+      ptyArgs.push("--model", request.model.trim());
+    }
+    if (request.sessionId?.trim()) {
+      ptyArgs.push("--resume", request.sessionId.trim());
+    }
+    if (request.prompt) {
+      ptyArgs.push("-i", request.prompt);
+    }
+
     return {
       command,
-      args: request.prompt ? [request.prompt] : [],
+      args: isDuagy && ptyArgs.length > 0 ? ["--", ...ptyArgs] : ptyArgs,
       cwd: request.cwd,
-      transport: request.transport ?? this.descriptor.defaultTransport,
+      transport: "pty",
       env,
     };
   }

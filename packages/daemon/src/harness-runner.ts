@@ -132,7 +132,7 @@ export class HarnessRunner {
       handoffPacketId: options.handoffPacketId,
     });
 
-    if (harnessId === "agy" || harnessId === "dsh") {
+    if (harnessId === "dsh") {
       this.emitEvent(task.id, {
         id: `evt_${randomUUID().slice(0, 8)}`,
         taskId: task.id,
@@ -148,7 +148,9 @@ export class HarnessRunner {
     const cwd = task.worktreePath || task.repoPath;
     const existingSessionId = task.harnessSessions?.[harnessId];
     const transport =
-      harnessId === "claude-code" || harnessId === "codex" ? "stream-json" : "pty";
+      harnessId === "claude-code" || harnessId === "codex" || harnessId === "agy"
+        ? "stream-json"
+        : "pty";
 
     const plan = await adapter.buildLaunchPlan({
       cwd,
@@ -283,6 +285,22 @@ export class HarnessRunner {
           appendText,
           appendThinking,
           setModel,
+        });
+      } else if (harnessId === "agy") {
+        this.handleAgyStreamEvent(task, obj, {
+          appendText,
+          appendThinking,
+          setModel,
+          markPartialText: () => {
+            usedPartialTextDeltas = true;
+          },
+          hasPartialText: () => usedPartialTextDeltas,
+          stopThinking: () => {
+            if (thinkingStreaming) {
+              thinkingStreaming = false;
+              if (assistantEventId) ensureAssistantMessage(true);
+            }
+          },
         });
       } else {
         appendText(`${assistantContent ? "\n" : ""}${line}`);
@@ -543,6 +561,100 @@ export class HarnessRunner {
           toolName: "file_change",
           ok: true,
           outputSummary: summarize(item.changes ?? item),
+        });
+      }
+    }
+  }
+
+  private handleAgyStreamEvent(
+    task: TaskWorkspace,
+    obj: Record<string, unknown>,
+    hooks: {
+      appendText: (text: string, replace?: boolean) => void;
+      appendThinking: (text: string, replace?: boolean) => void;
+      setModel: (model?: string) => void;
+      markPartialText: () => void;
+      hasPartialText: () => boolean;
+      stopThinking: () => void;
+    },
+  ): void {
+    const event = obj.event;
+    const saveConversationId = (cid: unknown) => {
+      if (typeof cid === "string" && cid.trim()) {
+        if (task.harnessSessions?.agy !== cid.trim()) {
+          task.harnessSessions = { ...task.harnessSessions, agy: cid.trim() };
+          this.store.markDirty();
+        }
+      }
+    };
+
+    saveConversationId(obj.conversation_id);
+
+    if (event === "init") {
+      const init = obj.init as Record<string, unknown> | undefined;
+      if (init && typeof init.model === "string") {
+        hooks.setModel(init.model);
+      }
+      return;
+    }
+
+    if (event === "step_update" && obj.step_update && typeof obj.step_update === "object") {
+      const su = obj.step_update as Record<string, unknown>;
+      saveConversationId(su.conversation_id);
+      if (typeof su.model === "string") {
+        hooks.setModel(su.model);
+      }
+      const thinkingDelta =
+        typeof su.thinking_delta === "string"
+          ? su.thinking_delta
+          : typeof su.thought_delta === "string"
+            ? su.thought_delta
+            : "";
+      if (thinkingDelta) {
+        hooks.appendThinking(thinkingDelta);
+      }
+      if (typeof su.text_delta === "string" && su.text_delta) {
+        hooks.markPartialText();
+        hooks.appendText(su.text_delta);
+      }
+      if (su.state === "DONE" && su.step_type === "agent_response") {
+        hooks.stopThinking();
+      }
+      if (
+        (su.step_type === "tool_call" || typeof su.tool_name === "string") &&
+        su.state === "ACTIVE"
+      ) {
+        const toolName =
+          typeof su.tool_name === "string" && su.tool_name.trim() ? su.tool_name.trim() : "Tool";
+        this.emitEvent(task.id, {
+          id: `evt_${randomUUID().slice(0, 8)}`,
+          taskId: task.id,
+          harnessId: "agy",
+          timestamp: new Date().toISOString(),
+          type: "tool_call",
+          toolName,
+          inputSummary: summarize(su.args ?? su.input ?? ""),
+        });
+      }
+      return;
+    }
+
+    if (event === "result" && obj.result && typeof obj.result === "object") {
+      const res = obj.result as Record<string, unknown>;
+      saveConversationId(res.conversation_id);
+      hooks.stopThinking();
+      if (typeof res.response === "string" && res.response.trim() && !hooks.hasPartialText()) {
+        hooks.appendText(res.response.trim(), true);
+      }
+      if (res.status === "ERROR" && typeof res.error === "string" && res.error.trim()) {
+        this.emitEvent(task.id, {
+          id: `evt_${randomUUID().slice(0, 8)}`,
+          taskId: task.id,
+          harnessId: "agy",
+          timestamp: new Date().toISOString(),
+          type: "system_notice",
+          level: "error",
+          message: `Antigravity (agy) 执行出错：${res.error.trim()}`,
         });
       }
     }
