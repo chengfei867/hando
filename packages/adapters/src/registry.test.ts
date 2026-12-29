@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createDefaultHarnessRegistry } from "./registry.js";
+import { parseAgyUsageOutput } from "./harnesses/agy.js";
 
 test("default registry registers all five initial target harnesses", () => {
   const registry = createDefaultHarnessRegistry();
@@ -57,4 +58,23 @@ test("agy adapter builds stream-json launch plan with resume and model", async (
   assert.ok(plan.args.includes("gemini-4-neon-xhigh"));
   assert.ok(plan.args.includes("--resume"));
   assert.ok(plan.args.includes("conv-123"));
+});
+
+test("parseAgyUsageOutput parses real tab-separated usage lines and sorts 5h before weekly", () => {
+  const sample = [
+    "Gemini Models\tWeekly Limit Remaining\t97%\t2026-12-30T12:37:36Z",
+    "Gemini Models\tFive Hour Limit Remaining\t99%\t2026-12-29T18:49:47Z",
+    "Claude and GPT models\tWeekly Limit Remaining\t50%\t2027-01-04T09:18:16Z",
+    "Claude and GPT models\tFive Hour Limit Remaining\t100%\t",
+  ].join("\n");
+
+  const buckets = parseAgyUsageOutput(sample);
+  assert.equal(buckets.length, 4);
+  const gemini = buckets.filter((b) => b.group === "Gemini Models");
+  assert.equal(gemini.length, 2);
+  assert.equal(gemini[0].label, "5 小时剩余");
+  assert.equal(gemini[0].remainingPercent, 99);
+  assert.equal(gemini[1].label, "每周剩余");
+  assert.equal(gemini[1].remainingPercent, 97);
+  assert.equal(gemini[1].resetsAt, "2026-12-30T12:37:36Z");
 });

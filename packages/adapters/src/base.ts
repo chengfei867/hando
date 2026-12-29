@@ -5,6 +5,7 @@ import type {
   HarnessDetectionResult,
   HarnessLaunchPlan,
   HarnessLaunchRequest,
+  HarnessQuotaSnapshot,
   HarnessTransport,
 } from "@hando/protocol";
 
@@ -20,6 +21,15 @@ export interface HarnessAdapter {
   readonly descriptor: HarnessDescriptor;
   detect(): Promise<HarnessDetectionResult>;
   buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan>;
+  fetchQuota?(): Promise<HarnessQuotaSnapshot>;
+}
+
+export function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(2)}B`;
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
+  return String(Math.round(tokens));
 }
 
 export async function resolveBinary(binaryName: string): Promise<string | undefined> {
@@ -119,6 +129,16 @@ export abstract class BaseCliHarnessAdapter implements HarnessAdapter {
 
   protected inferDetectedTransports(_foundBinaryNames: string[]): HarnessTransport[] {
     return [...this.descriptor.supportedTransports];
+  }
+
+  async fetchQuota(): Promise<HarnessQuotaSnapshot> {
+    return {
+      harnessId: this.descriptor.id,
+      status: "unsupported",
+      buckets: [],
+      metrics: [],
+      checkedAt: new Date().toISOString(),
+    };
   }
 
   abstract buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan>;

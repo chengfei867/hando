@@ -12,6 +12,7 @@ import type {
   HarnessDetectionResult,
   HarnessId,
   HarnessModelConfig,
+  HarnessQuotaSnapshot,
   HarnessTransport,
   TaskWorkspace,
   UnifiedEvent,
@@ -84,6 +85,9 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
   const mcpConfigPath = store.writeBrowserMcpConfig(`http://${host}:${port}`);
 
   let cachedHarnesses: HarnessDetectionResult[] | undefined;
+  let cachedQuotas: Record<string, HarnessQuotaSnapshot> = {};
+  let lastQuotaFetchAt = 0;
+  const QUOTA_CACHE_TTL_MS = 60_000;
   const wsClients = new Set<WebSocket>();
 
   const broadcast = (message: WsServerMessage): void => {
@@ -93,6 +97,44 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         client.send(serialized);
       }
     }
+  };
+
+  const fetchQuotas = async (opts?: {
+    force?: boolean;
+    harnessId?: HarnessId;
+  }): Promise<Record<string, HarnessQuotaSnapshot>> => {
+    if (!cachedHarnesses) {
+      cachedHarnesses = await registry.detectAll();
+    }
+    const installedIds = cachedHarnesses.filter((h) => h.installed).map((h) => h.id);
+
+    if (opts?.harnessId) {
+      const snap = await registry.fetchQuota(opts.harnessId);
+      if (snap) {
+        cachedQuotas = { ...cachedQuotas, [opts.harnessId]: snap };
+        broadcast({ type: "quotas_updated", quotas: cachedQuotas });
+      }
+      return cachedQuotas;
+    }
+
+    const now = Date.now();
+    if (
+      !opts?.force &&
+      Object.keys(cachedQuotas).length > 0 &&
+      now - lastQuotaFetchAt < QUOTA_CACHE_TTL_MS
+    ) {
+      return cachedQuotas;
+    }
+
+    if (installedIds.length === 0) {
+      return cachedQuotas;
+    }
+
+    const fresh = await registry.fetchAllQuotas(installedIds);
+    cachedQuotas = { ...cachedQuotas, ...fresh };
+    lastQuotaFetchAt = Date.now();
+    broadcast({ type: "quotas_updated", quotas: cachedQuotas });
+    return cachedQuotas;
   };
 
   const browserManager = new BrowserManager(
@@ -123,13 +165,22 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
       }),
     onQueueUpdated: (taskId, queue) => broadcast({ type: "task_queue_updated", taskId, queue }),
     onRunFinished: (taskId) => {
+      const finishedTask = store.getTask(taskId);
       // Reconcile disk transcript once a Hando-driven run on an imported session completes
-      if (store.getTask(taskId)?.importedFrom?.sourcePath) {
+      if (finishedTask?.importedFrom?.sourcePath) {
         setTimeout(() => {
           if (!runner.isRunning(taskId) && sessionWatcher.isWatching(taskId)) {
             sessionWatcher.syncOnce(taskId);
           }
         }, 350);
+      }
+      // Refresh remaining quota / usage for the harness that just ran
+      if (finishedTask?.activeHarnessId) {
+        setTimeout(() => {
+          void fetchQuotas({ force: true, harnessId: finishedTask.activeHarnessId }).catch(
+            () => undefined,
+          );
+        }, 600);
       }
     },
   });
@@ -183,6 +234,17 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
 
       if (req.method === "GET" && pathname === "/api/models") {
         sendJson(res, 200, { harnessModels: store.getHarnessModels() });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/quotas") {
+        const refresh = url.searchParams.get("refresh") === "1";
+        const rawHarnessId = url.searchParams.get("harnessId")?.trim() as HarnessId | undefined;
+        const quotas = await fetchQuotas({
+          force: refresh,
+          harnessId: rawHarnessId || undefined,
+        });
+        sendJson(res, 200, { quotas });
         return;
       }
 
@@ -296,6 +358,36 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         store.addTask(task, initialEvents);
         broadcast({ type: "task_updated", task });
         sendJson(res, 201, { task, events: initialEvents });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/tasks/batch-delete") {
+        const body = await readJsonBody<{ taskIds?: string[] }>(req);
+        const ids = Array.isArray(body.taskIds)
+          ? Array.from(new Set(body.taskIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0)))
+          : [];
+        if (ids.length === 0) {
+          sendJson(res, 400, { error: "taskIds is required" });
+          return;
+        }
+        const deletedIds: string[] = [];
+        for (const id of ids) {
+          runner.stop(id);
+          runner.clearQueue(id);
+          sessionWatcher.stopTask(id);
+          const removed = store.deleteTask(id);
+          if (removed) {
+            deletedIds.push(id);
+            if (removed.worktreePath) {
+              await removeTaskWorktree(removed.repoPath, removed.worktreePath).catch(() => undefined);
+            }
+          }
+        }
+        sendJson(res, 200, {
+          ok: true,
+          deletedIds,
+          remainingCount: store.getTasks().length,
+        });
         return;
       }
 

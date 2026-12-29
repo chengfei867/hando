@@ -2,9 +2,15 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Avatar,
   Box,
+  Button,
+  Checkbox,
   Chip,
   CircularProgress,
   Collapse,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   Divider,
   IconButton,
   InputBase,
@@ -17,6 +23,7 @@ import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
 import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
+import DeleteSweepOutlinedIcon from "@mui/icons-material/DeleteSweepOutlined";
 import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
@@ -29,14 +36,20 @@ import type {
   HarnessDetectionResult,
   HarnessId,
   HarnessModelConfig,
+  HarnessQuotaSnapshot,
   TaskWorkspace,
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
 
+export type EffectiveTaskStatus = "running" | "unread_completed" | "failed" | "idle";
+
 interface AgentWorkspaceTreeProps {
   harnesses: HarnessDetectionResult[];
   harnessModels: HarnessModelConfig;
+  quotas?: Record<string, HarnessQuotaSnapshot>;
   tasks: TaskWorkspace[];
+  taskStatusMap?: Record<string, EffectiveTaskStatus>;
+  latestTimestampByTask?: Record<string, string>;
   forkGroups: ForkCompareGroup[];
   selectedTaskId: string;
   scanningHarnesses: boolean;
@@ -44,9 +57,11 @@ interface AgentWorkspaceTreeProps {
   onSelectTask: (taskId: string) => void;
   onRenameTask: (taskId: string, title: string) => void | Promise<void>;
   onDeleteTask: (taskId: string) => void;
+  onBatchDeleteTasks: (taskIds: string[]) => void | Promise<void>;
   onNewTaskForWorkspace: (harnessId: HarnessId, repoPath?: string) => void;
   onOpenForkGroup: (groupId: string) => void;
   onOpenModelSettings: () => void;
+  onOpenQuotas?: (anchor: HTMLElement) => void;
   onRefreshHarnesses: () => void;
   isZh: boolean;
 }
@@ -57,10 +72,36 @@ function workspaceDisplayName(repoPath: string): string {
   return parts[parts.length - 1] || trimmed;
 }
 
+function formatSessionDateShort(iso?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  if (d.getFullYear() !== now.getFullYear()) {
+    return `${String(d.getFullYear()).slice(2)}-${md}`;
+  }
+  return md;
+}
+
+function formatFullDateTime(iso?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
   harnesses,
   harnessModels,
+  quotas,
   tasks,
+  taskStatusMap,
+  latestTimestampByTask,
   forkGroups,
   selectedTaskId,
   scanningHarnesses,
@@ -68,9 +109,11 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
   onSelectTask,
   onRenameTask,
   onDeleteTask,
+  onBatchDeleteTasks,
   onNewTaskForWorkspace,
   onOpenForkGroup,
   onOpenModelSettings,
+  onOpenQuotas,
   onRefreshHarnesses,
   isZh,
 }: AgentWorkspaceTreeProps) {
@@ -81,6 +124,26 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const cancelRenameRef = useRef(false);
+
+  // Batch clean-up mode state
+  const [batchMode, setBatchMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [confirmClear, setConfirmClear] = useState<{
+    title: string;
+    description: string;
+    taskIds: string[];
+  } | null>(null);
+  const [deletingBatch, setDeletingBatch] = useState(false);
+
+  // Prune stale IDs if tasks change
+  useEffect(() => {
+    if (selectedIds.size === 0) return;
+    const valid = new Set(tasks.map((t) => t.id));
+    setSelectedIds((prev) => {
+      const next = new Set(Array.from(prev).filter((id) => valid.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [tasks, selectedIds.size]);
 
   function startRenaming(task: TaskWorkspace) {
     cancelRenameRef.current = false;
@@ -101,14 +164,13 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
     }
   }
 
-  // Point 5: Only display installed harnesses (or harnesses that already own sessions)
+  // Only display installed harnesses (or harnesses that already own sessions)
   const visibleHarnesses = useMemo(() => {
     const ownedIds = new Set(tasks.map((t) => t.activeHarnessId));
     const filtered = harnesses.filter((h) => h.installed || ownedIds.has(h.id));
     return filtered.length > 0 ? filtered : harnesses.filter((h) => h.installed);
   }, [harnesses, tasks]);
 
-  // Point 4: Whenever new sessions are imported (expandAllSignal increments), auto-expand all agents & workspaces
   useEffect(() => {
     if (expandAllSignal === 0) return;
     const nextAgents: Record<string, boolean> = {};
@@ -124,7 +186,6 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
     setExpandedWorkspaces(nextWorkspaces);
   }, [expandAllSignal, visibleHarnesses, tasks]);
 
-  // Auto-expand active task's Agent & Workspace
   useEffect(() => {
     const active = tasks.find((t) => t.id === selectedTaskId);
     if (!active) return;
@@ -161,6 +222,16 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
     return map;
   }, [visibleHarnesses, tasks, query]);
 
+  const visibleTaskIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const wsMap of groupedByAgent.values()) {
+      for (const list of wsMap.values()) {
+        for (const t of list) ids.push(t.id);
+      }
+    }
+    return ids;
+  }, [groupedByAgent]);
+
   function toggleAgent(id: HarnessId) {
     setExpandedAgents((prev) => ({ ...prev, [id]: !prev[id] }));
   }
@@ -168,6 +239,49 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
   function toggleWorkspace(wsKey: string) {
     setExpandedWorkspaces((prev) => ({ ...prev, [wsKey]: !(prev[wsKey] ?? true) }));
   }
+
+  function toggleSelectTask(taskId: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
+  }
+
+  function toggleSelectMany(ids: string[]) {
+    if (ids.length === 0) return;
+    setSelectedIds((prev) => {
+      const allSelected = ids.every((id) => prev.has(id));
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const id of ids) next.delete(id);
+      } else {
+        for (const id of ids) next.add(id);
+      }
+      return next;
+    });
+  }
+
+  async function executeConfirmedClear() {
+    if (!confirmClear || confirmClear.taskIds.length === 0) return;
+    setDeletingBatch(true);
+    try {
+      await onBatchDeleteTasks(confirmClear.taskIds);
+      setSelectedIds(new Set());
+      setConfirmClear(null);
+      if (batchMode && confirmClear.taskIds.length >= visibleTaskIds.length) {
+        setBatchMode(false);
+      }
+    } finally {
+      setDeletingBatch(false);
+    }
+  }
+
+  const allVisibleSelected =
+    visibleTaskIds.length > 0 && visibleTaskIds.every((id) => selectedIds.has(id));
+  const someVisibleSelected =
+    !allVisibleSelected && visibleTaskIds.some((id) => selectedIds.has(id));
 
   return (
     <Box sx={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
@@ -180,14 +294,122 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
         <Typography variant="caption" color="text.secondary" fontWeight={600} fontSize={11.5}>
           {isZh ? "Agent 与工作区目录" : "Agents & Workspaces"}
         </Typography>
-        <Tooltip title={isZh ? "重新探测本机 Harness" : "Rescan local harnesses"}>
-          <span>
-            <IconButton size="small" disabled={scanningHarnesses} onClick={onRefreshHarnesses}>
-              <RefreshRoundedIcon sx={{ fontSize: 15 }} />
-            </IconButton>
-          </span>
-        </Tooltip>
+        <Stack direction="row" spacing={0.25} alignItems="center">
+          {tasks.length > 0 && (
+            <Tooltip
+              title={
+                batchMode
+                  ? isZh
+                    ? "退出批量清理"
+                    : "Exit batch manage"
+                  : isZh
+                    ? "批量清理会话或目录"
+                    : "Batch clear sessions or folders"
+              }
+            >
+              <IconButton
+                size="small"
+                color={batchMode ? "primary" : "default"}
+                onClick={() => {
+                  setBatchMode((v) => {
+                    if (v) setSelectedIds(new Set());
+                    return !v;
+                  });
+                }}
+              >
+                <DeleteSweepOutlinedIcon sx={{ fontSize: 16 }} />
+              </IconButton>
+            </Tooltip>
+          )}
+          <Tooltip title={isZh ? "重新探测本机 Harness" : "Rescan local harnesses"}>
+            <span>
+              <IconButton size="small" disabled={scanningHarnesses} onClick={onRefreshHarnesses}>
+                <RefreshRoundedIcon sx={{ fontSize: 15 }} />
+              </IconButton>
+            </span>
+          </Tooltip>
+        </Stack>
       </Stack>
+
+      {/* Batch Management Toolbar */}
+      <Collapse in={batchMode} timeout={160} unmountOnExit>
+        <Stack
+          direction="row"
+          alignItems="center"
+          justifyContent="space-between"
+          spacing={0.5}
+          sx={{
+            px: 1,
+            py: 0.55,
+            mb: 1,
+            borderRadius: "10px",
+            border: "1px solid",
+            borderColor: (t) =>
+              t.palette.mode === "dark" ? "rgba(138,180,248,0.3)" : "rgba(26,115,232,0.22)",
+            bgcolor: (t) =>
+              t.palette.mode === "dark" ? "rgba(138,180,248,0.08)" : "#F2F7FF",
+          }}
+        >
+          <Stack
+            direction="row"
+            alignItems="center"
+            spacing={0.35}
+            onClick={() => toggleSelectMany(visibleTaskIds)}
+            sx={{ cursor: "pointer", userSelect: "none" }}
+          >
+            <Checkbox
+              size="small"
+              checked={allVisibleSelected}
+              indeterminate={someVisibleSelected}
+              sx={{ p: 0.25 }}
+            />
+            <Typography variant="caption" fontSize={11.5} fontWeight={500}>
+              {isZh ? `全选 (${selectedIds.size})` : `All (${selectedIds.size})`}
+            </Typography>
+          </Stack>
+
+          <Stack direction="row" spacing={0.5} alignItems="center">
+            <Button
+              size="small"
+              color="error"
+              variant="contained"
+              disableElevation
+              disabled={selectedIds.size === 0}
+              onClick={() => {
+                const ids = Array.from(selectedIds);
+                setConfirmClear({
+                  title: isZh ? "确认批量清理会话" : "Delete selected sessions",
+                  description: isZh
+                    ? `即将删除选中的 ${ids.length} 条会话记录（不会删除你本地磁盘上的源码或原 CLI 记录）。确定继续吗？`
+                    : `Delete ${ids.length} selected session(s) from Hando? Local source files remain untouched.`,
+                  taskIds: ids,
+                });
+              }}
+              sx={{
+                minWidth: 0,
+                px: 1,
+                py: 0.15,
+                height: 24,
+                fontSize: 11,
+                borderRadius: "7px",
+              }}
+            >
+              {isZh ? "删除" : "Delete"}
+            </Button>
+            <Button
+              size="small"
+              color="inherit"
+              onClick={() => {
+                setBatchMode(false);
+                setSelectedIds(new Set());
+              }}
+              sx={{ minWidth: 0, px: 0.75, py: 0.15, height: 24, fontSize: 11 }}
+            >
+              {isZh ? "取消" : "Done"}
+            </Button>
+          </Stack>
+        </Stack>
+      </Collapse>
 
       {tasks.length > 4 && (
         <Box
@@ -219,11 +441,15 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
           {visibleHarnesses.map((h) => {
             const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
             const wsMap = groupedByAgent.get(h.id) ?? new Map<string, TaskWorkspace[]>();
-            const totalSessions = Array.from(wsMap.values()).reduce(
-              (sum, list) => sum + list.length,
-              0,
+            const agentTaskIds = Array.from(wsMap.values()).flatMap((list) =>
+              list.map((t) => t.id),
             );
+            const totalSessions = agentTaskIds.length;
             const isOpen = query ? totalSessions > 0 : Boolean(expandedAgents[h.id]);
+            const allAgentSelected =
+              totalSessions > 0 && agentTaskIds.every((id) => selectedIds.has(id));
+            const someAgentSelected =
+              !allAgentSelected && agentTaskIds.some((id) => selectedIds.has(id));
 
             return (
               <Box key={h.id}>
@@ -241,18 +467,31 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                     userSelect: "none",
                     transition: "background 150ms",
                     "&:hover": { bgcolor: "action.hover" },
-                    "& .agent-add-btn": { opacity: 0, transition: "opacity 150ms" },
-                    "&:hover .agent-add-btn": { opacity: 0.85 },
+                    "& .agent-hover-btn": { opacity: 0, transition: "opacity 150ms" },
+                    "&:hover .agent-hover-btn": { opacity: 0.85 },
                   }}
                 >
-                  <ChevronRightRoundedIcon
-                    sx={{
-                      fontSize: 17,
-                      color: "text.secondary",
-                      transform: isOpen ? "rotate(90deg)" : "none",
-                      transition: "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)",
-                    }}
-                  />
+                  {batchMode && totalSessions > 0 ? (
+                    <Checkbox
+                      size="small"
+                      checked={allAgentSelected}
+                      indeterminate={someAgentSelected}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleSelectMany(agentTaskIds);
+                      }}
+                      sx={{ p: 0.15 }}
+                    />
+                  ) : (
+                    <ChevronRightRoundedIcon
+                      sx={{
+                        fontSize: 17,
+                        color: "text.secondary",
+                        transform: isOpen ? "rotate(90deg)" : "none",
+                        transition: "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)",
+                      }}
+                    />
+                  )}
                   <Avatar
                     sx={{
                       width: 20,
@@ -281,19 +520,52 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                     </Typography>
                   )}
 
-                  <Tooltip title={isZh ? "在该 Agent 下新建会话" : "New session"}>
-                    <IconButton
-                      className="agent-add-btn"
-                      size="small"
-                      sx={{ p: 0.2 }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onNewTaskForWorkspace(h.id);
-                      }}
-                    >
-                      <AddRoundedIcon sx={{ fontSize: 15 }} />
-                    </IconButton>
-                  </Tooltip>
+                  {!batchMode && (
+                    <>
+                      {totalSessions > 0 && (
+                        <Tooltip
+                          title={
+                            isZh
+                              ? `清空 ${h.descriptor.displayName} 下全部 ${totalSessions} 条会话`
+                              : `Clear all ${totalSessions} sessions`
+                          }
+                        >
+                          <IconButton
+                            className="agent-hover-btn"
+                            size="small"
+                            sx={{ p: 0.2 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmClear({
+                                title: isZh
+                                  ? `清空 ${h.descriptor.displayName} 会话`
+                                  : `Clear ${h.descriptor.displayName} sessions`,
+                                description: isZh
+                                  ? `确定删除 ${h.descriptor.displayName} 下的全部 ${totalSessions} 条会话记录吗？（不影响磁盘源码与原 CLI 记录）`
+                                  : `Delete all ${totalSessions} sessions under ${h.descriptor.displayName}?`,
+                                taskIds: agentTaskIds,
+                              });
+                            }}
+                          >
+                            <DeleteOutlineRoundedIcon sx={{ fontSize: 14.5 }} />
+                          </IconButton>
+                        </Tooltip>
+                      )}
+                      <Tooltip title={isZh ? "在该 Agent 下新建会话" : "New session"}>
+                        <IconButton
+                          className="agent-hover-btn"
+                          size="small"
+                          sx={{ p: 0.2 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onNewTaskForWorkspace(h.id);
+                          }}
+                        >
+                          <AddRoundedIcon sx={{ fontSize: 15 }} />
+                        </IconButton>
+                      </Tooltip>
+                    </>
+                  )}
                 </Stack>
 
                 {/* Level 2: Workspaces under this Agent */}
@@ -311,6 +583,11 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                       Array.from(wsMap.entries()).map(([repoPath, sessionList]) => {
                         const wsKey = `${h.id}::${repoPath}`;
                         const wsOpen = expandedWorkspaces[wsKey] ?? true;
+                        const wsIds = sessionList.map((t) => t.id);
+                        const allWsSelected =
+                          wsIds.length > 0 && wsIds.every((id) => selectedIds.has(id));
+                        const someWsSelected =
+                          !allWsSelected && wsIds.some((id) => selectedIds.has(id));
 
                         return (
                           <Box key={wsKey}>
@@ -327,18 +604,31 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                                   cursor: "pointer",
                                   userSelect: "none",
                                   "&:hover": { bgcolor: "action.hover" },
-                                  "& .ws-add-btn": { opacity: 0, transition: "opacity 150ms" },
-                                  "&:hover .ws-add-btn": { opacity: 0.85 },
+                                  "& .ws-hover-btn": { opacity: 0, transition: "opacity 150ms" },
+                                  "&:hover .ws-hover-btn": { opacity: 0.85 },
                                 }}
                               >
-                                <ChevronRightRoundedIcon
-                                  sx={{
-                                    fontSize: 15,
-                                    color: "text.disabled",
-                                    transform: wsOpen ? "rotate(90deg)" : "none",
-                                    transition: "transform 160ms ease",
-                                  }}
-                                />
+                                {batchMode ? (
+                                  <Checkbox
+                                    size="small"
+                                    checked={allWsSelected}
+                                    indeterminate={someWsSelected}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      toggleSelectMany(wsIds);
+                                    }}
+                                    sx={{ p: 0.1 }}
+                                  />
+                                ) : (
+                                  <ChevronRightRoundedIcon
+                                    sx={{
+                                      fontSize: 15,
+                                      color: "text.disabled",
+                                      transform: wsOpen ? "rotate(90deg)" : "none",
+                                      transition: "transform 160ms ease",
+                                    }}
+                                  />
+                                )}
                                 <FolderOutlinedIcon sx={{ fontSize: 14, color: "text.secondary" }} />
                                 <Typography
                                   variant="caption"
@@ -352,17 +642,48 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                                 <Typography variant="caption" color="text.disabled" fontSize={10.5}>
                                   {sessionList.length}
                                 </Typography>
-                                <IconButton
-                                  className="ws-add-btn"
-                                  size="small"
-                                  sx={{ p: 0.15 }}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onNewTaskForWorkspace(h.id, repoPath);
-                                  }}
-                                >
-                                  <AddRoundedIcon sx={{ fontSize: 14 }} />
-                                </IconButton>
+                                {!batchMode && (
+                                  <>
+                                    <Tooltip
+                                      title={
+                                        isZh
+                                          ? `清空目录「${workspaceDisplayName(repoPath)}」下全部 ${sessionList.length} 条会话`
+                                          : `Clear folder (${sessionList.length} sessions)`
+                                      }
+                                    >
+                                      <IconButton
+                                        className="ws-hover-btn"
+                                        size="small"
+                                        sx={{ p: 0.15 }}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setConfirmClear({
+                                            title: isZh
+                                              ? `清空目录「${workspaceDisplayName(repoPath)}」`
+                                              : `Clear folder "${workspaceDisplayName(repoPath)}"`,
+                                            description: isZh
+                                              ? `确定删除 ${h.descriptor.displayName} / ${workspaceDisplayName(repoPath)} 下的全部 ${sessionList.length} 条会话吗？（不会删除本地代码目录）`
+                                              : `Delete all ${sessionList.length} sessions in this workspace folder? Local files remain untouched.`,
+                                            taskIds: wsIds,
+                                          });
+                                        }}
+                                      >
+                                        <DeleteOutlineRoundedIcon sx={{ fontSize: 13.5 }} />
+                                      </IconButton>
+                                    </Tooltip>
+                                    <IconButton
+                                      className="ws-hover-btn"
+                                      size="small"
+                                      sx={{ p: 0.15 }}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onNewTaskForWorkspace(h.id, repoPath);
+                                      }}
+                                    >
+                                      <AddRoundedIcon sx={{ fontSize: 14 }} />
+                                    </IconButton>
+                                  </>
+                                )}
                               </Stack>
                             </Tooltip>
 
@@ -372,62 +693,163 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                                 {sessionList.map((task) => {
                                   const selected = task.id === selectedTaskId;
                                   const isEditing = editingTaskId === task.id;
+                                  const isChecked = selectedIds.has(task.id);
+                                  const latestTs = latestTimestampByTask?.[task.id] || task.updatedAt;
+                                  const shortDate = formatSessionDateShort(latestTs);
+                                  const fullDateTitle = formatFullDateTime(latestTs);
+
                                   return (
                                     <Stack
                                       key={task.id}
                                       direction="row"
                                       alignItems="center"
-                                      spacing={0.75}
+                                      spacing={0.7}
                                       onClick={() => {
-                                        if (!isEditing) onSelectTask(task.id);
+                                        if (batchMode) {
+                                          toggleSelectTask(task.id);
+                                        } else if (!isEditing) {
+                                          onSelectTask(task.id);
+                                        }
                                       }}
                                       onDoubleClick={(e) => {
+                                        if (batchMode) return;
                                         e.stopPropagation();
                                         startRenaming(task);
                                       }}
                                       sx={{
-                                        px: 1,
+                                        px: 0.9,
                                         py: 0.55,
                                         borderRadius: "9px",
                                         cursor: isEditing ? "default" : "pointer",
-                                        bgcolor: selected
-                                          ? (t) =>
-                                              t.palette.mode === "dark"
-                                                ? "rgba(138,180,248,0.14)"
-                                                : "rgba(26,115,232,0.10)"
-                                          : "transparent",
-                                        color: selected ? "primary.main" : "text.primary",
-                                        transition: "all 150ms",
-                                        "&:hover": {
-                                          bgcolor: selected
+                                        bgcolor:
+                                          batchMode && isChecked
                                             ? (t) =>
                                                 t.palette.mode === "dark"
-                                                  ? "rgba(138,180,248,0.18)"
-                                                  : "rgba(26,115,232,0.14)"
-                                            : "action.hover",
+                                                  ? "rgba(244,67,54,0.12)"
+                                                  : "rgba(217,48,37,0.07)"
+                                            : selected && !batchMode
+                                              ? (t) =>
+                                                  t.palette.mode === "dark"
+                                                    ? "rgba(138,180,248,0.14)"
+                                                    : "rgba(26,115,232,0.10)"
+                                              : "transparent",
+                                        color:
+                                          selected && !batchMode ? "primary.main" : "text.primary",
+                                        transition: "all 150ms",
+                                        "&:hover": {
+                                          bgcolor:
+                                            selected && !batchMode
+                                              ? (t) =>
+                                                  t.palette.mode === "dark"
+                                                    ? "rgba(138,180,248,0.18)"
+                                                    : "rgba(26,115,232,0.14)"
+                                              : "action.hover",
                                         },
-                                        "& .sess-action": { opacity: 0, transition: "opacity 140ms" },
-                                        "&:hover .sess-action": { opacity: 0.75 },
+                                        "& .sess-action": {
+                                          display: "none",
+                                        },
+                                        "&:hover .sess-action": {
+                                          display: "inline-flex",
+                                        },
+                                        "&:hover .sess-date": {
+                                          display: "none",
+                                        },
                                       }}
                                     >
-                                      {task.status === "running" ? (
-                                        <CircularProgress size={11} />
-                                      ) : task.forkGroupId ? (
-                                        <CallSplitRoundedIcon
-                                          sx={{
-                                            fontSize: 13,
-                                            color: selected ? "primary.main" : "secondary.main",
-                                            flexShrink: 0,
-                                          }}
+                                      {batchMode ? (
+                                        <Checkbox
+                                          size="small"
+                                          checked={isChecked}
+                                          sx={{ p: 0.1 }}
                                         />
                                       ) : (
-                                        <ChatBubbleOutlineRoundedIcon
-                                          sx={{
-                                            fontSize: 13,
-                                            color: selected ? "primary.main" : "text.disabled",
-                                            flexShrink: 0,
-                                          }}
-                                        />
+                                        (() => {
+                                          const effStatus: EffectiveTaskStatus =
+                                            taskStatusMap?.[task.id] ??
+                                            (task.status === "running"
+                                              ? "running"
+                                              : task.status === "failed"
+                                                ? "failed"
+                                                : "idle");
+                                          if (effStatus === "running") {
+                                            return (
+                                              <Tooltip title={isZh ? "对话进行中" : "Running"}>
+                                                <Box
+                                                  sx={{
+                                                    display: "grid",
+                                                    placeItems: "center",
+                                                    width: 14,
+                                                    flexShrink: 0,
+                                                  }}
+                                                >
+                                                  <CircularProgress size={11} thickness={5} />
+                                                </Box>
+                                              </Tooltip>
+                                            );
+                                          }
+                                          if (effStatus === "unread_completed") {
+                                            return (
+                                              <Tooltip
+                                                title={
+                                                  isZh
+                                                    ? "对话已完成（点击查看后消除绿点）"
+                                                    : "Completed (click to view)"
+                                                }
+                                              >
+                                                <Box
+                                                  sx={{
+                                                    width: 7,
+                                                    height: 7,
+                                                    mx: "3.5px",
+                                                    borderRadius: "50%",
+                                                    bgcolor: "success.main",
+                                                    boxShadow:
+                                                      "0 0 0 2.5px rgba(30, 142, 62, 0.22)",
+                                                    flexShrink: 0,
+                                                  }}
+                                                />
+                                              </Tooltip>
+                                            );
+                                          }
+                                          if (effStatus === "failed") {
+                                            return (
+                                              <Tooltip title={isZh ? "执行异常" : "Failed"}>
+                                                <Box
+                                                  sx={{
+                                                    width: 7,
+                                                    height: 7,
+                                                    mx: "3.5px",
+                                                    borderRadius: "50%",
+                                                    bgcolor: "error.main",
+                                                    flexShrink: 0,
+                                                  }}
+                                                />
+                                              </Tooltip>
+                                            );
+                                          }
+                                          if (task.forkGroupId) {
+                                            return (
+                                              <CallSplitRoundedIcon
+                                                sx={{
+                                                  fontSize: 13,
+                                                  color: selected
+                                                    ? "primary.main"
+                                                    : "secondary.main",
+                                                  flexShrink: 0,
+                                                }}
+                                              />
+                                            );
+                                          }
+                                          return (
+                                            <ChatBubbleOutlineRoundedIcon
+                                              sx={{
+                                                fontSize: 13,
+                                                color: selected ? "primary.main" : "text.disabled",
+                                                flexShrink: 0,
+                                              }}
+                                            />
+                                          );
+                                        })()
                                       )}
 
                                       {isEditing ? (
@@ -477,15 +899,25 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                                         </Stack>
                                       ) : (
                                         <>
-                                          <Typography
-                                            variant="body2"
-                                            fontSize={12.5}
-                                            fontWeight={selected ? 600 : 400}
-                                            noWrap
-                                            sx={{ flex: 1 }}
+                                          <Tooltip
+                                            placement="right"
+                                            enterDelay={450}
+                                            title={
+                                              fullDateTitle
+                                                ? `${task.title}\n${isZh ? "最近对话：" : "Last active: "}${fullDateTitle}`
+                                                : task.title
+                                            }
                                           >
-                                            {task.title}
-                                          </Typography>
+                                            <Typography
+                                              variant="body2"
+                                              fontSize={12.5}
+                                              fontWeight={selected && !batchMode ? 600 : 400}
+                                              noWrap
+                                              sx={{ flex: 1, minWidth: 0 }}
+                                            >
+                                              {task.title}
+                                            </Typography>
+                                          </Tooltip>
 
                                           {task.handoffOrigin?.mode === "fork" && (
                                             <Chip
@@ -494,39 +926,63 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                                               sx={{
                                                 height: 17,
                                                 fontSize: 10,
+                                                flexShrink: 0,
                                                 "& .MuiChip-label": { px: 0.6 },
                                               }}
                                             />
                                           )}
 
-                                          <Tooltip title={isZh ? "重命名会话（也可双击标题）" : "Rename session"}>
-                                            <IconButton
-                                              className="sess-action"
-                                              size="small"
-                                              sx={{ p: 0.15 }}
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                startRenaming(task);
+                                          {shortDate && (
+                                            <Typography
+                                              className={batchMode ? undefined : "sess-date"}
+                                              variant="caption"
+                                              color="text.disabled"
+                                              sx={{
+                                                fontSize: 10.5,
+                                                fontFamily: '"JetBrains Mono", monospace',
+                                                flexShrink: 0,
                                               }}
                                             >
-                                              <EditOutlinedIcon sx={{ fontSize: 13.5 }} />
-                                            </IconButton>
-                                          </Tooltip>
+                                              {shortDate}
+                                            </Typography>
+                                          )}
 
-                                          {tasks.length > 1 && (
-                                            <Tooltip title={isZh ? "删除会话" : "Delete session"}>
-                                              <IconButton
-                                                className="sess-action"
-                                                size="small"
-                                                sx={{ p: 0.15 }}
-                                                onClick={(e) => {
-                                                  e.stopPropagation();
-                                                  onDeleteTask(task.id);
-                                                }}
+                                          {!batchMode && (
+                                            <>
+                                              <Tooltip
+                                                title={
+                                                  isZh
+                                                    ? "重命名会话（也可双击标题）"
+                                                    : "Rename session"
+                                                }
                                               >
-                                                <DeleteOutlineRoundedIcon sx={{ fontSize: 14 }} />
-                                              </IconButton>
-                                            </Tooltip>
+                                                <IconButton
+                                                  className="sess-action"
+                                                  size="small"
+                                                  sx={{ p: 0.15 }}
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    startRenaming(task);
+                                                  }}
+                                                >
+                                                  <EditOutlinedIcon sx={{ fontSize: 13.5 }} />
+                                                </IconButton>
+                                              </Tooltip>
+
+                                              <Tooltip title={isZh ? "删除会话" : "Delete session"}>
+                                                <IconButton
+                                                  className="sess-action"
+                                                  size="small"
+                                                  sx={{ p: 0.15 }}
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    onDeleteTask(task.id);
+                                                  }}
+                                                >
+                                                  <DeleteOutlineRoundedIcon sx={{ fontSize: 14 }} />
+                                                </IconButton>
+                                              </Tooltip>
+                                            </>
                                           )}
                                         </>
                                       )}
@@ -546,7 +1002,7 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
           })}
         </Stack>
 
-        {/* Point 8: Show Fork Compare groups directly in the left sidebar when created */}
+        {/* Fork Compare groups */}
         {forkGroups.length > 0 && (
           <Box sx={{ mt: 1.5, pt: 1.25, borderTop: "1px solid", borderColor: "divider" }}>
             <Typography
@@ -591,7 +1047,7 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
         )}
       </Box>
 
-      {/* Point 2 & 5: Restored bottom pinned "Installed Harnesses" module with collapse downward toggle */}
+      {/* Bottom pinned "Installed Harnesses" module (default collapsed) */}
       <Divider sx={{ my: 1 }} />
       <Box sx={{ flexShrink: 0 }}>
         <Stack
@@ -670,6 +1126,7 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
             {visibleHarnesses.map((h) => {
               const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
               const activeModel = harnessModels[h.id] || h.defaultModel;
+              const quotaSnap = quotas?.[h.id];
               return (
                 <Tooltip
                   key={`bottom-${h.id}`}
@@ -730,6 +1187,35 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                           {activeModel}
                         </Typography>
                       )}
+                      {quotaSnap?.summary && (
+                        <Typography
+                          variant="caption"
+                          noWrap
+                          onClick={(e) => {
+                            if (onOpenQuotas) {
+                              e.stopPropagation();
+                              onOpenQuotas(e.currentTarget);
+                            }
+                          }}
+                          sx={{
+                            display: "block",
+                            fontSize: 10.5,
+                            color:
+                              quotaSnap.status === "ok"
+                                ? (quotaSnap.primaryPercent ?? 100) >= 50
+                                  ? "success.main"
+                                  : (quotaSnap.primaryPercent ?? 100) >= 20
+                                    ? "warning.main"
+                                    : "error.main"
+                                : "text.secondary",
+                            "&:hover": onOpenQuotas ? { textDecoration: "underline" } : undefined,
+                          }}
+                        >
+                          {quotaSnap.status === "ok"
+                            ? `${isZh ? "剩余" : "Left"} ${quotaSnap.summary}`
+                            : quotaSnap.summary}
+                        </Typography>
+                      )}
                     </Box>
                     <Avatar
                       sx={{
@@ -750,6 +1236,50 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
           </Stack>
         </Collapse>
       </Box>
+
+      {/* Safe Confirmation Dialog for Batch Clear / Folder Clear */}
+      <Dialog
+        open={Boolean(confirmClear)}
+        onClose={() => !deletingBatch && setConfirmClear(null)}
+        maxWidth="xs"
+        fullWidth
+        slotProps={{ paper: { sx: { borderRadius: "16px" } } }}
+      >
+        <DialogTitle component="div" sx={{ pb: 1 }}>
+          <Typography variant="subtitle1" fontWeight={700}>
+            {confirmClear?.title}
+          </Typography>
+        </DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary" lineHeight={1.65}>
+            {confirmClear?.description}
+          </Typography>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button
+            color="inherit"
+            disabled={deletingBatch}
+            onClick={() => setConfirmClear(null)}
+          >
+            {isZh ? "取消" : "Cancel"}
+          </Button>
+          <Button
+            color="error"
+            variant="contained"
+            disableElevation
+            disabled={deletingBatch}
+            onClick={() => void executeConfirmedClear()}
+          >
+            {deletingBatch
+              ? isZh
+                ? "清理中…"
+                : "Deleting…"
+              : isZh
+                ? "确认清理"
+                : "Confirm"}
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 });

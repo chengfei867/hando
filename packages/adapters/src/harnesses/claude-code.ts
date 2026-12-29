@@ -5,8 +5,15 @@ import type {
   HarnessDescriptor,
   HarnessLaunchPlan,
   HarnessLaunchRequest,
+  HarnessQuotaSnapshot,
+  HarnessUsageMetric,
 } from "@hando/protocol";
-import { BaseCliHarnessAdapter, dedupeModels, type DiscoveredModelsResult } from "../base.js";
+import {
+  BaseCliHarnessAdapter,
+  dedupeModels,
+  formatCompactTokens,
+  type DiscoveredModelsResult,
+} from "../base.js";
 
 export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
   readonly descriptor: HarnessDescriptor = {
@@ -113,6 +120,138 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
       models: dedupeModels([defaultModel, ...models]),
       defaultModel,
       source: sources.join(" · ") || undefined,
+    };
+  }
+
+  override async fetchQuota(): Promise<HarnessQuotaSnapshot> {
+    const checkedAt = new Date().toISOString();
+    const home = homedir();
+    const projectsDir = join(home, ".claude", "projects");
+
+    const nowMs = Date.now();
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const todayMs = startOfToday.getTime();
+    const sevenDaysMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+
+    const candidateFiles: Array<{ path: string; mtimeMs: number }> = [];
+    if (existsSync(projectsDir)) {
+      try {
+        for (const folder of readdirSync(projectsDir)) {
+          const dir = join(projectsDir, folder);
+          try {
+            if (!statSync(dir).isDirectory()) continue;
+            for (const f of readdirSync(dir)) {
+              if (!f.endsWith(".jsonl")) continue;
+              const full = join(dir, f);
+              const st = statSync(full);
+              if (st.mtimeMs >= sevenDaysMs && st.size <= 25 * 1024 * 1024) {
+                candidateFiles.push({ path: full, mtimeMs: st.mtimeMs });
+              }
+            }
+          } catch {
+            // skip unreadable dir
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    candidateFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    let todayTotal = 0;
+    let todayOutput = 0;
+    let todayCacheRead = 0;
+    let weekTotal = 0;
+    let weekTurns = 0;
+
+    for (const entry of candidateFiles.slice(0, 60)) {
+      let raw: string;
+      try {
+        raw = readFileSync(entry.path, "utf-8");
+      } catch {
+        continue;
+      }
+
+      // Deduplicate by message.id so streaming chunks aren't double-counted
+      const usageByMsgId = new Map<
+        string,
+        { tsMs: number; total: number; output: number; cacheRead: number }
+      >();
+      let anonIdx = 0;
+
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line || !line.includes('"usage"')) continue;
+        try {
+          const obj = JSON.parse(line) as {
+            timestamp?: string;
+            message?: {
+              id?: string;
+              usage?: {
+                input_tokens?: number;
+                output_tokens?: number;
+                cache_creation_input_tokens?: number;
+                cache_read_input_tokens?: number;
+              };
+            };
+          };
+          const u = obj.message?.usage;
+          if (!u) continue;
+          const tsMs = obj.timestamp ? Date.parse(obj.timestamp) : entry.mtimeMs;
+          if (!Number.isFinite(tsMs) || tsMs < sevenDaysMs) continue;
+
+          const input = Number(u.input_tokens ?? 0);
+          const output = Number(u.output_tokens ?? 0);
+          const cacheCreate = Number(u.cache_creation_input_tokens ?? 0);
+          const cacheRead = Number(u.cache_read_input_tokens ?? 0);
+          const total = input + output + cacheCreate + cacheRead;
+          if (total <= 0) continue;
+
+          const key = obj.message?.id || `anon_${anonIdx++}`;
+          usageByMsgId.set(key, { tsMs, total, output, cacheRead });
+        } catch {
+          // ignore malformed line
+        }
+      }
+
+      for (const rec of usageByMsgId.values()) {
+        weekTotal += rec.total;
+        weekTurns += 1;
+        if (rec.tsMs >= todayMs) {
+          todayTotal += rec.total;
+          todayOutput += rec.output;
+          todayCacheRead += rec.cacheRead;
+        }
+      }
+    }
+
+    const metrics: HarnessUsageMetric[] = [
+      {
+        label: "今日用量",
+        value: `${formatCompactTokens(todayTotal)} tok`,
+        sublabel:
+          todayTotal > 0
+            ? `输出 ${formatCompactTokens(todayOutput)} · 缓存 ${formatCompactTokens(todayCacheRead)}`
+            : "今日暂无调用",
+      },
+      {
+        label: "近 7 日",
+        value: `${formatCompactTokens(weekTotal)} tok`,
+        sublabel: `${weekTurns} 次模型回复`,
+      },
+    ];
+
+    return {
+      harnessId: "claude-code",
+      status: "usage_only",
+      summary: todayTotal > 0 ? `今日 ${formatCompactTokens(todayTotal)} tok` : "今日 0 tok",
+      planLabel: "本地用量统计",
+      buckets: [],
+      metrics,
+      source: "~/.claude/projects",
+      note: "Claude Code 本地 CLI 未开放剩余额度百分比接口，展示最近 7 天本地真实 Token 用量统计。",
+      checkedAt,
     };
   }
 

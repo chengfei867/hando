@@ -41,6 +41,13 @@ test("daemon supports health, persistence, handoff, fork-compare, and browser MC
     const mcpTools = (await mcpToolsRes.json()) as { tools: Array<{ name: string }> };
     assert.ok(mcpTools.tools.some((t) => t.name === "browser_navigate"));
 
+    const quotasRes = await fetch(`${baseUrl}/api/quotas?harnessId=codex`);
+    assert.equal(quotasRes.status, 200);
+    const quotasData = (await quotasRes.json()) as {
+      quotas: Record<string, { harnessId: string; status: string }>;
+    };
+    assert.equal(quotasData.quotas.codex?.harnessId, "codex");
+
     const modelRes = await fetch(`${baseUrl}/api/models`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },

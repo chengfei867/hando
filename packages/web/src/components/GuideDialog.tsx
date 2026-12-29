@@ -18,7 +18,7 @@ interface GuideDialogProps {
 const STEPS_ZH = [
   {
     title: "1. 统一纳管本机所有 Agent Harness（M1）",
-    desc: "左侧栏自动探测你电脑上的 Codex、Claude Code、Antigravity (agy/duagy)、DeepSeek Harness (dsh) 和 OpenCode。在中间输入框发送指令，可直接流式驱动 Claude Code / Codex；对交互式 TUI 工具（如 duagy、dsh），切到右侧「交互终端」一键拉起原生 PTY 终端。",
+    desc: "左侧栏自动探测你电脑上的 Codex CLI、Claude Code、Antigravity、DeepSeek Harness 和 OpenCode。在中间输入框发送指令即可直接流式驱动对话、粘贴图片、查看实时思考与 Steps 进度，也可一键展开右侧交互终端或共享浏览器。",
   },
   {
     title: "2. 独立 Git Worktree 隔离",
@@ -37,7 +37,7 @@ const STEPS_ZH = [
 const STEPS_EN = [
   {
     title: "1. Unified Multi-Harness Control (M1)",
-    desc: "Auto-detects Codex, Claude Code, Antigravity (agy/duagy), DeepSeek Harness (dsh), and OpenCode. Run structured streaming prompts directly in the center chat or launch full interactive TUIs in the right-side PTY terminal.",
+    desc: "Auto-detects Codex CLI, Claude Code, Antigravity, DeepSeek Harness, and OpenCode. Stream responses, paste images, track live thinking & steps directly in chat, or expand the right-side PTY terminal and shared browser.",
   },
   {
     title: "2. Isolated Git Worktrees",

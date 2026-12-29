@@ -5,9 +5,17 @@ import type {
   HarnessDescriptor,
   HarnessLaunchPlan,
   HarnessLaunchRequest,
+  HarnessQuotaBucket,
+  HarnessQuotaSnapshot,
   HarnessTransport,
+  HarnessUsageMetric,
 } from "@hando/protocol";
-import { BaseCliHarnessAdapter, dedupeModels, type DiscoveredModelsResult } from "../base.js";
+import {
+  BaseCliHarnessAdapter,
+  dedupeModels,
+  formatCompactTokens,
+  type DiscoveredModelsResult,
+} from "../base.js";
 
 function collectRecentJsonl(dir: string, limit = 20, depth = 0): string[] {
   if (depth > 4 || !existsSync(dir)) return [];
@@ -132,6 +140,198 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
       transports.push("stream-json", "pty");
     }
     return transports;
+  }
+
+  override async fetchQuota(): Promise<HarnessQuotaSnapshot> {
+    const checkedAt = new Date().toISOString();
+    const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+    const sessionsDir = join(codexHome, "sessions");
+    const files = collectRecentJsonl(sessionsDir, 60);
+
+    const nowMs = Date.now();
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const todayMs = startOfToday.getTime();
+    const sevenDaysMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+
+    let latestRateLimits: Record<string, unknown> | null = null;
+    let latestContextUsed = 0;
+    let latestContextWindow = 0;
+    let todayTotal = 0;
+    let todayOutput = 0;
+    let todayCached = 0;
+    let weekTotal = 0;
+    let weekSessions = 0;
+
+    for (const filePath of files) {
+      let mtimeMs = 0;
+      try {
+        const st = statSync(filePath);
+        mtimeMs = st.mtimeMs;
+        if (st.size > 35 * 1024 * 1024) continue;
+      } catch {
+        continue;
+      }
+      if (mtimeMs < sevenDaysMs && latestRateLimits) continue;
+
+      let raw: string;
+      try {
+        raw = readFileSync(filePath, "utf-8");
+      } catch {
+        continue;
+      }
+
+      const lines = raw.split(/\r?\n/);
+      // Find the last token_count event in this session (it holds cumulative session total + latest rate_limits)
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i];
+        if (!line || !line.includes('"token_count"')) continue;
+        try {
+          const obj = JSON.parse(line) as {
+            payload?: {
+              type?: string;
+              info?: {
+                total_token_usage?: {
+                  total_tokens?: number;
+                  output_tokens?: number;
+                  cached_input_tokens?: number;
+                };
+                last_token_usage?: { total_tokens?: number };
+                model_context_window?: number;
+              };
+              rate_limits?: Record<string, unknown>;
+            };
+          };
+          if (obj.payload?.type !== "token_count") continue;
+
+          if (!latestRateLimits && obj.payload.rate_limits) {
+            const rl = obj.payload.rate_limits;
+            if (rl.primary || rl.secondary || rl.credits) {
+              latestRateLimits = rl;
+            }
+          }
+
+          const total = Number(obj.payload.info?.total_token_usage?.total_tokens ?? 0);
+          const output = Number(obj.payload.info?.total_token_usage?.output_tokens ?? 0);
+          const cached = Number(obj.payload.info?.total_token_usage?.cached_input_tokens ?? 0);
+
+          if (!latestContextWindow && obj.payload.info?.model_context_window) {
+            latestContextWindow = Number(obj.payload.info.model_context_window);
+            latestContextUsed = Number(obj.payload.info.last_token_usage?.total_tokens ?? 0);
+          }
+
+          if (mtimeMs >= sevenDaysMs && total > 0) {
+            weekTotal += total;
+            weekSessions += 1;
+            if (mtimeMs >= todayMs) {
+              todayTotal += total;
+              todayOutput += output;
+              todayCached += cached;
+            }
+          }
+          break;
+        } catch {
+          // ignore malformed tail line
+        }
+      }
+    }
+
+    const buckets: HarnessQuotaBucket[] = [];
+    let planLabel: string | undefined;
+
+    if (latestRateLimits) {
+      if (typeof latestRateLimits.plan_type === "string" && latestRateLimits.plan_type.trim()) {
+        planLabel = latestRateLimits.plan_type.trim();
+      }
+      const parseWindow = (rawWin: unknown, id: string, defaultLabel: string) => {
+        if (!rawWin || typeof rawWin !== "object") return;
+        const w = rawWin as {
+          used_percent?: number;
+          resets_at?: number | string;
+          window_minutes?: number;
+        };
+        if (typeof w.used_percent !== "number" || !Number.isFinite(w.used_percent)) return;
+        const usedPercent = Math.max(0, Math.min(100, Math.round(w.used_percent)));
+        const remainingPercent = 100 - usedPercent;
+        let resetsAt: string | undefined;
+        if (typeof w.resets_at === "number" && w.resets_at > 0) {
+          resetsAt = new Date(w.resets_at * (w.resets_at < 1e12 ? 1000 : 1)).toISOString();
+        } else if (typeof w.resets_at === "string" && Number.isFinite(Date.parse(w.resets_at))) {
+          resetsAt = w.resets_at;
+        }
+        const label =
+          w.window_minutes === 300
+            ? "5 小时剩余"
+            : w.window_minutes === 10080
+              ? "每周剩余"
+              : defaultLabel;
+        buckets.push({
+          id,
+          group: "Codex",
+          label,
+          remainingPercent,
+          usedPercent,
+          resetsAt,
+        });
+      };
+
+      parseWindow(latestRateLimits.primary, "codex_primary", "主窗口剩余");
+      parseWindow(latestRateLimits.secondary, "codex_secondary", "周期剩余");
+    }
+
+    const metrics: HarnessUsageMetric[] = [
+      {
+        label: "今日用量",
+        value: `${formatCompactTokens(todayTotal)} tok`,
+        sublabel:
+          todayTotal > 0
+            ? `输出 ${formatCompactTokens(todayOutput)} · 缓存 ${formatCompactTokens(todayCached)}`
+            : "今日暂无调用",
+      },
+      {
+        label: "近 7 日",
+        value: `${formatCompactTokens(weekTotal)} tok`,
+        sublabel: `${weekSessions} 个活跃会话`,
+      },
+    ];
+    if (latestContextWindow > 0) {
+      const ctxPct = Math.min(100, Math.round((latestContextUsed / latestContextWindow) * 100));
+      metrics.push({
+        label: "最近上下文",
+        value: `${formatCompactTokens(latestContextUsed)} / ${formatCompactTokens(latestContextWindow)}`,
+        sublabel: `占比 ${ctxPct}%`,
+      });
+    }
+
+    if (buckets.length > 0) {
+      const primary = buckets[0];
+      const secondary = buckets[1];
+      return {
+        harnessId: "codex",
+        status: "ok",
+        summary: secondary
+          ? `5h ${primary.remainingPercent}% · 周 ${secondary.remainingPercent}%`
+          : `剩余 ${primary.remainingPercent}%`,
+        primaryPercent: primary.remainingPercent,
+        planLabel,
+        buckets,
+        metrics,
+        source: "~/.codex/sessions",
+        checkedAt,
+      };
+    }
+
+    return {
+      harnessId: "codex",
+      status: "usage_only",
+      summary: todayTotal > 0 ? `今日 ${formatCompactTokens(todayTotal)} tok` : "今日 0 tok",
+      planLabel: "API / 代理模式",
+      buckets: [],
+      metrics,
+      source: "~/.codex/sessions",
+      note: "当前 Codex 代理/API 账号未返回剩余百分比配额，展示本地真实 Token 用量统计。",
+      checkedAt,
+    };
   }
 
   async buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan> {

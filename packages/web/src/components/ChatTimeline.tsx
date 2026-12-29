@@ -61,11 +61,27 @@ export interface AssistantTurnGroup {
   id: string;
   harnessId: HarnessId;
   model?: string;
+  timestamp?: string;
   streaming: boolean;
   thinkingStreaming: boolean;
   traceEntries: TraceEntry[];
   latestPlanSteps?: PlanStepItem[];
-  replies: Array<{ id: string; content: string; streaming?: boolean }>;
+  replies: Array<{ id: string; content: string; timestamp?: string; streaming?: boolean }>;
+}
+
+function formatExactTimestamp(iso?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  if (d.getFullYear() !== now.getFullYear()) {
+    return `${d.getFullYear()}-${md} ${time}`;
+  }
+  return `${md} ${time}`;
 }
 
 export type TimelineRenderItem =
@@ -90,6 +106,7 @@ export function groupTimelineEvents(events: UnifiedEvent[]): TimelineRenderItem[
       kind: "assistant_turn",
       id: `turn_${evt.id}`,
       harnessId: evt.harnessId,
+      timestamp: evt.timestamp,
       streaming: false,
       thinkingStreaming: false,
       traceEntries: [],
@@ -107,6 +124,9 @@ export function groupTimelineEvents(events: UnifiedEvent[]): TimelineRenderItem[
       evt.type === "plan_steps"
     ) {
       const turn = ensureTurn(evt);
+      if (evt.timestamp) {
+        turn.timestamp = evt.timestamp;
+      }
 
       if (evt.type === "assistant_message") {
         if (evt.model) turn.model = evt.model;
@@ -125,6 +145,7 @@ export function groupTimelineEvents(events: UnifiedEvent[]): TimelineRenderItem[
           turn.replies.push({
             id: evt.id,
             content: evt.content,
+            timestamp: evt.timestamp,
             streaming: evt.streaming,
           });
         }
@@ -293,21 +314,23 @@ const CompactToolRow = memo(function CompactToolRow({
 
 const PlanStepsCard = memo(function PlanStepsCard({
   steps,
+  isActivelyWorking,
   isZh,
 }: {
   steps: PlanStepItem[];
+  isActivelyWorking: boolean;
   isZh: boolean;
 }) {
   const doneCount = steps.filter((s) => s.status === "done" || s.status === "skipped").length;
   const inProgressStep = steps.find((s) => s.status === "in_progress");
   const allDone = steps.length > 0 && doneCount === steps.length;
   const userToggledRef = useRef(false);
-  const [open, setOpen] = useState(!allDone);
+  const [open, setOpen] = useState(!allDone && isActivelyWorking);
 
   useEffect(() => {
     if (userToggledRef.current) return;
-    setOpen(!allDone);
-  }, [allDone]);
+    setOpen(!allDone && isActivelyWorking);
+  }, [allDone, isActivelyWorking]);
 
   return (
     <Paper
@@ -339,7 +362,7 @@ const PlanStepsCard = memo(function PlanStepsCard({
       >
         {allDone ? (
           <CheckCircleRoundedIcon sx={{ fontSize: 15, color: "success.main", flexShrink: 0 }} />
-        ) : inProgressStep ? (
+        ) : inProgressStep && isActivelyWorking ? (
           <CircularProgress size={12} thickness={5} sx={{ flexShrink: 0 }} />
         ) : (
           <ChecklistRoundedIcon sx={{ fontSize: 15, color: "text.secondary", flexShrink: 0 }} />
@@ -484,12 +507,10 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   );
   const hasTrace = turn.traceEntries.length > 0;
   const hasFinalReply = turn.replies.length > 0;
-  const hasInProgressSteps = Boolean(turn.latestPlanSteps?.some((s) => s.status === "in_progress"));
 
-  // Treat the latest turn as live/working if streaming, running, or mid-turn CLI sync (thinking/tools without final reply yet)
-  const isActivelyWorking =
-    turn.streaming ||
-    (isLatestTurn && (isTaskRunning || hasInProgressSteps || (!hasFinalReply && hasTrace)));
+  // Only show live "working" spinner when the task is ACTUALLY running (in Hando or fresh live external CLI sync)
+  // — never get stuck spinning forever on an interrupted or restarted turn!
+  const isActivelyWorking = isLatestTurn && (isTaskRunning || turn.streaming);
 
   const userToggledTraceRef = useRef(false);
   const [traceOpen, setTraceOpen] = useState(isActivelyWorking && !hasFinalReply);
@@ -498,22 +519,25 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
     if (userToggledTraceRef.current) return;
     if (isActivelyWorking && !hasFinalReply) {
       setTraceOpen(true);
-    } else if (hasFinalReply && !turn.thinkingStreaming && !isTaskRunning) {
+    } else if (!isActivelyWorking) {
       setTraceOpen(false);
     }
-  }, [isActivelyWorking, hasFinalReply, turn.thinkingStreaming, isTaskRunning]);
+  }, [isActivelyWorking, hasFinalReply]);
 
   const latestTool = toolEntries[toolEntries.length - 1];
+  const latestThinking = thinkingEntries[thinkingEntries.length - 1];
 
   const traceLabel = (() => {
     if (isActivelyWorking && !hasFinalReply) {
-      if (turn.thinkingStreaming) {
+      if (turn.thinkingStreaming || (thinkingEntries.length > 0 && toolEntries.length === 0)) {
         return isZh ? "正在深度思考…" : "Thinking…";
       }
       if (latestTool) {
+        const thinkPrefix =
+          thinkingEntries.length > 0 ? (isZh ? "思考中 · " : "Thinking · ") : "";
         return isZh
-          ? `正在执行 · ${latestTool.toolName}（已执行 ${toolEntries.length} 次工具调用）`
-          : `Working · ${latestTool.toolName} (${toolEntries.length} tool calls)`;
+          ? `${thinkPrefix}正在执行 ${latestTool.toolName}（已执行 ${toolEntries.length} 次工具调用）`
+          : `${thinkPrefix}Running ${latestTool.toolName} (${toolEntries.length} tool calls)`;
       }
       return isZh ? "正在思考与分析…" : "Thinking & analyzing…";
     }
@@ -568,6 +592,20 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
               }}
             />
           )}
+          {(() => {
+            const tsText = formatExactTimestamp(
+              turn.replies[turn.replies.length - 1]?.timestamp ?? turn.timestamp,
+            );
+            return tsText ? (
+              <Typography
+                variant="caption"
+                color="text.disabled"
+                sx={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 11 }}
+              >
+                {tsText}
+              </Typography>
+            ) : null;
+          })()}
           {isActivelyWorking && (
             <Stack direction="row" spacing={0.5} alignItems="center">
               <CircularProgress size={11} />
@@ -673,12 +711,35 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
                 </Stack>
               </Box>
             </Collapse>
+
+            {!traceOpen && isActivelyWorking && !hasFinalReply && latestThinking && (
+              <Typography
+                variant="caption"
+                color="text.secondary"
+                noWrap
+                sx={{
+                  display: "block",
+                  mt: 0.35,
+                  pl: 1.25,
+                  borderLeft: "2px solid",
+                  borderColor: "divider",
+                  fontSize: 11.5,
+                  opacity: 0.85,
+                }}
+              >
+                {latestThinking.text.replace(/\s+/g, " ").slice(0, 140)}
+              </Typography>
+            )}
           </Box>
         )}
 
         {/* Live Task Steps Checklist (update_steps / TodoWrite / update_plan) */}
         {turn.latestPlanSteps && turn.latestPlanSteps.length > 0 && (
-          <PlanStepsCard steps={turn.latestPlanSteps} isZh={isZh} />
+          <PlanStepsCard
+            steps={turn.latestPlanSteps}
+            isActivelyWorking={isActivelyWorking}
+            isZh={isZh}
+          />
         )}
 
         {/* Final Markdown Reply */}
@@ -764,9 +825,10 @@ const TimelineEventRow = memo(function TimelineEventRow({
     }
 
     const attachments = evt.attachments ?? [];
+    const userTsText = formatExactTimestamp(evt.timestamp);
 
     return (
-      <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
+      <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end" }}>
         <Paper
           elevation={0}
           sx={{
@@ -818,6 +880,20 @@ const TimelineEventRow = memo(function TimelineEventRow({
             </Typography>
           )}
         </Paper>
+        {userTsText && (
+          <Typography
+            variant="caption"
+            color="text.disabled"
+            sx={{
+              mt: 0.4,
+              pr: 0.5,
+              fontSize: 10.5,
+              fontFamily: '"JetBrains Mono", monospace',
+            }}
+          >
+            {userTsText}
+          </Typography>
+        )}
       </Box>
     );
   }

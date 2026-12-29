@@ -11,9 +11,9 @@ import { BaseCliHarnessAdapter, dedupeModels, type DiscoveredModelsResult } from
 export class DeepSeekHarnessAdapter extends BaseCliHarnessAdapter {
   readonly descriptor: HarnessDescriptor = {
     id: "dsh",
-    displayName: "DeepSeek Harness (dsh)",
+    displayName: "DeepSeek Harness",
     vendor: "DeepSeek",
-    description: "DeepSeek Harness (dsh) plugin-first agent runtime via local API or PTY.",
+    description: "DeepSeek Harness plugin-first agent runtime via local API or PTY.",
     binaries: ["dsh"],
     defaultTransport: "pty",
     supportedTransports: ["http-api", "pty"],

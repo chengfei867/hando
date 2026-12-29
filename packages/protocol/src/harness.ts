@@ -63,3 +63,31 @@ export interface HarnessLaunchRequest {
   sessionId?: string;
   images?: string[];
 }
+
+export interface HarnessQuotaBucket {
+  id: string;
+  group?: string;
+  label: string;
+  remainingPercent: number;
+  usedPercent?: number;
+  resetsAt?: string;
+}
+
+export interface HarnessUsageMetric {
+  label: string;
+  value: string;
+  sublabel?: string;
+}
+
+export interface HarnessQuotaSnapshot {
+  harnessId: HarnessId;
+  status: "ok" | "usage_only" | "unavailable" | "unsupported" | "error";
+  summary?: string;
+  primaryPercent?: number;
+  planLabel?: string;
+  buckets: HarnessQuotaBucket[];
+  metrics: HarnessUsageMetric[];
+  source?: string;
+  note?: string;
+  checkedAt: string;
+}

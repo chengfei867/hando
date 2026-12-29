@@ -73,32 +73,74 @@ function summarizeToolParams(value: unknown): string {
   return summarize(value, 240);
 }
 
-function readAgyStepThinkingFromDisk(conversationId: string, stepIndex: number): string | undefined {
-  if (!conversationId || !Number.isFinite(stepIndex)) return undefined;
+function findAgyTranscriptPath(conversationId: string): string | undefined {
+  if (!conversationId) return undefined;
   const home = homedir();
   const candidates = [
     join(home, ".duagy", "gemini", "antigravity-cli", "brain", conversationId, ".system_generated", "logs", "transcript.jsonl"),
     join(home, ".gemini", "antigravity", "brain", conversationId, ".system_generated", "logs", "transcript.jsonl"),
   ];
-  for (const filePath of candidates) {
-    if (!existsSync(filePath)) continue;
-    try {
-      const raw = readFileSync(filePath, "utf-8");
-      const lines = raw.trim().split(/\r?\n/);
-      // Scan from the tail because the just-completed step is near the end
-      for (let i = lines.length - 1; i >= Math.max(0, lines.length - 25); i--) {
-        const line = lines[i];
-        if (!line || !line.includes('"PLANNER_RESPONSE"')) continue;
-        const obj = JSON.parse(line) as { step_index?: unknown; thinking?: unknown };
-        if (obj.step_index === stepIndex && typeof obj.thinking === "string" && obj.thinking.trim()) {
-          return obj.thinking.trim();
+  return candidates.find((p) => existsSync(p));
+}
+
+function getAgyMaxStepIndex(conversationId: string): number {
+  const filePath = findAgyTranscriptPath(conversationId);
+  if (!filePath) return -1;
+  try {
+    const raw = readFileSync(filePath, "utf-8");
+    const lines = raw.trim().split(/\r?\n/);
+    for (let i = lines.length - 1; i >= Math.max(0, lines.length - 30); i--) {
+      const line = lines[i];
+      if (!line) continue;
+      try {
+        const obj = JSON.parse(line) as { step_index?: unknown };
+        if (typeof obj.step_index === "number" && Number.isFinite(obj.step_index)) {
+          return obj.step_index;
         }
+      } catch {
+        // ignore partial line
       }
-    } catch {
-      // ignore read races
     }
+  } catch {
+    // ignore read error
   }
-  return undefined;
+  return -1;
+}
+
+function readNewAgyThinkingsFromDisk(
+  conversationId: string,
+  afterStepIndex: number,
+  seenSteps: Set<number>,
+): Array<{ stepIndex: number; thinking: string }> {
+  const filePath = findAgyTranscriptPath(conversationId);
+  if (!filePath) return [];
+  const found: Array<{ stepIndex: number; thinking: string }> = [];
+  try {
+    const raw = readFileSync(filePath, "utf-8");
+    const lines = raw.trim().split(/\r?\n/);
+    for (let i = Math.max(0, lines.length - 40); i < lines.length; i++) {
+      const line = lines[i];
+      if (!line || !line.includes('"PLANNER_RESPONSE"')) continue;
+      try {
+        const obj = JSON.parse(line) as { step_index?: unknown; thinking?: unknown };
+        if (
+          typeof obj.step_index === "number" &&
+          obj.step_index > afterStepIndex &&
+          !seenSteps.has(obj.step_index) &&
+          typeof obj.thinking === "string" &&
+          obj.thinking.trim()
+        ) {
+          seenSteps.add(obj.step_index);
+          found.push({ stepIndex: obj.step_index, thinking: obj.thinking.trim() });
+        }
+      } catch {
+        // ignore partial line
+      }
+    }
+  } catch {
+    // ignore read races
+  }
+  return found;
 }
 
 function extractReasoningText(item: Record<string, unknown>): string {
@@ -394,6 +436,11 @@ export class HarnessRunner {
     let stdoutRemainder = "";
     let stderrBuffer = "";
 
+    const agyBaselineStepIndex =
+      harnessId === "agy" && existingSessionId ? getAgyMaxStepIndex(existingSessionId) : -1;
+    const emittedAgyThinkingSteps = new Set<number>();
+    let agyThinkingTimer: NodeJS.Timeout | undefined;
+
     const ensureAssistantMessage = (streaming = true) => {
       if (!assistantEventId) {
         assistantEventId = `evt_${randomUUID().slice(0, 8)}`;
@@ -425,6 +472,36 @@ export class HarnessRunner {
     // Immediately emit a live streaming assistant turn placeholder so the user gets
     // instant visual feedback ("正在思考 / 执行中…") at +0ms instead of silence!
     ensureAssistantMessage(true);
+
+    const pollAgyThinking = () => {
+      if (harnessId !== "agy" || !this.activeRuns.has(task.id)) return;
+      const cid = task.harnessSessions?.agy ?? existingSessionId ?? "";
+      if (!cid) return;
+      const newThinkings = readNewAgyThinkingsFromDisk(
+        cid,
+        agyBaselineStepIndex,
+        emittedAgyThinkingSteps,
+      );
+      for (const item of newThinkings) {
+        this.emitEvent(task.id, {
+          id: `evt_${randomUUID().slice(0, 8)}`,
+          taskId: task.id,
+          harnessId: "agy",
+          timestamp: new Date().toISOString(),
+          type: "assistant_message",
+          content: "",
+          thinking: item.thinking,
+          thinkingStreaming: false,
+          model: resolvedModel,
+          streaming: false,
+        });
+      }
+    };
+
+    if (harnessId === "agy") {
+      agyThinkingTimer = setInterval(pollAgyThinking, 650);
+      agyThinkingTimer.unref?.();
+    }
 
     const finishCurrentAssistantSegment = () => {
       if (assistantEventId) {
@@ -510,7 +587,11 @@ export class HarnessRunner {
           appendText,
           appendThinking,
           setModel,
-          onBeforeTool: finishCurrentAssistantSegment,
+          onBeforeTool: () => {
+            pollAgyThinking();
+            finishCurrentAssistantSegment();
+          },
+          onStepDone: pollAgyThinking,
           markPartialText: () => {
             usedPartialTextDeltas = true;
           },
@@ -548,7 +629,12 @@ export class HarnessRunner {
     });
 
     const finalize = (exitCode: number | null, errMessage?: string) => {
+      if (agyThinkingTimer) {
+        clearInterval(agyThinkingTimer);
+        agyThinkingTimer = undefined;
+      }
       if (!this.activeRuns.has(task.id)) return;
+      pollAgyThinking();
       this.activeRuns.delete(task.id);
 
       if (stdoutRemainder.trim() && plan.transport === "stream-json") {
@@ -861,6 +947,7 @@ export class HarnessRunner {
       appendThinking: (text: string, replace?: boolean) => void;
       setModel: (model?: string) => void;
       onBeforeTool: () => void;
+      onStepDone?: () => void;
       markPartialText: () => void;
       hasPartialText: () => boolean;
       stopThinking: () => void;
@@ -909,19 +996,9 @@ export class HarnessRunner {
       }
 
       // Antigravity stream-json omits thinking_delta on stdout, but writes the step's thinking
-      // to transcript.jsonl as soon as each agent_response step completes. Pull it live right now!
+      // to transcript.jsonl asynchronously. Trigger a poll now and let the 650ms poller catch async flushes!
       if (su.step_type === "agent_response" && su.state === "DONE") {
-        const cid =
-          typeof su.conversation_id === "string"
-            ? su.conversation_id
-            : task.harnessSessions?.agy ?? "";
-        const stepIndex = typeof su.step_index === "number" ? su.step_index : NaN;
-        if (cid && Number.isFinite(stepIndex)) {
-          const diskThinking = readAgyStepThinkingFromDisk(cid, stepIndex);
-          if (diskThinking) {
-            hooks.appendThinking(diskThinking, true);
-          }
-        }
+        hooks.onStepDone?.();
         hooks.stopThinking();
         return;
       }
@@ -1003,7 +1080,7 @@ export class HarnessRunner {
           timestamp: new Date().toISOString(),
           type: "system_notice",
           level: "error",
-          message: `Antigravity (agy) 执行出错：${res.error.trim()}`,
+          message: `Antigravity 执行出错：${res.error.trim()}`,
         });
       }
     }

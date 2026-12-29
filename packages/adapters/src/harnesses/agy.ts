@@ -1,11 +1,58 @@
+import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import type {
   HarnessDescriptor,
   HarnessLaunchPlan,
   HarnessLaunchRequest,
+  HarnessQuotaBucket,
+  HarnessQuotaSnapshot,
 } from "@hando/protocol";
+
+const execFileAsync = promisify(execFile);
+
+export function parseAgyUsageOutput(raw: string): HarnessQuotaBucket[] {
+  const buckets: HarnessQuotaBucket[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const cols = trimmed.split("\t").map((c) => c.trim());
+    if (cols.length < 3) continue;
+    const [group, rawLabel, pctCol, resetsCol] = cols;
+    const pctMatch = pctCol.match(/(\d+(?:\.\d+)?)\s*%/);
+    if (!pctMatch) continue;
+    const remainingPercent = Math.max(0, Math.min(100, Math.round(Number(pctMatch[1]))));
+    const lowerLabel = rawLabel.toLowerCase();
+    const label = lowerLabel.includes("five hour")
+      ? "5 小时剩余"
+      : lowerLabel.includes("weekly")
+        ? "每周剩余"
+        : lowerLabel.includes("daily")
+          ? "每日剩余"
+          : rawLabel;
+    const resetsAt =
+      resetsCol && Number.isFinite(Date.parse(resetsCol)) ? resetsCol : undefined;
+    buckets.push({
+      id: `${group.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_${lowerLabel.replace(/[^a-z0-9]+/g, "_")}`,
+      group,
+      label,
+      remainingPercent,
+      usedPercent: 100 - remainingPercent,
+      resetsAt,
+    });
+  }
+
+  // Sort so Five Hour appears before Weekly inside each group
+  return buckets.sort((a, b) => {
+    const ga = a.group ?? "";
+    const gb = b.group ?? "";
+    if (ga !== gb) return ga.localeCompare(gb);
+    const rank = (l: string) => (l.includes("5 小时") ? 0 : l.includes("每日") ? 1 : 2);
+    return rank(a.label) - rank(b.label);
+  });
+}
 import {
   BaseCliHarnessAdapter,
   dedupeModels,
@@ -16,7 +63,7 @@ import {
 export class AntigravityAdapter extends BaseCliHarnessAdapter {
   readonly descriptor: HarnessDescriptor = {
     id: "agy",
-    displayName: "Antigravity (agy)",
+    displayName: "Antigravity",
     vendor: "Google",
     description: "Antigravity CLI (agy / duagy) agent harness with local workspace and MCP workflows.",
     binaries: ["agy", "duagy"],
@@ -86,6 +133,77 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
       defaultModel,
       source: sources.join(" · ") || undefined,
     };
+  }
+
+  override async fetchQuota(): Promise<HarnessQuotaSnapshot> {
+    const checkedAt = new Date().toISOString();
+    const agyBin = await resolveBinary("agy");
+    const duagyBin = agyBin ? undefined : await resolveBinary("duagy");
+    const binPath = agyBin ?? duagyBin;
+    if (!binPath) {
+      return {
+        harnessId: "agy",
+        status: "unavailable",
+        buckets: [],
+        metrics: [],
+        note: "未检测到 agy / duagy 可执行文件",
+        checkedAt,
+      };
+    }
+
+    const args = agyBin ? ["usage"] : ["--", "usage"];
+    try {
+      const { stdout, stderr } = await execFileAsync(binPath, args, {
+        timeout: 12000,
+        env: { ...process.env, FORCE_COLOR: "0" },
+      });
+      const buckets = parseAgyUsageOutput(stdout || stderr || "");
+      if (buckets.length === 0) {
+        return {
+          harnessId: "agy",
+          status: "unavailable",
+          buckets: [],
+          metrics: [],
+          source: agyBin ? "agy usage" : "duagy -- usage",
+          note: "暂未获取到 Antigravity 额度信息（请确认已登录）",
+          checkedAt,
+        };
+      }
+
+      const geminiFiveHour = buckets.find(
+        (b) => (b.group ?? "").toLowerCase().includes("gemini") && b.label.includes("5 小时"),
+      );
+      const geminiWeekly = buckets.find(
+        (b) => (b.group ?? "").toLowerCase().includes("gemini") && b.label.includes("每周"),
+      );
+      const primary = geminiFiveHour ?? buckets[0];
+      const summaryParts: string[] = [];
+      if (geminiFiveHour) summaryParts.push(`5h ${geminiFiveHour.remainingPercent}%`);
+      if (geminiWeekly) summaryParts.push(`周 ${geminiWeekly.remainingPercent}%`);
+      const summary =
+        summaryParts.length > 0 ? summaryParts.join(" · ") : `剩余 ${primary.remainingPercent}%`;
+
+      return {
+        harnessId: "agy",
+        status: "ok",
+        summary,
+        primaryPercent: primary.remainingPercent,
+        buckets,
+        metrics: [],
+        source: agyBin ? "agy usage" : "duagy -- usage",
+        checkedAt,
+      };
+    } catch (err) {
+      return {
+        harnessId: "agy",
+        status: "error",
+        buckets: [],
+        metrics: [],
+        source: agyBin ? "agy usage" : "duagy -- usage",
+        note: err instanceof Error ? err.message.slice(0, 180) : "查询额度超时或失败",
+        checkedAt,
+      };
+    }
   }
 
   async buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan> {

@@ -1,4 +1,4 @@
-import type { HarnessId, HarnessModelConfig } from "./harness.js";
+import type { HarnessId, HarnessModelConfig, HarnessQuotaSnapshot } from "./harness.js";
 import type { QueuedPromptItem, TaskWorkspace, UnifiedEvent } from "./session.js";
 
 export type StageTab = "browser" | "terminal" | "diff";
@@ -30,6 +30,7 @@ export interface BrowserStageState {
 export type WsServerMessage =
   | { type: "task_updated"; task: TaskWorkspace }
   | { type: "models_updated"; harnessModels: HarnessModelConfig }
+  | { type: "quotas_updated"; quotas: Record<string, HarnessQuotaSnapshot> }
   | { type: "task_event"; taskId: string; event: UnifiedEvent }
   | {
       type: "task_events_synced";

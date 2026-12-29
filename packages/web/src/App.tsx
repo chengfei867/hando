@@ -49,6 +49,7 @@ import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import CloudDownloadOutlinedIcon from "@mui/icons-material/CloudDownloadOutlined";
 import SyncRoundedIcon from "@mui/icons-material/SyncRounded";
+import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
 import { motion } from "framer-motion";
 import type {
   BrowserStageState,
@@ -58,6 +59,7 @@ import type {
   HarnessDetectionResult,
   HarnessId,
   HarnessModelConfig,
+  HarnessQuotaSnapshot,
   QueuedPromptItem,
   StageTab,
   TaskWorkspace,
@@ -66,7 +68,7 @@ import type {
   WsServerMessage,
 } from "@hando/protocol";
 import { createHandoTheme, HARNESS_ACCENTS } from "./theme.js";
-import { AgentWorkspaceTree } from "./components/AgentWorkspaceTree.js";
+import { AgentWorkspaceTree, type EffectiveTaskStatus } from "./components/AgentWorkspaceTree.js";
 import { BrowserStagePane } from "./components/BrowserStagePane.js";
 import { ChatComposer, type ComposerMode, type DeliveryMode } from "./components/ChatComposer.js";
 import { ChatTimeline, groupTimelineEvents } from "./components/ChatTimeline.js";
@@ -77,6 +79,7 @@ import { HandoffDialog } from "./components/HandoffDialog.js";
 import { ImportSessionsDialog } from "./components/ImportSessionsDialog.js";
 import { ModelSettingsDialog } from "./components/ModelSettingsDialog.js";
 import { NewTaskDialog } from "./components/NewTaskDialog.js";
+import { QuotaPopover, getQuotaColor } from "./components/QuotaPopover.js";
 import { TerminalPane, type StageSizeMode } from "./components/TerminalPane.js";
 
 type PtyHandlers = {
@@ -87,6 +90,7 @@ type PtyHandlers = {
 
 const EASE_SILK: [number, number, number, number] = [0.22, 1, 0.36, 1];
 const LAST_SELECTED_TASK_KEY = "hando:lastSelectedTaskId";
+const UNREAD_COMPLETED_KEY = "hando:unreadCompletedTasks";
 
 function readSavedTaskId(): string {
   try {
@@ -108,6 +112,25 @@ function writeSavedTaskId(taskId: string): void {
   }
 }
 
+function readUnreadCompleted(): Record<string, boolean> {
+  try {
+    const raw = window.localStorage.getItem(UNREAD_COMPLETED_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, boolean>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeUnreadCompleted(map: Record<string, boolean>): void {
+  try {
+    window.localStorage.setItem(UNREAD_COMPLETED_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
 export function App() {
   const [locale, setLocale] = useState<HandoffLocale>("zh");
   const [themeMode, setThemeMode] = useState<PaletteMode>("light");
@@ -123,6 +146,16 @@ export function App() {
 
   const [harnesses, setHarnesses] = useState<HarnessDetectionResult[]>([]);
   const [harnessModels, setHarnessModels] = useState<HarnessModelConfig>({});
+  const [quotas, setQuotas] = useState<Record<string, HarnessQuotaSnapshot>>({});
+  const [refreshingQuotas, setRefreshingQuotas] = useState(false);
+  const [refreshingQuotaHarnessId, setRefreshingQuotaHarnessId] = useState<HarnessId | null>(null);
+  const [quotaAnchor, setQuotaAnchor] = useState<HTMLElement | null>(null);
+  const [statusTick, setStatusTick] = useState(0);
+  const [unreadCompleted, setUnreadCompleted] = useState<Record<string, boolean>>(() =>
+    readUnreadCompleted(),
+  );
+  const prevRunningIdsRef = useRef<Set<string>>(new Set());
+  const selectedTaskIdRef = useRef<string>("");
   const [tasks, setTasks] = useState<TaskWorkspace[]>([]);
   const [eventsByTask, setEventsByTask] = useState<Record<string, UnifiedEvent[]>>({});
   const [queuedByTask, setQueuedByTask] = useState<Record<string, QueuedPromptItem[]>>({});
@@ -305,9 +338,40 @@ export function App() {
     [loadGitSnapshot],
   );
 
+  const fetchQuotas = useCallback(async (refresh = false, harnessId?: HarnessId) => {
+    if (harnessId) {
+      setRefreshingQuotaHarnessId(harnessId);
+    } else {
+      setRefreshingQuotas(true);
+    }
+    try {
+      const params = new URLSearchParams();
+      if (refresh) params.set("refresh", "1");
+      if (harnessId) params.set("harnessId", harnessId);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      const res = await fetch(`/api/quotas${qs}`);
+      if (res.ok) {
+        const data = (await res.json()) as { quotas: Record<string, HarnessQuotaSnapshot> };
+        setQuotas(data.quotas ?? {});
+        if (refresh) {
+          setToast(isZhRef.current ? "已刷新最新剩余额度" : "Quotas refreshed");
+        }
+      }
+    } catch {
+      // ignore transient offline errors
+    } finally {
+      if (harnessId) {
+        setRefreshingQuotaHarnessId(null);
+      } else {
+        setRefreshingQuotas(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     void loadAll();
-  }, [loadAll]);
+    void fetchQuotas(false);
+  }, [loadAll, fetchQuotas]);
 
   useEffect(() => {
     if (stageOpen) {
@@ -316,10 +380,15 @@ export function App() {
   }, [stageOpen]);
 
   useEffect(() => {
+    selectedTaskIdRef.current = selectedTask?.id ?? "";
     if (selectedTask?.id) {
       writeSavedTaskId(selectedTask.id);
     }
   }, [selectedTask?.id]);
+
+  useEffect(() => {
+    writeUnreadCompleted(unreadCompleted);
+  }, [unreadCompleted]);
 
   useEffect(() => {
     if (selectedTask) {
@@ -376,6 +445,11 @@ export function App() {
 
         if (msg.type === "models_updated") {
           setHarnessModels(msg.harnessModels);
+          return;
+        }
+
+        if (msg.type === "quotas_updated") {
+          setQuotas(msg.quotas);
           return;
         }
 
@@ -538,6 +612,46 @@ export function App() {
 
   const handleSelectTask = useCallback((id: string) => {
     setSelectedTaskId(id);
+    // Clicking/opening a completed session clears its unread green dot immediately
+    setUnreadCompleted((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
+  const handleBatchDeleteTasks = useCallback(async (taskIds: string[]) => {
+    if (taskIds.length === 0) return;
+    const res = await fetch("/api/tasks/batch-delete", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ taskIds }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { deletedIds: string[] };
+      const deletedSet = new Set(data.deletedIds);
+      setTasks((prev) => {
+        const next = prev.filter((t) => !deletedSet.has(t.id));
+        setSelectedTaskId((curr) => (deletedSet.has(curr) ? (next[0]?.id ?? "") : curr));
+        return next;
+      });
+      setEventsByTask((prev) => {
+        const next = { ...prev };
+        for (const id of deletedSet) delete next[id];
+        return next;
+      });
+      setUnreadCompleted((prev) => {
+        const next = { ...prev };
+        for (const id of deletedSet) delete next[id];
+        return next;
+      });
+      setToast(
+        isZhRef.current
+          ? `已清理 ${data.deletedIds.length} 条会话`
+          : `Deleted ${data.deletedIds.length} sessions`,
+      );
+    }
   }, []);
 
   const handleRenameTask = useCallback(async (taskId: string, title: string) => {
@@ -827,7 +941,137 @@ export function App() {
     });
   }, []);
 
-  const isTaskRunning = selectedTask?.status === "running";
+  const handleOpenQuotas = useCallback((anchor: HTMLElement) => {
+    setQuotaAnchor(anchor);
+  }, []);
+
+  const latestTimestampByTask = useMemo<Record<string, string>>(() => {
+    const out: Record<string, string> = {};
+    for (const task of tasks) {
+      const evts = eventsByTask[task.id];
+      const lastEvt = evts && evts.length > 0 ? evts[evts.length - 1] : undefined;
+      out[task.id] = lastEvt?.timestamp || task.updatedAt || task.createdAt;
+    }
+    return out;
+  }, [tasks, eventsByTask]);
+
+  // Compute live running state per task first (spinner when genuinely running in Hando or fresh external CLI)
+  const runningTaskIds = useMemo<Set<string>>(() => {
+    void statusTick;
+    const now = Date.now();
+    const set = new Set<string>();
+    for (const task of tasks) {
+      if (task.status === "running") {
+        set.add(task.id);
+        continue;
+      }
+      if (task.status === "failed") continue;
+      const evts = eventsByTask[task.id] ?? [];
+      if (evts.length === 0) continue;
+
+      let lastUserIdx = -1;
+      for (let i = evts.length - 1; i >= 0; i--) {
+        if (evts[i].type === "user_message") {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      const tail = lastUserIdx >= 0 ? evts.slice(lastUserIdx + 1) : evts;
+      const lastTailEvt = tail[tail.length - 1];
+      const lastTailTs = lastTailEvt ? Date.parse(lastTailEvt.timestamp) : NaN;
+      const isFreshActivity = Number.isFinite(lastTailTs) && now - lastTailTs < 20_000;
+      const hasStreamingEvt = tail.some((e) => e.type === "assistant_message" && e.streaming);
+      const lastPlanEvt = [...tail].reverse().find((e) => e.type === "plan_steps");
+      const hasInProgressPlan =
+        lastPlanEvt?.type === "plan_steps" &&
+        lastPlanEvt.steps.some((s) => s.status === "in_progress");
+      const endsWithAssistantReply =
+        lastTailEvt?.type === "assistant_message" && lastTailEvt.content.trim().length > 0;
+
+      if (
+        hasStreamingEvt ||
+        (task.importedFrom &&
+          isFreshActivity &&
+          (hasInProgressPlan || (!endsWithAssistantReply && tail.length > 0)))
+      ) {
+        set.add(task.id);
+      }
+    }
+    return set;
+  }, [tasks, eventsByTask, statusTick]);
+
+  // Light up a green dot ONLY when a running session finishes (transitions running -> completed),
+  // and clear it immediately when the user clicks/opens that session!
+  useEffect(() => {
+    const prevRunning = prevRunningIdsRef.current;
+    const newlyFinished: string[] = [];
+    for (const id of prevRunning) {
+      if (!runningTaskIds.has(id)) {
+        const t = tasks.find((x) => x.id === id);
+        if (t && t.status !== "failed") {
+          // Show green dot if user isn't currently looking at this session (or tab was hidden)
+          if (id !== selectedTaskIdRef.current || document.hidden) {
+            newlyFinished.push(id);
+          }
+        }
+      }
+    }
+    prevRunningIdsRef.current = new Set(runningTaskIds);
+
+    if (newlyFinished.length > 0) {
+      setUnreadCompleted((prev) => {
+        const next = { ...prev };
+        for (const id of newlyFinished) next[id] = true;
+        return next;
+      });
+    }
+  }, [runningTaskIds, tasks]);
+
+  // Also clear green dot for the currently selected session when the user returns to the browser tab
+  useEffect(() => {
+    function onVisibilityChange() {
+      if (!document.hidden && selectedTaskIdRef.current) {
+        const currId = selectedTaskIdRef.current;
+        setUnreadCompleted((prev) => {
+          if (!prev[currId]) return prev;
+          const next = { ...prev };
+          delete next[currId];
+          return next;
+        });
+      }
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  const taskStatusMap = useMemo<Record<string, EffectiveTaskStatus>>(() => {
+    const map: Record<string, EffectiveTaskStatus> = {};
+    for (const task of tasks) {
+      if (runningTaskIds.has(task.id)) {
+        map[task.id] = "running";
+      } else if (task.status === "failed") {
+        map[task.id] = "failed";
+      } else if (unreadCompleted[task.id]) {
+        map[task.id] = "unread_completed";
+      } else {
+        map[task.id] = "idle";
+      }
+    }
+    return map;
+  }, [tasks, runningTaskIds, unreadCompleted]);
+
+  // Auto-recheck fresh external CLI running indicators after 21s so they settle cleanly if CLI pauses
+  useEffect(() => {
+    const hasFreshExternal = tasks.some(
+      (t) => t.status !== "running" && runningTaskIds.has(t.id),
+    );
+    if (!hasFreshExternal) return;
+    const timer = window.setTimeout(() => setStatusTick((v) => v + 1), 21_000);
+    return () => window.clearTimeout(timer);
+  }, [tasks, runningTaskIds]);
+
+  const isTaskRunning = selectedTask ? runningTaskIds.has(selectedTask.id) : false;
+  const activeQuota = selectedTask ? quotas[selectedTask.activeHarnessId] : undefined;
   const noteCount = (selectedTask?.decisions.length ?? 0) + (selectedTask?.deadEnds.length ?? 0);
   const activeAccent =
     HARNESS_ACCENTS[selectedTask?.activeHarnessId ?? "claude-code"] ?? HARNESS_ACCENTS.custom;
@@ -998,6 +1242,72 @@ export function App() {
                     }}
                   />
                 </Tooltip>
+
+                {(() => {
+                  const quotaColor =
+                    activeQuota?.status === "ok"
+                      ? getQuotaColor(activeQuota.primaryPercent)
+                      : "primary";
+                  const quotaLabel = activeQuota?.summary
+                    ? activeQuota.status === "ok"
+                      ? `${isZh ? "额度" : "Quota"} ${activeQuota.summary}`
+                      : activeQuota.summary
+                    : refreshingQuotas
+                      ? isZh
+                        ? "查询额度…"
+                        : "Quota…"
+                      : isZh
+                        ? "查看额度"
+                        : "Quotas";
+                  return (
+                    <Tooltip
+                      title={
+                        isZh
+                          ? "点击查看各 Agent 实时剩余额度与用量，并支持一键刷新"
+                          : "Click to inspect & refresh live quotas for all agents"
+                      }
+                    >
+                      <Chip
+                        size="small"
+                        clickable
+                        onClick={(e) => setQuotaAnchor(e.currentTarget)}
+                        icon={
+                          refreshingQuotas && !activeQuota ? (
+                            <CircularProgress size={11} sx={{ ml: "6px !important" }} />
+                          ) : activeQuota?.status === "ok" ? (
+                            <Box
+                              sx={{
+                                width: 7,
+                                height: 7,
+                                ml: "8px !important",
+                                borderRadius: "50%",
+                                bgcolor: `${quotaColor}.main`,
+                              }}
+                            />
+                          ) : (
+                            <SpeedRoundedIcon sx={{ fontSize: "14px !important" }} />
+                          )
+                        }
+                        label={quotaLabel}
+                        variant="outlined"
+                        sx={{
+                          bgcolor: "background.paper",
+                          borderColor:
+                            activeQuota?.status === "ok"
+                              ? `${quotaColor}.main`
+                              : "divider",
+                          color:
+                            activeQuota?.status === "ok"
+                              ? `${quotaColor}.main`
+                              : "text.secondary",
+                          height: 28,
+                          fontFamily: '"JetBrains Mono", monospace',
+                          fontSize: 11.5,
+                        }}
+                      />
+                    </Tooltip>
+                  );
+                })()}
 
                 {selectedTask.importedFrom && (() => {
                   const syncInfo = syncStateByTask[selectedTask.id];
@@ -1370,7 +1680,10 @@ export function App() {
                   <AgentWorkspaceTree
                     harnesses={harnesses}
                     harnessModels={harnessModels}
+                    quotas={quotas}
                     tasks={tasks}
+                    taskStatusMap={taskStatusMap}
+                    latestTimestampByTask={latestTimestampByTask}
                     forkGroups={forkGroups}
                     selectedTaskId={selectedTask?.id ?? ""}
                     scanningHarnesses={scanningHarnesses}
@@ -1378,9 +1691,11 @@ export function App() {
                     onSelectTask={handleSelectTask}
                     onRenameTask={handleRenameTask}
                     onDeleteTask={handleDeleteTask}
+                    onBatchDeleteTasks={handleBatchDeleteTasks}
                     onNewTaskForWorkspace={handleNewTaskForWorkspace}
                     onOpenForkGroup={handleOpenForkGroup}
                     onOpenModelSettings={handleOpenModelSettings}
+                    onOpenQuotas={handleOpenQuotas}
                     onRefreshHarnesses={handleRefreshHarnesses}
                     isZh={isZh}
                   />
@@ -2040,6 +2355,18 @@ export function App() {
           onRefreshModels={() => void loadAll(true)}
           onClose={() => setModelSettingsOpen(false)}
           onSave={handleSaveModels}
+          isZh={isZh}
+        />
+
+        <QuotaPopover
+          anchorEl={quotaAnchor}
+          onClose={() => setQuotaAnchor(null)}
+          harnesses={harnesses}
+          quotas={quotas}
+          refreshingAll={refreshingQuotas}
+          refreshingHarnessId={refreshingQuotaHarnessId}
+          onRefreshAll={() => void fetchQuotas(true)}
+          onRefreshOne={(id) => void fetchQuotas(true, id)}
           isZh={isZh}
         />
 
