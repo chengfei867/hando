@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Box,
   Button,
@@ -20,7 +20,19 @@ import BoltRoundedIcon from "@mui/icons-material/BoltRounded";
 import ScheduleSendRoundedIcon from "@mui/icons-material/ScheduleSendRounded";
 import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import ImageOutlinedIcon from "@mui/icons-material/ImageOutlined";
-import type { ChatAttachment, QueuedPromptItem } from "@hando/protocol";
+import type {
+  ChatAttachment,
+  PromptTemplate,
+  PromptTemplateCategory,
+  QueuedPromptItem,
+} from "@hando/protocol";
+import {
+  BUILTIN_PROMPT_TEMPLATES,
+  buildSlashMenuEntries,
+  CustomTemplateManagerDialog,
+  SlashTemplateMenu,
+  type SlashMenuEntry,
+} from "./SlashTemplateMenu.js";
 
 export type ComposerMode = "run" | "decision" | "deadEnd";
 export type DeliveryMode = "queue" | "interrupt";
@@ -37,6 +49,7 @@ interface ChatComposerProps {
   isTaskRunning: boolean;
   harnessLabel: string;
   queuedItems?: QueuedPromptItem[];
+  promptTemplates?: PromptTemplate[];
   isZh: boolean;
   onSubmit: (
     mode: ComposerMode,
@@ -48,6 +61,16 @@ interface ChatComposerProps {
   onRemoveQueued?: (queueId: string) => void | Promise<void>;
   onSendQueuedNow?: (queueId: string) => void | Promise<void>;
   onOpenTerminal: () => void;
+  onOpenHandoff?: () => void;
+  onOpenFork?: () => void;
+  onCreatePromptTemplate?: (input: {
+    slash: string;
+    title: string;
+    description?: string;
+    content: string;
+    category: PromptTemplateCategory;
+  }) => Promise<void>;
+  onDeletePromptTemplate?: (id: string) => Promise<void>;
   onNotify?: (message: string) => void;
 }
 
@@ -63,34 +86,64 @@ function readFileAsDataUrl(file: File): Promise<string> {
 }
 
 /**
- * Isolated composer component so typing keystrokes ONLY re-render this small
- * input box and NEVER re-render the chat timeline, Markdown trees, sidebar, or stage.
- * Supports:
- * - Per-session isolated drafts (text, mode, attachments, and in-flight image uploads)
- * - Cmd+V clipboard image paste, drag-and-drop, and file-picker image uploads
- * - Mid-run follow-up messages: Queue (auto-send after current turn) OR Immediate Interrupt/Steer
+ * Extract leading `/command` token when text starts with `/` on a single line
+ * and the caret (or entire string) is on that leading command token.
  */
+function detectSlashToken(
+  text: string,
+  caretPos: number | null | undefined,
+): { token: string; remainder: string } | null {
+  if (!text.startsWith("/") || text.includes("\n")) return null;
+  const firstSpace = text.indexOf(" ");
+  if (firstSpace === -1) {
+    return { token: text.slice(1), remainder: "" };
+  }
+  const pos = caretPos ?? text.length;
+  if (pos <= firstSpace) {
+    return {
+      token: text.slice(1, firstSpace),
+      remainder: text.slice(firstSpace + 1),
+    };
+  }
+  return null;
+}
+
 export const ChatComposer = memo(function ChatComposer({
   taskId,
   disabled,
   isTaskRunning,
   harnessLabel,
   queuedItems = EMPTY_QUEUED,
+  promptTemplates = BUILTIN_PROMPT_TEMPLATES,
   isZh,
   onSubmit,
   onStopRun,
   onRemoveQueued,
   onSendQueuedNow,
   onOpenTerminal,
+  onOpenHandoff,
+  onOpenFork,
+  onCreatePromptTemplate,
+  onDeletePromptTemplate,
   onNotify,
 }: ChatComposerProps) {
   const [mode, setMode] = useState<ComposerMode>("run");
   const [text, setText] = useState("");
+  const [caretPos, setCaretPos] = useState<number | null>(null);
   const [focused, setFocused] = useState(false);
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [uploadingByTask, setUploadingByTask] = useState<Record<string, number>>({});
   const [isDragOver, setIsDragOver] = useState(false);
+
+  // Slash prompt template menu & custom manager state
+  const [manualSlashOpen, setManualSlashOpen] = useState(false);
+  const [dismissedSlashText, setDismissedSlashText] = useState<string | null>(null);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [customManagerOpen, setCustomManagerOpen] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  const composerRootRef = useRef<HTMLDivElement | null>(null);
 
   const draftsByTaskRef = useRef<Map<string, ComposerDraft>>(new Map());
   const activeTaskIdRef = useRef<string>(taskId);
@@ -99,7 +152,7 @@ export const ChatComposer = memo(function ChatComposer({
   const liveDraftRef = useRef<ComposerDraft>({ text: "", mode: "run", attachments: [] });
   liveDraftRef.current = { text, mode, attachments };
 
-  // Isolate drafts per session: save outgoing session's unsent text/attachments and restore target's
+  // Isolate drafts per session
   useEffect(() => {
     const prevId = prevTaskIdRef.current;
     if (prevId === taskId) return;
@@ -118,7 +171,106 @@ export const ChatComposer = memo(function ChatComposer({
     setText(saved?.text ?? "");
     setMode(saved?.mode ?? "run");
     setAttachments(saved?.attachments ?? []);
+    setManualSlashOpen(false);
+    setDismissedSlashText(null);
   }, [taskId]);
+
+  const detectedSlash = useMemo(() => detectSlashToken(text, caretPos), [text, caretPos]);
+  const autoSlashOpen =
+    !disabled &&
+    focused &&
+    detectedSlash !== null &&
+    dismissedSlashText !== text;
+  const slashMenuOpen = !disabled && (manualSlashOpen || autoSlashOpen);
+  const slashFilterQuery = detectedSlash ? detectedSlash.token : "";
+
+  const slashEntries = useMemo(
+    () =>
+      slashMenuOpen
+        ? buildSlashMenuEntries(promptTemplates, slashFilterQuery, isZh)
+        : [],
+    [slashMenuOpen, promptTemplates, slashFilterQuery, isZh],
+  );
+
+  useEffect(() => {
+    setSlashActiveIdx(0);
+  }, [slashFilterQuery, slashMenuOpen]);
+
+  // Click outside closes manually toggled slash menu
+  useEffect(() => {
+    if (!manualSlashOpen) return;
+    function onDocMouseDown(e: MouseEvent) {
+      const root = composerRootRef.current;
+      if (root && e.target instanceof Node && !root.contains(e.target)) {
+        setManualSlashOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [manualSlashOpen]);
+
+  const focusInputAtEnd = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      try {
+        el.setSelectionRange(len, len);
+      } catch {
+        // ignore
+      }
+    });
+  }, []);
+
+  const handleApplySlashEntry = useCallback(
+    (entry: SlashMenuEntry) => {
+      const remainder = detectedSlash?.remainder.trim() ?? "";
+      setManualSlashOpen(false);
+      setDismissedSlashText(null);
+
+      if (entry.kind === "action") {
+        // Strip leading /command while preserving any trailing text (or non-slash text if opened via button)
+        const nextText = detectedSlash ? remainder : text;
+        if (entry.slash === "decision") {
+          setMode("decision");
+          setText(nextText);
+          focusInputAtEnd();
+          return;
+        }
+        if (entry.slash === "deadend") {
+          setMode("deadEnd");
+          setText(nextText);
+          focusInputAtEnd();
+          return;
+        }
+        if (detectedSlash) {
+          setText(remainder);
+        }
+        if (entry.slash === "handoff") {
+          onOpenHandoff?.();
+        } else if (entry.slash === "fork") {
+          onOpenFork?.();
+        } else if (entry.slash === "terminal") {
+          onOpenTerminal();
+        }
+        return;
+      }
+
+      // Prompt Template selected: fill composer & switch to "run" mode
+      setMode("run");
+      if (detectedSlash) {
+        const nextVal = remainder ? `${entry.content}\n${remainder}` : entry.content;
+        setText(nextVal);
+      } else {
+        const trimmedCurr = text.trim();
+        const nextVal = trimmedCurr ? `${trimmedCurr}\n\n${entry.content}` : entry.content;
+        setText(nextVal);
+      }
+      focusInputAtEnd();
+    },
+    [detectedSlash, text, focusInputAtEnd, onOpenHandoff, onOpenFork, onOpenTerminal],
+  );
 
   const uploadingCount = taskId ? (uploadingByTask[taskId] ?? 0) : 0;
 
@@ -161,7 +313,6 @@ export const ChatComposer = memo(function ChatComposer({
             continue;
           }
           const data = (await res.json()) as { attachment: ChatAttachment };
-          // Write attachment to the originating session's slot even if user switched sessions mid-upload
           if (activeTaskIdRef.current === targetTaskId) {
             setAttachments((prev) => [...prev, data.attachment]);
           } else {
@@ -238,6 +389,8 @@ export const ChatComposer = memo(function ChatComposer({
     if (taskId) {
       draftsByTaskRef.current.delete(taskId);
     }
+    setManualSlashOpen(false);
+    setDismissedSlashText(null);
     setText("");
     if (outgoingAttachments) setAttachments([]);
     void onSubmit(
@@ -280,7 +433,7 @@ export const ChatComposer = memo(function ChatComposer({
         }}
       />
 
-      {/* Pending Follow-Up Queue Tray (visible whenever messages are queued while running) */}
+      {/* Pending Follow-Up Queue Tray */}
       {queuedItems.length > 0 && (
         <Paper
           variant="outlined"
@@ -392,380 +545,510 @@ export const ChatComposer = memo(function ChatComposer({
         </Paper>
       )}
 
-      <Paper
-        component="form"
-        onSubmit={submitCurrent}
-        onPaste={handlePaste}
-        onDragOver={(e) => {
-          e.preventDefault();
-          if (!isDragOver) setIsDragOver(true);
-        }}
-        onDragLeave={() => setIsDragOver(false)}
-        onDrop={handleDrop}
-        elevation={0}
-        sx={{
-          containerType: "inline-size",
-          maxWidth: 800,
-          mx: "auto",
-          borderRadius: "18px",
-          p: 1.25,
-          pl: 1.75,
-          bgcolor: (t) =>
-            isDragOver
-              ? t.palette.mode === "dark"
-                ? "rgba(138,180,248,0.12)"
-                : "#EDF4FF"
-              : t.palette.mode === "dark"
-                ? "#20232A"
-                : "#F8FAFD",
-          border: isDragOver ? "1.5px dashed" : "1px solid",
-          borderColor: isDragOver || focused ? "primary.main" : "divider",
-          boxShadow: focused
-            ? (t) =>
-                t.palette.mode === "dark"
-                  ? "0 0 0 3px rgba(138,180,248,0.16)"
-                  : "0 0 0 3px rgba(26,115,232,0.12), 0 6px 20px rgba(15,23,42,0.06)"
-            : (t) =>
-                t.palette.mode === "dark"
-                  ? "0 4px 16px rgba(0,0,0,0.22)"
-                  : "0 2px 12px rgba(15,23,42,0.04)",
-          transition: "border-color 180ms ease, box-shadow 180ms ease, background-color 160ms ease",
-        }}
-      >
-        {(attachments.length > 0 || uploadingCount > 0) && (
-          <Stack
-            direction="row"
-            spacing={1}
-            flexWrap="wrap"
-            useFlexGap
-            sx={{ pb: 1, pt: 0.25 }}
-          >
-            {attachments.map((att) => (
-              <Box
-                key={att.id}
-                sx={{
-                  position: "relative",
-                  width: 62,
-                  height: 62,
-                  borderRadius: "10px",
-                  overflow: "hidden",
-                  border: "1px solid",
-                  borderColor: "divider",
-                  bgcolor: "background.paper",
-                  flexShrink: 0,
-                  "& .att-rm": { opacity: 0.85 },
-                  "&:hover .att-rm": { opacity: 1 },
-                }}
-              >
-                <Box
-                  component="img"
-                  src={att.url}
-                  alt={att.name}
-                  sx={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
-                />
-                <IconButton
-                  className="att-rm"
-                  size="small"
-                  onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
-                  sx={{
-                    position: "absolute",
-                    top: 3,
-                    right: 3,
-                    width: 18,
-                    height: 18,
-                    p: 0,
-                    bgcolor: "rgba(15,23,42,0.72)",
-                    color: "#fff",
-                    "&:hover": { bgcolor: "rgba(15,23,42,0.92)" },
-                  }}
-                >
-                  <CloseRoundedIcon sx={{ fontSize: 12 }} />
-                </IconButton>
-              </Box>
-            ))}
-            {uploadingCount > 0 && (
-              <Box
-                sx={{
-                  width: 62,
-                  height: 62,
-                  borderRadius: "10px",
-                  border: "1px dashed",
-                  borderColor: "divider",
-                  display: "grid",
-                  placeItems: "center",
-                  bgcolor: "action.hover",
-                }}
-              >
-                <CircularProgress size={18} />
-              </Box>
-            )}
-          </Stack>
-        )}
-
-        <InputBase
-          fullWidth
-          multiline
-          maxRows={6}
-          disabled={disabled}
-          value={text}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              if (isTaskRunning && mode === "run" && (e.metaKey || e.ctrlKey)) {
-                dispatchSubmission("interrupt");
-              } else {
-                dispatchSubmission(isTaskRunning && mode === "run" ? "queue" : undefined);
-              }
-            }
+      {/* Anchor wrapper so SlashTemplateMenu floats smoothly directly above the composer */}
+      <Box ref={composerRootRef} sx={{ maxWidth: 800, mx: "auto", position: "relative" }}>
+        <SlashTemplateMenu
+          open={slashMenuOpen}
+          entries={slashEntries}
+          activeIndex={Math.min(slashActiveIdx, Math.max(0, slashEntries.length - 1))}
+          isZh={isZh}
+          onHoverIndex={setSlashActiveIdx}
+          onSelectEntry={handleApplySlashEntry}
+          onOpenCustomManager={() => {
+            setManualSlashOpen(false);
+            setCustomManagerOpen(true);
           }}
-          placeholder={
-            mode === "decision"
-              ? isZh
-                ? "记录一条已确认的设计决策，交接时自动打包…"
-                : "Record a confirmed decision…"
-              : mode === "deadEnd"
-                ? isZh
-                  ? "记录一条已排除的踩坑路线，避免下一棒重复试错…"
-                  : "Record a dead end to avoid…"
-                : isTaskRunning
-                  ? isZh
-                    ? "Agent 运行中：Enter 加入待发送队列，⌘+Enter 立即打断并补充发送…"
-                    : "Agent running: Enter to queue, ⌘+Enter to interrupt & steer…"
-                  : isZh
-                    ? `给 ${harnessLabel} 发指令（支持粘贴/拖拽图片，Enter 发送，Shift+Enter 换行）…`
-                    : `Message ${harnessLabel} (paste or drop images, Enter to send)…`
+          onDeleteCustomTemplate={
+            onDeletePromptTemplate ? (id) => void onDeletePromptTemplate(id) : undefined
           }
-          sx={{ fontSize: 14, py: 0.75 }}
         />
 
-        {/* Non-wrapping flexible action row: mode pills scroll horizontally if ultra-narrow, send button stays pinned bottom-right */}
-        <Stack
-          direction="row"
-          alignItems="center"
-          justifyContent="space-between"
-          spacing={0.75}
-          sx={{ mt: 0.75, minWidth: 0 }}
+        <Paper
+          component="form"
+          onSubmit={submitCurrent}
+          onPaste={handlePaste}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!isDragOver) setIsDragOver(true);
+          }}
+          onDragLeave={() => setIsDragOver(false)}
+          onDrop={handleDrop}
+          elevation={0}
+          sx={{
+            borderRadius: "18px",
+            p: 1.25,
+            pl: 1.75,
+            bgcolor: (t) =>
+              isDragOver
+                ? t.palette.mode === "dark"
+                  ? "rgba(138,180,248,0.12)"
+                  : "#EDF4FF"
+                : t.palette.mode === "dark"
+                  ? "#20232A"
+                  : "#F8FAFD",
+            border: isDragOver ? "1.5px dashed" : "1px solid",
+            borderColor: isDragOver || focused ? "primary.main" : "divider",
+            boxShadow: focused
+              ? (t) =>
+                  t.palette.mode === "dark"
+                    ? "0 0 0 3px rgba(138,180,248,0.16)"
+                    : "0 0 0 3px rgba(26,115,232,0.12), 0 6px 20px rgba(15,23,42,0.06)"
+              : (t) =>
+                  t.palette.mode === "dark"
+                    ? "0 4px 16px rgba(0,0,0,0.22)"
+                    : "0 2px 12px rgba(15,23,42,0.04)",
+            transition: "border-color 180ms ease, box-shadow 180ms ease, background-color 160ms ease",
+          }}
         >
-          <Stack
-            direction="row"
-            spacing={0.35}
-            alignItems="center"
-            sx={{
-              minWidth: 0,
-              flex: 1,
-              overflowX: "auto",
-              scrollbarWidth: "none",
-              "&::-webkit-scrollbar": { display: "none" },
-            }}
-          >
-            <Tooltip title={isZh ? "上传图片（也可直接 Cmd+V 粘贴截图或拖拽）" : "Attach image (or paste / drop)"}>
-              <span>
-                <IconButton
-                  size="small"
-                  disabled={disabled}
-                  onClick={() => fileInputRef.current?.click()}
+          {(attachments.length > 0 || uploadingCount > 0) && (
+            <Stack
+              direction="row"
+              spacing={1}
+              flexWrap="wrap"
+              useFlexGap
+              sx={{ pb: 1, pt: 0.25 }}
+            >
+              {attachments.map((att) => (
+                <Box
+                  key={att.id}
                   sx={{
+                    position: "relative",
+                    width: 62,
+                    height: 62,
+                    borderRadius: "10px",
+                    overflow: "hidden",
+                    border: "1px solid",
+                    borderColor: "divider",
+                    bgcolor: "background.paper",
                     flexShrink: 0,
-                    color: attachments.length > 0 ? "primary.main" : "text.secondary",
-                    "&:hover": { color: "primary.main", bgcolor: "action.hover" },
+                    "& .att-rm": { opacity: 0.85 },
+                    "&:hover .att-rm": { opacity: 1 },
                   }}
                 >
-                  <AddPhotoAlternateOutlinedIcon sx={{ fontSize: 18 }} />
-                </IconButton>
-              </span>
-            </Tooltip>
-
-            {(
-              [
-                { id: "run", label: isZh ? "执行指令" : "Run" },
-                { id: "decision", label: isZh ? "+ 决策" : "+ Decision" },
-                { id: "deadEnd", label: isZh ? "+ 避坑" : "+ Dead End" },
-              ] as const
-            ).map((m) => {
-              const active = mode === m.id;
-              return (
-                <Button
-                  key={m.id}
-                  size="small"
-                  disabled={disabled}
-                  onClick={() => setMode(m.id)}
+                  <Box
+                    component="img"
+                    src={att.url}
+                    alt={att.name}
+                    sx={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                  />
+                  <IconButton
+                    className="att-rm"
+                    size="small"
+                    onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                    sx={{
+                      position: "absolute",
+                      top: 3,
+                      right: 3,
+                      width: 18,
+                      height: 18,
+                      p: 0,
+                      bgcolor: "rgba(15,23,42,0.72)",
+                      color: "#fff",
+                      "&:hover": { bgcolor: "rgba(15,23,42,0.92)" },
+                    }}
+                  >
+                    <CloseRoundedIcon sx={{ fontSize: 12 }} />
+                  </IconButton>
+                </Box>
+              ))}
+              {uploadingCount > 0 && (
+                <Box
                   sx={{
-                    minWidth: 0,
-                    px: 1.05,
-                    py: 0.3,
-                    fontSize: 12,
-                    whiteSpace: "nowrap",
-                    flexShrink: 0,
-                    borderRadius: "999px",
-                    color: active ? "primary.main" : "text.secondary",
-                    bgcolor: active
-                      ? (t) =>
-                          t.palette.mode === "dark" ? "rgba(138,180,248,0.16)" : "#E4EEFF"
-                      : "transparent",
-                    "&:hover": {
+                    width: 62,
+                    height: 62,
+                    borderRadius: "10px",
+                    border: "1px dashed",
+                    borderColor: "divider",
+                    display: "grid",
+                    placeItems: "center",
+                    bgcolor: "action.hover",
+                  }}
+                >
+                  <CircularProgress size={18} />
+                </Box>
+              )}
+            </Stack>
+          )}
+
+          <InputBase
+            inputRef={inputRef}
+            fullWidth
+            multiline
+            maxRows={6}
+            disabled={disabled}
+            value={text}
+            onFocus={(e) => {
+              setFocused(true);
+              setCaretPos(e.currentTarget.selectionStart);
+            }}
+            onBlur={() => setFocused(false)}
+            onClick={(e) => {
+              const target = e.target as HTMLTextAreaElement;
+              setCaretPos(target.selectionStart);
+            }}
+            onKeyUp={(e) => {
+              const target = e.target as HTMLTextAreaElement;
+              setCaretPos(target.selectionStart);
+            }}
+            onChange={(e) => {
+              const val = e.target.value;
+              setText(val);
+              setCaretPos(e.target.selectionStart);
+              if (dismissedSlashText && val !== dismissedSlashText) {
+                setDismissedSlashText(null);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+
+              if (slashMenuOpen) {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setManualSlashOpen(false);
+                  if (detectedSlash) {
+                    setDismissedSlashText(text);
+                  }
+                  return;
+                }
+                if (slashEntries.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSlashActiveIdx((prev) => (prev + 1) % slashEntries.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSlashActiveIdx((prev) => (prev - 1 + slashEntries.length) % slashEntries.length);
+                    return;
+                  }
+                  if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                    e.preventDefault();
+                    const picked =
+                      slashEntries[Math.min(slashActiveIdx, slashEntries.length - 1)];
+                    if (picked) {
+                      handleApplySlashEntry(picked);
+                    }
+                    return;
+                  }
+                }
+              }
+
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                if (isTaskRunning && mode === "run" && (e.metaKey || e.ctrlKey)) {
+                  dispatchSubmission("interrupt");
+                } else {
+                  dispatchSubmission(isTaskRunning && mode === "run" ? "queue" : undefined);
+                }
+              }
+            }}
+            placeholder={
+              mode === "decision"
+                ? isZh
+                  ? "记录一条已确认的设计决策，交接时自动打包…"
+                  : "Record a confirmed decision…"
+                : mode === "deadEnd"
+                  ? isZh
+                    ? "记录一条已排除的踩坑路线，避免下一棒重复试错…"
+                    : "Record a dead end to avoid…"
+                  : isTaskRunning
+                    ? isZh
+                      ? "Agent 运行中：输入 / 唤起模板，Enter 加入待发队列，⌘+Enter 立即打断发送…"
+                      : "Agent running: type / for templates, Enter to queue, ⌘+Enter to interrupt…"
+                    : isZh
+                      ? `给 ${harnessLabel} 发指令（输入 / 唤起快捷模板，支持粘贴图片，Enter 发送）…`
+                      : `Message ${harnessLabel} (type / for templates, paste images, Enter to send)…`
+            }
+            sx={{ fontSize: 14, py: 0.75 }}
+          />
+
+          {/* Non-wrapping flexible action row: mode pills scroll horizontally if ultra-narrow, send button stays pinned bottom-right */}
+          <Stack
+            direction="row"
+            alignItems="center"
+            justifyContent="space-between"
+            spacing={0.75}
+            sx={{ mt: 0.75, minWidth: 0 }}
+          >
+            <Stack
+              direction="row"
+              spacing={0.35}
+              alignItems="center"
+              sx={{
+                minWidth: 0,
+                flex: 1,
+                overflowX: "auto",
+                scrollbarWidth: "none",
+                "&::-webkit-scrollbar": { display: "none" },
+              }}
+            >
+              <Tooltip title={isZh ? "上传图片（也可直接 Cmd+V 粘贴截图或拖拽）" : "Attach image (or paste / drop)"}>
+                <span>
+                  <IconButton
+                    size="small"
+                    disabled={disabled}
+                    onClick={() => fileInputRef.current?.click()}
+                    sx={{
+                      flexShrink: 0,
+                      color: attachments.length > 0 ? "primary.main" : "text.secondary",
+                      "&:hover": { color: "primary.main", bgcolor: "action.hover" },
+                    }}
+                  >
+                    <AddPhotoAlternateOutlinedIcon sx={{ fontSize: 18 }} />
+                  </IconButton>
+                </span>
+              </Tooltip>
+
+              <Tooltip title={isZh ? "快捷指令模板 (输入 / 唤起)" : "Prompt Templates (type /)"}>
+                <span>
+                  <IconButton
+                    size="small"
+                    disabled={disabled}
+                    onClick={() => {
+                      setManualSlashOpen((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          setDismissedSlashText(null);
+                          inputRef.current?.focus();
+                        }
+                        return next;
+                      });
+                    }}
+                    sx={{
+                      width: 28,
+                      height: 28,
+                      flexShrink: 0,
+                      borderRadius: "8px",
+                      fontFamily: '"JetBrains Mono", monospace',
+                      fontWeight: 700,
+                      fontSize: 13.5,
+                      color: slashMenuOpen ? "primary.main" : "text.secondary",
+                      bgcolor: slashMenuOpen
+                        ? (t) =>
+                            t.palette.mode === "dark"
+                              ? "rgba(138,180,248,0.16)"
+                              : "rgba(26,115,232,0.10)"
+                        : "transparent",
+                      border: "1px solid",
+                      borderColor: slashMenuOpen ? "primary.main" : "divider",
+                      "&:hover": {
+                        color: "primary.main",
+                        borderColor: "primary.main",
+                        bgcolor: "action.hover",
+                      },
+                    }}
+                  >
+                    /
+                  </IconButton>
+                </span>
+              </Tooltip>
+
+              {(
+                [
+                  { id: "run", label: isZh ? "执行指令" : "Run" },
+                  { id: "decision", label: isZh ? "+ 决策" : "+ Decision" },
+                  { id: "deadEnd", label: isZh ? "+ 避坑" : "+ Dead End" },
+                ] as const
+              ).map((m) => {
+                const active = mode === m.id;
+                return (
+                  <Button
+                    key={m.id}
+                    size="small"
+                    disabled={disabled}
+                    onClick={() => setMode(m.id)}
+                    sx={{
+                      minWidth: 0,
+                      px: 1.05,
+                      py: 0.3,
+                      fontSize: 12,
+                      whiteSpace: "nowrap",
+                      flexShrink: 0,
+                      borderRadius: "999px",
+                      color: active ? "primary.main" : "text.secondary",
                       bgcolor: active
                         ? (t) =>
-                            t.palette.mode === "dark" ? "rgba(138,180,248,0.22)" : "#D6E6FF"
-                        : "action.hover",
-                    },
-                  }}
-                >
-                  {m.label}
-                </Button>
-              );
-            })}
-          </Stack>
+                            t.palette.mode === "dark" ? "rgba(138,180,248,0.16)" : "#E4EEFF"
+                        : "transparent",
+                      "&:hover": {
+                        bgcolor: active
+                          ? (t) =>
+                              t.palette.mode === "dark" ? "rgba(138,180,248,0.22)" : "#D6E6FF"
+                          : "action.hover",
+                      },
+                    }}
+                  >
+                    {m.label}
+                  </Button>
+                );
+              })}
+            </Stack>
 
-          <Stack
-            direction="row"
-            spacing={0.65}
-            alignItems="center"
-            sx={{ ml: "auto", flexShrink: 0 }}
-          >
-            <Tooltip title={isZh ? "展开右侧交互终端" : "Open interactive terminal"}>
-              <span>
-                <Button
-                  size="small"
-                  color="inherit"
-                  disabled={disabled}
-                  onClick={onOpenTerminal}
-                  sx={{
-                    minWidth: 0,
-                    fontSize: 12,
-                    color: "text.secondary",
-                    px: 0.9,
-                    gap: 0.6,
-                    whiteSpace: "nowrap",
-                    flexShrink: 0,
-                    "@container (max-width: 450px)": {
-                      px: 0.6,
-                      "& .hando-term-btn-label": { display: "none" },
-                    },
-                  }}
-                >
-                  <TerminalRoundedIcon sx={{ fontSize: 16 }} />
-                  <Box component="span" className="hando-term-btn-label">
+            <Stack
+              direction="row"
+              spacing={0.65}
+              alignItems="center"
+              sx={{ ml: "auto", flexShrink: 0 }}
+            >
+              <Tooltip title={isZh ? "展开右侧交互终端" : "Open interactive terminal"}>
+                <span>
+                  <Button
+                    size="small"
+                    color="inherit"
+                    disabled={disabled}
+                    startIcon={<TerminalRoundedIcon sx={{ fontSize: 15 }} />}
+                    onClick={onOpenTerminal}
+                    sx={{
+                      minWidth: 0,
+                      fontSize: 12,
+                      color: "text.secondary",
+                      px: 0.9,
+                      whiteSpace: "nowrap",
+                      flexShrink: 0,
+                    }}
+                  >
                     {isZh ? "展开终端" : "Terminal"}
-                  </Box>
-                </Button>
-              </span>
-            </Tooltip>
+                  </Button>
+                </span>
+              </Tooltip>
 
-            {isTaskRunning ? (
-              <>
-                {canSend && mode === "run" && (
-                  <>
-                    <Tooltip title={isZh ? "加入待发送队列，当前轮结束后自动执行 (Enter)" : "Queue after current turn (Enter)"}>
-                      <Button
-                        size="small"
-                        variant="outlined"
-                        startIcon={<ScheduleSendRoundedIcon sx={{ fontSize: "14px !important" }} />}
-                        onClick={() => dispatchSubmission("queue")}
-                        sx={{
-                          height: 32,
-                          px: 1.1,
-                          borderRadius: "999px",
-                          fontSize: 12,
-                          fontWeight: 600,
-                          whiteSpace: "nowrap",
-                          flexShrink: 0,
-                          borderColor: "divider",
-                          color: "text.primary",
-                          bgcolor: "background.paper",
-                          "&:hover": { borderColor: "primary.main", color: "primary.main" },
-                        }}
-                      >
-                        {isZh ? "加入待发" : "Queue"}
-                      </Button>
-                    </Tooltip>
-                    <Tooltip title={isZh ? "立即打断当前执行并发送此补充指令 (⌘+Enter)" : "Interrupt current run & send now (⌘+Enter)"}>
-                      <Button
-                        size="small"
-                        variant="contained"
-                        disableElevation
-                        startIcon={<BoltRoundedIcon sx={{ fontSize: "15px !important" }} />}
-                        onClick={() => dispatchSubmission("interrupt")}
-                        sx={{
-                          height: 32,
-                          px: 1.2,
-                          borderRadius: "999px",
-                          fontSize: 12,
-                          fontWeight: 600,
-                          whiteSpace: "nowrap",
-                          flexShrink: 0,
-                        }}
-                      >
-                        {isZh ? "立即发送" : "Send now"}
-                      </Button>
-                    </Tooltip>
-                  </>
-                )}
+              {isTaskRunning ? (
+                <>
+                  {canSend && mode === "run" && (
+                    <>
+                      <Tooltip title={isZh ? "加入待发送队列，当前轮结束后自动执行 (Enter)" : "Queue after current turn (Enter)"}>
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          startIcon={<ScheduleSendRoundedIcon sx={{ fontSize: "14px !important" }} />}
+                          onClick={() => dispatchSubmission("queue")}
+                          sx={{
+                            height: 32,
+                            px: 1.1,
+                            borderRadius: "999px",
+                            fontSize: 12,
+                            fontWeight: 600,
+                            whiteSpace: "nowrap",
+                            flexShrink: 0,
+                            borderColor: "divider",
+                            color: "text.primary",
+                            bgcolor: "background.paper",
+                            "&:hover": { borderColor: "primary.main", color: "primary.main" },
+                          }}
+                        >
+                          {isZh ? "加入待发" : "Queue"}
+                        </Button>
+                      </Tooltip>
+                      <Tooltip title={isZh ? "立即打断当前执行并发送此补充指令 (⌘+Enter)" : "Interrupt current run & send now (⌘+Enter)"}>
+                        <Button
+                          size="small"
+                          variant="contained"
+                          disableElevation
+                          startIcon={<BoltRoundedIcon sx={{ fontSize: "15px !important" }} />}
+                          onClick={() => dispatchSubmission("interrupt")}
+                          sx={{
+                            height: 32,
+                            px: 1.2,
+                            borderRadius: "999px",
+                            fontSize: 12,
+                            fontWeight: 600,
+                            whiteSpace: "nowrap",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {isZh ? "立即发送" : "Send now"}
+                        </Button>
+                      </Tooltip>
+                    </>
+                  )}
 
-                {canSend && mode !== "run" && (
-                  <IconButton
-                    type="submit"
-                    size="small"
-                    sx={{
-                      width: 34,
-                      height: 34,
-                      flexShrink: 0,
-                      borderRadius: "50%",
-                      bgcolor: "primary.main",
-                      color: "primary.contrastText",
-                      "&:hover": { bgcolor: "primary.dark" },
-                    }}
-                  >
-                    <ArrowUpwardRoundedIcon fontSize="small" />
-                  </IconButton>
-                )}
+                  {canSend && mode !== "run" && (
+                    <IconButton
+                      type="submit"
+                      size="small"
+                      sx={{
+                        width: 34,
+                        height: 34,
+                        flexShrink: 0,
+                        borderRadius: "50%",
+                        bgcolor: "primary.main",
+                        color: "primary.contrastText",
+                        "&:hover": { bgcolor: "primary.dark" },
+                      }}
+                    >
+                      <ArrowUpwardRoundedIcon fontSize="small" />
+                    </IconButton>
+                  )}
 
-                <Tooltip title={isZh ? "停止当前执行" : "Stop current run"}>
-                  <IconButton
-                    size="small"
-                    color="error"
-                    onClick={() => void onStopRun()}
-                    sx={{
-                      width: 34,
-                      height: 34,
-                      flexShrink: 0,
-                      bgcolor: "rgba(217,48,37,0.12)",
-                      "&:hover": { bgcolor: "rgba(217,48,37,0.2)" },
-                    }}
-                  >
-                    <StopRoundedIcon fontSize="small" />
-                  </IconButton>
-                </Tooltip>
-              </>
-            ) : (
-              <IconButton
-                type="submit"
-                size="small"
-                disabled={!canSend}
-                sx={{
-                  width: 34,
-                  height: 34,
-                  flexShrink: 0,
-                  borderRadius: "50%",
-                  bgcolor: canSend ? "primary.main" : "action.disabledBackground",
-                  color: canSend ? "primary.contrastText" : "text.disabled",
-                  transition: "background-color 150ms ease, transform 120ms ease",
-                  "&:hover": {
-                    bgcolor: canSend ? "primary.dark" : "action.disabledBackground",
-                  },
-                  "&:active": {
-                    transform: canSend ? "scale(0.92)" : "none",
-                  },
-                }}
-              >
-                <ArrowUpwardRoundedIcon fontSize="small" />
-              </IconButton>
-            )}
+                  <Tooltip title={isZh ? "停止当前执行" : "Stop current run"}>
+                    <IconButton
+                      size="small"
+                      color="error"
+                      onClick={() => void onStopRun()}
+                      sx={{
+                        width: 34,
+                        height: 34,
+                        flexShrink: 0,
+                        bgcolor: "rgba(217,48,37,0.12)",
+                        "&:hover": { bgcolor: "rgba(217,48,37,0.2)" },
+                      }}
+                    >
+                      <StopRoundedIcon fontSize="small" />
+                    </IconButton>
+                  </Tooltip>
+                </>
+              ) : (
+                <IconButton
+                  type="submit"
+                  size="small"
+                  disabled={!canSend}
+                  sx={{
+                    width: 34,
+                    height: 34,
+                    flexShrink: 0,
+                    borderRadius: "50%",
+                    bgcolor: canSend ? "primary.main" : "action.disabledBackground",
+                    color: canSend ? "primary.contrastText" : "text.disabled",
+                    transition: "background-color 150ms ease, transform 120ms ease",
+                    "&:hover": {
+                      bgcolor: canSend ? "primary.dark" : "action.disabledBackground",
+                    },
+                    "&:active": {
+                      transform: canSend ? "scale(0.92)" : "none",
+                    },
+                  }}
+                >
+                  <ArrowUpwardRoundedIcon fontSize="small" />
+                </IconButton>
+              )}
+            </Stack>
           </Stack>
-        </Stack>
-      </Paper>
+        </Paper>
+      </Box>
+
+      <CustomTemplateManagerDialog
+        open={customManagerOpen}
+        onClose={() => setCustomManagerOpen(false)}
+        templates={promptTemplates}
+        currentDraftText={text}
+        isZh={isZh}
+        onCreateTemplate={async (input) => {
+          if (onCreatePromptTemplate) {
+            await onCreatePromptTemplate(input);
+          }
+        }}
+        onDeleteTemplate={async (id) => {
+          if (onDeletePromptTemplate) {
+            await onDeletePromptTemplate(id);
+          }
+        }}
+        onInsertTemplateContent={(content) => {
+          setMode("run");
+          setText(content);
+          focusInputAtEnd();
+        }}
+      />
     </Box>
   );
 });

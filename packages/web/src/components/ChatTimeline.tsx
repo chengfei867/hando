@@ -599,16 +599,7 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   })();
 
   return (
-    <Stack
-      direction="row"
-      spacing={1.5}
-      alignItems="flex-start"
-      sx={
-        !isLatestTurn
-          ? { contentVisibility: "auto", containIntrinsicSize: "0 160px" }
-          : undefined
-      }
-    >
+    <Stack direction="row" spacing={1.5} alignItems="flex-start">
       <Avatar
         sx={{
           width: 28,
@@ -1119,11 +1110,15 @@ const TimelineEventRow = memo(function TimelineEventRow({
   return null;
 });
 
+const EMPTY_MATCH_SET: ReadonlySet<number> = new Set<number>();
+
 interface ChatTimelineProps {
   items: TimelineRenderItem[];
   isTaskRunning: boolean;
   selectedTaskId: string;
   harnessModels: HarnessModelConfig;
+  matchedIdxSet?: ReadonlySet<number>;
+  activeMatchIdx?: number;
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
   onSelectTask: (taskId: string) => void;
@@ -1135,45 +1130,98 @@ export const ChatTimeline = memo(function ChatTimeline({
   isTaskRunning,
   selectedTaskId,
   harnessModels,
+  matchedIdxSet = EMPTY_MATCH_SET,
+  activeMatchIdx = -1,
   getHarnessLabel,
   onCopy,
   onSelectTask,
   isZh,
 }: ChatTimelineProps) {
   const [previewAttachment, setPreviewAttachment] = useState<ChatAttachment | null>(null);
+  const searchActive = matchedIdxSet.size > 0;
 
   return (
     <>
       <Stack spacing={2.5} sx={{ maxWidth: 800, width: "100%", mx: "auto" }}>
         {items.map((item, idx) => {
-          const isLatest = idx === items.length - 1;
-          if (item.kind === "assistant_turn") {
-            return (
-              <AssistantTurnRow
-                key={item.id}
-                turn={item}
-                isLatestTurn={isLatest}
-                isTaskRunning={isLatest ? isTaskRunning : false}
-                fallbackModel={harnessModels[item.harnessId]}
-                getHarnessLabel={getHarnessLabel}
-                onCopy={onCopy}
-                isZh={isZh}
-              />
-            );
+          if (
+            item.kind === "event" &&
+            item.event.type === "system_notice" &&
+            item.event.id === "evt_welcome_1"
+          ) {
+            return null;
           }
 
+          const isLatest = idx === items.length - 1;
+          const isActiveMatch = idx === activeMatchIdx;
+          const isPassiveMatch = !isActiveMatch && matchedIdxSet.has(idx);
+          const itemKey = item.kind === "assistant_turn" ? item.id : item.event.id;
+
           return (
-            <TimelineEventRow
-              key={item.event.id}
-              evt={item.event}
-              isLatest={isLatest}
-              selectedTaskId={selectedTaskId}
-              getHarnessLabel={getHarnessLabel}
-              onCopy={onCopy}
-              onSelectTask={onSelectTask}
-              onPreviewImage={setPreviewAttachment}
-              isZh={isZh}
-            />
+            <Box
+              key={itemKey}
+              data-timeline-idx={idx}
+              sx={{
+                borderRadius: "16px",
+                px: 1,
+                py: 0.5,
+                mx: -1,
+                transition: "box-shadow 180ms ease, background-color 180ms ease",
+                ...(!isLatest && !searchActive
+                  ? {
+                      contentVisibility: "auto",
+                      containIntrinsicSize:
+                        item.kind === "assistant_turn" ? "0 160px" : "0 88px",
+                    }
+                  : undefined),
+                ...(isActiveMatch
+                  ? {
+                      bgcolor: (t) =>
+                        t.palette.mode === "dark"
+                          ? "rgba(138, 180, 248, 0.08)"
+                          : "rgba(26, 115, 232, 0.05)",
+                      boxShadow: (t) =>
+                        t.palette.mode === "dark"
+                          ? "0 0 0 2px #8AB4F8, 0 8px 28px rgba(138, 180, 248, 0.20)"
+                          : "0 0 0 2px #1A73E8, 0 6px 22px rgba(26, 115, 232, 0.15)",
+                    }
+                  : isPassiveMatch
+                    ? {
+                        bgcolor: (t) =>
+                          t.palette.mode === "dark"
+                            ? "rgba(138, 180, 248, 0.035)"
+                            : "rgba(26, 115, 232, 0.025)",
+                        boxShadow: (t) =>
+                          t.palette.mode === "dark"
+                            ? "0 0 0 1px rgba(138, 180, 248, 0.34)"
+                            : "0 0 0 1px rgba(26, 115, 232, 0.28)",
+                      }
+                    : undefined),
+              }}
+            >
+              {item.kind === "assistant_turn" ? (
+                <AssistantTurnRow
+                  turn={item}
+                  isLatestTurn={isLatest}
+                  isTaskRunning={isLatest ? isTaskRunning : false}
+                  fallbackModel={harnessModels[item.harnessId]}
+                  getHarnessLabel={getHarnessLabel}
+                  onCopy={onCopy}
+                  isZh={isZh}
+                />
+              ) : (
+                <TimelineEventRow
+                  evt={item.event}
+                  isLatest={true}
+                  selectedTaskId={selectedTaskId}
+                  getHarnessLabel={getHarnessLabel}
+                  onCopy={onCopy}
+                  onSelectTask={onSelectTask}
+                  onPreviewImage={setPreviewAttachment}
+                  isZh={isZh}
+                />
+              )}
+            </Box>
           );
         })}
       </Stack>

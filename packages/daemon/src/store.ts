@@ -15,9 +15,12 @@ import type {
   ForkCompareGroup,
   HarnessId,
   HarnessModelConfig,
+  PromptTemplate,
+  PromptTemplateCategory,
   TaskWorkspace,
   UnifiedEvent,
 } from "@hando/protocol";
+import { PromptTemplateStore } from "./prompt-templates.js";
 
 const IMAGE_MIME_TO_EXT: Record<string, string> = {
   "image/png": ".png",
@@ -50,6 +53,7 @@ export interface PersistedState {
 export class StateStore {
   readonly dataDir: string;
   readonly stateFile: string;
+  readonly promptTemplatesFile: string;
   readonly handoffsDir: string;
   readonly attachmentsDir: string;
   readonly worktreesDir: string;
@@ -57,11 +61,13 @@ export class StateStore {
   readonly mcpConfigFile: string;
 
   private state: PersistedState;
+  private readonly promptTemplateStore: PromptTemplateStore;
   private persistTimer?: NodeJS.Timeout;
 
   constructor(workspaceRoot: string, customDataDir?: string) {
     this.dataDir = customDataDir ?? join(workspaceRoot, ".hando");
     this.stateFile = join(this.dataDir, "state.json");
+    this.promptTemplatesFile = join(this.dataDir, "prompt-templates.json");
     this.handoffsDir = join(this.dataDir, "handoffs");
     this.attachmentsDir = join(this.dataDir, "attachments");
     this.worktreesDir = join(this.dataDir, "worktrees");
@@ -73,6 +79,7 @@ export class StateStore {
     mkdirSync(this.attachmentsDir, { recursive: true });
 
     this.state = this.load(workspaceRoot);
+    this.promptTemplateStore = new PromptTemplateStore(this.promptTemplatesFile);
   }
 
   private load(workspaceRoot: string): PersistedState {
@@ -457,6 +464,55 @@ export class StateStore {
 
   getForkGroups(): ForkCompareGroup[] {
     return this.state.forkGroups;
+  }
+
+  getForkGroup(groupId: string): ForkCompareGroup | undefined {
+    return this.state.forkGroups.find((g) => g.id === groupId);
+  }
+
+  setForkGroupWinner(groupId: string, winnerTaskId: string): ForkCompareGroup | undefined {
+    const group = this.state.forkGroups.find((g) => g.id === groupId);
+    if (!group) return undefined;
+    group.winnerTaskId = winnerTaskId;
+    this.scheduleSave();
+    return group;
+  }
+
+  getPromptTemplates(): PromptTemplate[] {
+    return this.promptTemplateStore.list();
+  }
+
+  createPromptTemplate(input: {
+    slash?: string;
+    title?: string;
+    titleEn?: string;
+    description?: string;
+    descriptionEn?: string;
+    content?: string;
+    contentEn?: string;
+    category?: PromptTemplateCategory;
+  }): { template: PromptTemplate; templates: PromptTemplate[] } {
+    return this.promptTemplateStore.create(input);
+  }
+
+  updatePromptTemplate(
+    id: string,
+    patch: {
+      slash?: string;
+      title?: string;
+      titleEn?: string;
+      description?: string;
+      descriptionEn?: string;
+      content?: string;
+      contentEn?: string;
+      category?: PromptTemplateCategory;
+    },
+  ): { template: PromptTemplate; templates: PromptTemplate[] } {
+    return this.promptTemplateStore.update(id, patch);
+  }
+
+  deletePromptTemplate(id: string): { templates: PromptTemplate[] } {
+    return this.promptTemplateStore.delete(id);
   }
 
   saveHandoffMarkdown(packetId: string, markdown: string): string {

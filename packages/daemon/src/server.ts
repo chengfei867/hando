@@ -1,6 +1,14 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  createReadStream,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createDefaultHarnessRegistry, type HarnessRegistry } from "@hando/adapters";
@@ -16,6 +24,7 @@ import type {
   HarnessModelConfig,
   HarnessQuotaSnapshot,
   HarnessTransport,
+  PromptTemplateCategory,
   TaskWorkspace,
   UnifiedEvent,
   WsClientMessage,
@@ -23,6 +32,7 @@ import type {
 } from "@hando/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 import { BROWSER_MCP_TOOLS, BrowserManager } from "./browser-manager.js";
+import { inspectGitFileDiff, isTrustedWorkspacePath } from "./git-service.js";
 import {
   buildHandoffPacket,
   exportCleanedSessionHistory,
@@ -42,12 +52,32 @@ export interface DaemonOptions {
   port?: number;
   workspaceRoot?: string;
   dataDir?: string;
+  webDistDir?: string;
   cdpPort?: number;
   registry?: HarnessRegistry;
   maxJsonBodyBytes?: number;
   runnerOptions?: HarnessRunnerOptions;
   ptyKillGraceMs?: number;
 }
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".map": "application/json; charset=utf-8",
+};
 
 export interface DaemonHandle {
   server: Server;
@@ -198,6 +228,10 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 4310;
   const workspaceRoot = options.workspaceRoot ?? process.cwd();
+  const resolvedWebDistDir =
+    options.webDistDir && existsSync(resolve(options.webDistDir))
+      ? resolve(options.webDistDir)
+      : undefined;
   const maxJsonBodyBytes = options.maxJsonBodyBytes ?? 25 * 1024 * 1024;
   const registry = options.registry ?? createDefaultHarnessRegistry();
   const store = new StateStore(workspaceRoot, options.dataDir);
@@ -492,8 +526,58 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           queuedByTask: runner.getAllQueues(),
           forkGroups: state.forkGroups,
           harnessModels: store.getHarnessModels(),
+          promptTemplates: store.getPromptTemplates(),
         });
         return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/prompt-templates") {
+        sendJson(res, 200, { templates: store.getPromptTemplates() });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/prompt-templates") {
+        const body = await readJsonBody<{
+          slash?: string;
+          title?: string;
+          titleEn?: string;
+          description?: string;
+          descriptionEn?: string;
+          content?: string;
+          contentEn?: string;
+          category?: PromptTemplateCategory;
+        }>(req, maxJsonBodyBytes);
+        const created = store.createPromptTemplate(body);
+        broadcast({ type: "prompt_templates_updated", templates: created.templates });
+        sendJson(res, 201, created);
+        return;
+      }
+
+      const templateMatch = pathname.match(/^\/api\/prompt-templates\/([^/]+)$/);
+      if (templateMatch) {
+        const templateId = decodeURIComponent(templateMatch[1]);
+        if (req.method === "PATCH") {
+          const body = await readJsonBody<{
+            slash?: string;
+            title?: string;
+            titleEn?: string;
+            description?: string;
+            descriptionEn?: string;
+            content?: string;
+            contentEn?: string;
+            category?: PromptTemplateCategory;
+          }>(req, maxJsonBodyBytes);
+          const updated = store.updatePromptTemplate(templateId, body);
+          broadcast({ type: "prompt_templates_updated", templates: updated.templates });
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (req.method === "DELETE") {
+          const deleted = store.deletePromptTemplate(templateId);
+          broadcast({ type: "prompt_templates_updated", templates: deleted.templates });
+          sendJson(res, 200, { ok: true, templates: deleted.templates });
+          return;
+        }
       }
 
       if (req.method === "POST" && pathname === "/api/tasks") {
@@ -798,8 +882,29 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
 
       if (req.method === "GET" && pathname === "/api/workspace/git") {
         const targetPath = url.searchParams.get("path")?.trim() || workspaceRoot;
-        const snapshot = await inspectGitWorkspace(targetPath);
+        if (!isTrustedWorkspacePath(targetPath, workspaceRoot, store.getTasks())) {
+          sendJson(res, 403, { error: "Untrusted workspace path" });
+          return;
+        }
+        const snapshot = await inspectGitWorkspace(resolve(targetPath));
         sendJson(res, 200, { git: snapshot });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/workspace/git/diff") {
+        const targetPath = url.searchParams.get("path")?.trim() || workspaceRoot;
+        if (!isTrustedWorkspacePath(targetPath, workspaceRoot, store.getTasks())) {
+          sendJson(res, 403, { error: "Untrusted workspace path" });
+          return;
+        }
+        const fileParam = url.searchParams.get("file") ?? "";
+        const contextParam = Number(url.searchParams.get("context") ?? "3");
+        const fileDiff = await inspectGitFileDiff({
+          cwd: resolve(targetPath),
+          file: fileParam,
+          contextLines: Number.isFinite(contextParam) ? contextParam : 3,
+        });
+        sendJson(res, 200, { fileDiff });
         return;
       }
 
@@ -1525,6 +1630,63 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         return;
       }
 
+      const pickWinnerMatch = pathname.match(/^\/api\/fork-compare\/([^/]+)\/pick-winner$/);
+      if (req.method === "POST" && pickWinnerMatch) {
+        const groupId = decodeURIComponent(pickWinnerMatch[1]);
+        const body = await readJsonBody<{
+          winnerTaskId?: string;
+          cleanupLoserWorktree?: boolean;
+        }>(req, maxJsonBodyBytes);
+
+        const group = store.getForkGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: "Fork compare group not found" });
+          return;
+        }
+
+        const winnerTaskId = typeof body.winnerTaskId === "string" ? body.winnerTaskId.trim() : "";
+        if (
+          !winnerTaskId ||
+          (winnerTaskId !== group.leftTaskId && winnerTaskId !== group.rightTaskId)
+        ) {
+          sendJson(res, 400, {
+            error: "winnerTaskId must match leftTaskId or rightTaskId of the fork group",
+          });
+          return;
+        }
+
+        const winnerTask = store.getTask(winnerTaskId);
+        if (!winnerTask) {
+          sendJson(res, 404, { error: "Winner task not found" });
+          return;
+        }
+
+        store.setForkGroupWinner(groupId, winnerTaskId);
+
+        if (body.cleanupLoserWorktree) {
+          const loserTaskId =
+            winnerTaskId === group.leftTaskId ? group.rightTaskId : group.leftTaskId;
+          runner.stop(loserTaskId);
+          runner.clearQueue(loserTaskId);
+          const loserTask = store.getTask(loserTaskId);
+          if (loserTask?.worktreePath) {
+            const loserWtPath = loserTask.worktreePath;
+            const loserBranch = loserTask.branch;
+            await removeTaskWorktree(loserTask.repoPath, loserWtPath, loserBranch).catch(
+              () => undefined,
+            );
+            loserTask.worktreePath = undefined;
+            loserTask.updatedAt = new Date().toISOString();
+            store.markDirty();
+            broadcast({ type: "task_updated", task: loserTask });
+          }
+        }
+
+        broadcast({ type: "fork_group_updated", group });
+        sendJson(res, 200, { group, winnerTask });
+        return;
+      }
+
       if (req.method === "GET" && pathname === "/api/stage/browser") {
         sendJson(res, 200, { browser: browserManager.getState() });
         return;
@@ -1593,6 +1755,108 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         const result = await browserManager.executeMcpTool(body.name ?? "", body.arguments ?? {});
         sendJson(res, 200, result);
         return;
+      }
+
+      if (pathname === "/api" || pathname.startsWith("/api/")) {
+        sendJson(res, 404, { error: "Not found" });
+        return;
+      }
+
+      if (resolvedWebDistDir && (req.method === "GET" || req.method === "HEAD")) {
+        const rawUrlPath = (req.url ?? "/").split("?")[0].split("#")[0];
+        let decodedRawPath: string;
+        let decodedPathname: string;
+        try {
+          decodedRawPath = decodeURIComponent(rawUrlPath);
+          decodedPathname = decodeURIComponent(pathname);
+        } catch {
+          sendJson(res, 400, { error: "Malformed URI" });
+          return;
+        }
+
+        if (decodedRawPath.includes("\0") || decodedPathname.includes("\0")) {
+          sendJson(res, 400, { error: "Invalid path" });
+          return;
+        }
+
+        if (
+          rawUrlPath.split(/[\\/]/).includes("..") ||
+          decodedRawPath.split(/[\\/]/).includes("..") ||
+          decodedPathname.split(/[\\/]/).includes("..") ||
+          decodedRawPath.includes("\\")
+        ) {
+          sendJson(res, 403, { error: "Forbidden path" });
+          return;
+        }
+
+        const relSubpath = decodedPathname.replace(/^\/+/, "") || "index.html";
+        const candidatePath = resolve(resolvedWebDistDir, relSubpath);
+        const relToDist = relative(resolvedWebDistDir, candidatePath);
+        if (!relToDist || relToDist.startsWith("..") || isAbsolute(relToDist)) {
+          sendJson(res, 403, { error: "Forbidden path" });
+          return;
+        }
+
+        const realDistDir = existsSync(resolvedWebDistDir)
+          ? realpathSync(resolvedWebDistDir)
+          : resolvedWebDistDir;
+
+        const serveStaticFile = (filePath: string, cacheControl: string): boolean => {
+          try {
+            if (!existsSync(filePath)) return false;
+            const realFile = realpathSync(filePath);
+            const realRel = relative(realDistDir, realFile);
+            if (!realRel || realRel.startsWith("..") || isAbsolute(realRel)) {
+              sendJson(res, 403, { error: "Forbidden path" });
+              return true;
+            }
+            const st = statSync(realFile);
+            if (!st.isFile()) return false;
+            const ext = extname(realFile).toLowerCase();
+            const contentType = STATIC_MIME_TYPES[ext] ?? "application/octet-stream";
+            res.writeHead(200, {
+              "content-type": contentType,
+              "content-length": String(st.size),
+              "cache-control": cacheControl,
+              "x-content-type-options": "nosniff",
+            });
+            if (req.method === "HEAD") {
+              res.end();
+              return true;
+            }
+            const stream = createReadStream(realFile);
+            stream.on("error", () => {
+              if (!res.headersSent) {
+                sendJson(res, 500, { error: "Failed to read static asset" });
+              } else {
+                res.destroy();
+              }
+            });
+            stream.pipe(res);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
+        const isIndexRequest = relToDist === "index.html";
+        const assetCacheHeader = isIndexRequest
+          ? "no-cache"
+          : decodedPathname.startsWith("/assets/")
+            ? "public, max-age=31536000, immutable"
+            : "public, max-age=3600";
+
+        if (serveStaticFile(candidatePath, assetCacheHeader)) {
+          return;
+        }
+
+        // SPA Fallback for extensionless routes (e.g. /tasks/123)
+        if (!extname(basename(decodedPathname))) {
+          const indexHtmlPath = join(resolvedWebDistDir, "index.html");
+          if (serveStaticFile(indexHtmlPath, "no-cache")) {
+            return;
+          }
+        }
       }
 
       sendJson(res, 404, { error: "Not found" });

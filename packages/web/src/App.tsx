@@ -51,6 +51,9 @@ import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import CloudDownloadOutlinedIcon from "@mui/icons-material/CloudDownloadOutlined";
 import SyncRoundedIcon from "@mui/icons-material/SyncRounded";
 import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
+import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
+import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import { motion } from "framer-motion";
 import type {
   BrowserStageState,
@@ -61,6 +64,8 @@ import type {
   HarnessId,
   HarnessModelConfig,
   HarnessQuotaSnapshot,
+  PromptTemplate,
+  PromptTemplateCategory,
   QueuedPromptItem,
   StageTab,
   TaskWorkspace,
@@ -73,7 +78,9 @@ import { FALLBACK_HARNESS_LABELS, localizeQuotaSnapshot } from "./i18n.js";
 import { AgentWorkspaceTree, type EffectiveTaskStatus } from "./components/AgentWorkspaceTree.js";
 import { BrowserStagePane, type BrowserFramePayload } from "./components/BrowserStagePane.js";
 import { ChatComposer, type ComposerMode, type DeliveryMode } from "./components/ChatComposer.js";
+import { ChatSearchBar } from "./components/ChatSearchBar.js";
 import { ChatTimeline, groupTimelineEvents } from "./components/ChatTimeline.js";
+import { CommandPaletteDialog } from "./components/CommandPaletteDialog.js";
 import { DiffStagePane, type GitSnapshotData } from "./components/DiffStagePane.js";
 import { ForkCompareDialog } from "./components/ForkCompareDialog.js";
 import { GuideDialog } from "./components/GuideDialog.js";
@@ -82,7 +89,17 @@ import { ImportSessionsDialog } from "./components/ImportSessionsDialog.js";
 import { ModelSettingsDialog } from "./components/ModelSettingsDialog.js";
 import { NewTaskDialog } from "./components/NewTaskDialog.js";
 import { QuotaPopover, getQuotaColor } from "./components/QuotaPopover.js";
+import {
+  mergeWithBuiltinTemplates,
+  normalizeSlashCommand,
+} from "./components/SlashTemplateMenu.js";
 import { TerminalPane, type StageSizeMode } from "./components/TerminalPane.js";
+import {
+  buildSessionMarkdown,
+  downloadSessionMarkdown,
+  matchTimelineItems,
+  sanitizeMarkdownFilename,
+} from "./utils/exportSessionMarkdown.js";
 
 type PtyHandlers = {
   onData: (data: string) => void;
@@ -95,9 +112,32 @@ const LAST_SELECTED_TASK_KEY = "hando:lastSelectedTaskId";
 const UNREAD_COMPLETED_KEY = "hando:unreadCompletedTasks";
 const THEME_MODE_KEY = "hando:themeMode";
 const LOCALE_KEY = "hando:locale";
+const CUSTOM_TEMPLATES_FALLBACK_KEY = "hando:customPromptTemplatesFallback";
 
 const EMPTY_EVENTS: UnifiedEvent[] = [];
 const EMPTY_QUEUE: QueuedPromptItem[] = [];
+const EMPTY_MATCH_INDICES: number[] = [];
+const EMPTY_MATCH_SET: ReadonlySet<number> = new Set<number>();
+
+function readFallbackCustomTemplates(): PromptTemplate[] {
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_TEMPLATES_FALLBACK_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as PromptTemplate[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeFallbackCustomTemplates(templates: PromptTemplate[]): void {
+  try {
+    const customs = templates.filter((t) => !t.isBuiltin);
+    window.localStorage.setItem(CUSTOM_TEMPLATES_FALLBACK_KEY, JSON.stringify(customs));
+  } catch {
+    // ignore
+  }
+}
 
 function readSavedTaskId(): string {
   try {
@@ -306,6 +346,16 @@ export function App() {
   const [forkFocusGroupId, setForkFocusGroupId] = useState<string | undefined>(undefined);
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [promptTemplates, setPromptTemplates] = useState<PromptTemplate[]>(() =>
+    mergeWithBuiltinTemplates(readFallbackCustomTemplates()),
+  );
+  const [chatSearchOpen, setChatSearchOpen] = useState(false);
+  const [chatSearchQuery, setChatSearchQuery] = useState("");
+  const [chatSearchOrdinal, setChatSearchOrdinal] = useState(0);
+  const [chatSearchFocusSignal, setChatSearchFocusSignal] = useState(0);
+  const [searchStepTick, setSearchStepTick] = useState(0);
+  const [exportMenuAnchor, setExportMenuAnchor] = useState<HTMLElement | null>(null);
   const [expandedNotes, setExpandedNotes] = useState(false);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -541,10 +591,136 @@ export function App() {
     }
   }, []);
 
+  const fetchPromptTemplates = useCallback(async () => {
+    try {
+      const res = await fetch("/api/prompt-templates");
+      if (!res.ok) return;
+      const raw = (await res.json()) as { templates?: PromptTemplate[] } | PromptTemplate[];
+      const list = Array.isArray(raw) ? raw : (raw.templates ?? []);
+      if (list.length > 0) {
+        const merged = mergeWithBuiltinTemplates(list);
+        setPromptTemplates(merged);
+        writeFallbackCustomTemplates(merged);
+      }
+    } catch {
+      // Fall back seamlessly to BUILTIN_PROMPT_TEMPLATES + cached custom templates
+    }
+  }, []);
+
+  const handleCreatePromptTemplate = useCallback(
+    async (input: {
+      slash: string;
+      title: string;
+      description?: string;
+      content: string;
+      category: PromptTemplateCategory;
+    }) => {
+      const cleanSlash = `/${normalizeSlashCommand(input.slash)}`;
+      try {
+        const res = await fetch("/api/prompt-templates", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ...input, slash: cleanSlash }),
+        });
+
+        if (res.ok) {
+          const data = (await res.json()) as {
+            template?: PromptTemplate;
+            templates?: PromptTemplate[];
+          };
+          setPromptTemplates((prev) => {
+            const next = data.templates
+              ? mergeWithBuiltinTemplates(data.templates)
+              : data.template
+                ? mergeWithBuiltinTemplates([...prev, data.template])
+                : prev;
+            writeFallbackCustomTemplates(next);
+            return next;
+          });
+          setToast(
+            isZhRef.current
+              ? `已保存快捷指令模板 ${cleanSlash}`
+              : `Saved prompt template ${cleanSlash}`,
+          );
+          return;
+        }
+
+        if (res.status !== 404) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(
+            err.error ||
+              (isZhRef.current ? "保存自定义模板失败" : "Failed to save prompt template"),
+          );
+        }
+      } catch (err) {
+        if (err instanceof Error && !err.message.includes("Failed to fetch")) {
+          throw err;
+        }
+      }
+
+      // Local fallback if daemon endpoint is not yet reloaded
+      const now = new Date().toISOString();
+      const localTpl: PromptTemplate = {
+        id: `custom_${Date.now()}`,
+        slash: cleanSlash,
+        title: input.title,
+        description: input.description,
+        content: input.content,
+        category: input.category,
+        isBuiltin: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setPromptTemplates((prev) => {
+        const next = mergeWithBuiltinTemplates([...prev, localTpl]);
+        writeFallbackCustomTemplates(next);
+        return next;
+      });
+      setToast(
+        isZhRef.current
+          ? `已保存快捷指令模板 ${cleanSlash}`
+          : `Saved prompt template ${cleanSlash}`,
+      );
+    },
+    [],
+  );
+
+  const handleDeletePromptTemplate = useCallback(async (id: string) => {
+    try {
+      const res = await fetch(`/api/prompt-templates/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          templates?: PromptTemplate[];
+        };
+        setPromptTemplates((prev) => {
+          const next = data.templates
+            ? mergeWithBuiltinTemplates(data.templates)
+            : prev.filter((t) => t.id !== id);
+          writeFallbackCustomTemplates(next);
+          return next;
+        });
+        setToast(isZhRef.current ? "已删除自定义模板" : "Custom template deleted");
+        return;
+      }
+    } catch {
+      // fall through to local removal
+    }
+
+    setPromptTemplates((prev) => {
+      const next = prev.filter((t) => t.id !== id);
+      writeFallbackCustomTemplates(next);
+      return next;
+    });
+    setToast(isZhRef.current ? "已删除自定义模板" : "Custom template deleted");
+  }, []);
+
   useEffect(() => {
     void loadAll();
     void fetchQuotas(false);
-  }, [loadAll, fetchQuotas]);
+    void fetchPromptTemplates();
+  }, [loadAll, fetchQuotas, fetchPromptTemplates]);
 
   useEffect(() => {
     if (stageOpen) {
@@ -607,8 +783,10 @@ export function App() {
     forkOpen ||
     modelSettingsOpen ||
     guideOpen ||
+    commandPaletteOpen ||
     Boolean(quotaAnchor) ||
-    Boolean(harnessMenuAnchor);
+    Boolean(harnessMenuAnchor) ||
+    Boolean(exportMenuAnchor);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -620,6 +798,43 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [stageSize, hasOverlayOpen]);
+
+  // Global keyboard shortcuts: Cmd/Ctrl+K (Command Palette) & Cmd/Ctrl+F (In-Session Search)
+  useEffect(() => {
+    function onGlobalShortcut(e: KeyboardEvent) {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+
+      if (key === "k" && !e.shiftKey) {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (key === "f" && !e.shiftKey) {
+        if (
+          document.activeElement instanceof Element &&
+          document.activeElement.closest(".xterm")
+        ) {
+          return;
+        }
+        if (
+          hasOverlayOpen ||
+          document.querySelector(".MuiModal-root:not([aria-hidden='true'])")
+        ) {
+          return;
+        }
+        if (stageSize === "fullscreen" || !selectedTask || !hasConversation) {
+          return;
+        }
+        e.preventDefault();
+        setChatSearchOpen(true);
+        setChatSearchFocusSignal((v) => v + 1);
+      }
+    }
+    window.addEventListener("keydown", onGlobalShortcut);
+    return () => window.removeEventListener("keydown", onGlobalShortcut);
+  }, [hasOverlayOpen, stageSize, selectedTask, hasConversation]);
 
   // WebSocket live event stream with StrictMode-clean deferred connect, exponential backoff, and reconnect catch-up
   useEffect(() => {
@@ -707,6 +922,8 @@ export function App() {
               }
             })
             .catch(() => {});
+
+          void fetchPromptTemplates();
         }
       };
 
@@ -728,6 +945,23 @@ export function App() {
           if (msg.task.status === "completed" && msg.task.id === selectedTaskIdRef.current) {
             void loadGitSnapshot(msg.task.worktreePath || msg.task.repoPath);
           }
+          return;
+        }
+
+        if (msg.type === "fork_group_updated") {
+          setForkGroups((prev) => {
+            const exists = prev.some((g) => g.id === msg.group.id);
+            return exists
+              ? prev.map((g) => (g.id === msg.group.id ? msg.group : g))
+              : [msg.group, ...prev];
+          });
+          return;
+        }
+
+        if (msg.type === "prompt_templates_updated") {
+          const merged = mergeWithBuiltinTemplates(msg.templates);
+          setPromptTemplates(merged);
+          writeFallbackCustomTemplates(merged);
           return;
         }
 
@@ -875,7 +1109,7 @@ export function App() {
       }
       setWsConnected(false);
     };
-  }, [loadGitSnapshot, publishBrowserFrame]);
+  }, [loadGitSnapshot, publishBrowserFrame, fetchPromptTemplates]);
 
   // On-demand live sync: ONLY watch the currently open imported session; never watch unopened sessions
   useEffect(() => {
@@ -922,6 +1156,9 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    setChatSearchOpen(false);
+    setChatSearchQuery("");
+    setChatSearchOrdinal(0);
     shouldAutoScrollRef.current = true;
     setShowScrollBottomBtn(false);
     cancelAnimationFrame(scrollRafRef.current);
@@ -933,6 +1170,104 @@ export function App() {
       }
     });
   }, [selectedTask?.id]);
+
+  // In-session message search matching & smooth centered scrolling
+  const matchedTimelineIndices = useMemo(
+    () =>
+      chatSearchOpen && chatSearchQuery.trim()
+        ? matchTimelineItems(groupedTimeline, chatSearchQuery)
+        : EMPTY_MATCH_INDICES,
+    [chatSearchOpen, groupedTimeline, chatSearchQuery],
+  );
+
+  const matchedIdxSet = useMemo<ReadonlySet<number>>(
+    () =>
+      matchedTimelineIndices.length > 0
+        ? new Set(matchedTimelineIndices)
+        : EMPTY_MATCH_SET,
+    [matchedTimelineIndices],
+  );
+
+  const safeSearchOrdinal =
+    matchedTimelineIndices.length > 0
+      ? Math.min(chatSearchOrdinal, matchedTimelineIndices.length - 1)
+      : 0;
+
+  const activeMatchTimelineIdx =
+    matchedTimelineIndices.length > 0 ? matchedTimelineIndices[safeSearchOrdinal] : -1;
+
+  useEffect(() => {
+    setChatSearchOrdinal(0);
+  }, [chatSearchQuery]);
+
+  useEffect(() => {
+    if (!chatSearchOpen || activeMatchTimelineIdx < 0) return;
+    shouldAutoScrollRef.current = false;
+    const raf = window.requestAnimationFrame(() => {
+      const container = chatScrollRef.current;
+      if (!container) return;
+      const target = container.querySelector<HTMLElement>(
+        `[data-timeline-idx="${activeMatchTimelineIdx}"]`,
+      );
+      target?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [chatSearchOpen, activeMatchTimelineIdx, searchStepTick]);
+
+  const handlePrevSearchMatch = useCallback(() => {
+    if (matchedTimelineIndices.length === 0) return;
+    setChatSearchOrdinal(
+      (prev) => (prev - 1 + matchedTimelineIndices.length) % matchedTimelineIndices.length,
+    );
+    setSearchStepTick((v) => v + 1);
+  }, [matchedTimelineIndices.length]);
+
+  const handleNextSearchMatch = useCallback(() => {
+    if (matchedTimelineIndices.length === 0) return;
+    setChatSearchOrdinal((prev) => (prev + 1) % matchedTimelineIndices.length);
+    setSearchStepTick((v) => v + 1);
+  }, [matchedTimelineIndices.length]);
+
+  const handleCloseChatSearch = useCallback(() => {
+    setChatSearchOpen(false);
+    setChatSearchQuery("");
+    setChatSearchOrdinal(0);
+  }, []);
+
+  const handleExportSessionMarkdown = useCallback(() => {
+    setExportMenuAnchor(null);
+    if (!selectedTask) return;
+    const md = buildSessionMarkdown({
+      task: selectedTask,
+      items: groupedTimeline,
+      harnessModels,
+      getHarnessLabel,
+      isZh,
+    });
+    const filename = sanitizeMarkdownFilename(selectedTask.title);
+    downloadSessionMarkdown(filename, md);
+    setToast(isZh ? `已导出 ${filename}` : `Exported ${filename}`);
+  }, [selectedTask, groupedTimeline, harnessModels, getHarnessLabel, isZh]);
+
+  const handleCopySessionMarkdown = useCallback(async () => {
+    setExportMenuAnchor(null);
+    if (!selectedTask) return;
+    const md = buildSessionMarkdown({
+      task: selectedTask,
+      items: groupedTimeline,
+      harnessModels,
+      getHarnessLabel,
+      isZh,
+    });
+    try {
+      await navigator.clipboard.writeText(md);
+    } catch {
+      // ignore
+    }
+    setToast(
+      isZh ? "已复制完整对话 Markdown 到剪贴板" : "Copied conversation Markdown to clipboard",
+    );
+  }, [selectedTask, groupedTimeline, harnessModels, getHarnessLabel, isZh]);
 
   // Jitter-free rAF auto-scroll during 60fps streaming
   useEffect(() => {
@@ -1989,6 +2324,65 @@ export function App() {
 
             <Box sx={{ flex: 1, minWidth: 4 }} />
 
+            <Tooltip title={isZh ? "全局命令与会话秒跳面板 (⌘K)" : "Command Palette (⌘K)"}>
+              <Button
+                size="small"
+                variant="outlined"
+                onClick={() => setCommandPaletteOpen(true)}
+                startIcon={<SearchRoundedIcon sx={{ fontSize: "15px !important" }} />}
+                sx={{
+                  px: 1.15,
+                  height: 30,
+                  flexShrink: 0,
+                  borderRadius: "999px",
+                  borderColor: "divider",
+                  bgcolor: (t) =>
+                    t.palette.mode === "dark"
+                      ? "rgba(255,255,255,0.035)"
+                      : "rgba(15,23,42,0.025)",
+                  color: "text.secondary",
+                  fontSize: 12,
+                  fontWeight: 500,
+                  gap: 0.5,
+                  "&:hover": {
+                    borderColor: "primary.main",
+                    color: "text.primary",
+                    bgcolor: "background.paper",
+                  },
+                }}
+              >
+                <Box
+                  component="span"
+                  sx={{
+                    whiteSpace: "nowrap",
+                    "@media (max-width: 1099px)": { display: "none" },
+                  }}
+                >
+                  {isZh ? "搜索 / 动作…" : "Search…"}
+                </Box>
+                <Box
+                  component="kbd"
+                  sx={{
+                    px: 0.6,
+                    py: 0.15,
+                    borderRadius: "5px",
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    fontFamily: '"JetBrains Mono", monospace',
+                    lineHeight: 1.1,
+                    bgcolor: (t) =>
+                      t.palette.mode === "dark"
+                        ? "rgba(255,255,255,0.08)"
+                        : "rgba(15,23,42,0.06)",
+                    border: "1px solid",
+                    borderColor: "divider",
+                  }}
+                >
+                  ⌘K
+                </Box>
+              </Button>
+            </Tooltip>
+
             {daemonError ? (
               <Chip
                 size="small"
@@ -2336,59 +2730,168 @@ export function App() {
             >
               {isTaskRunning && <LinearProgress sx={{ height: 2.5 }} />}
 
-              {noteCount > 0 && selectedTask && (
-                <Box sx={{ px: 3, pt: 1 }}>
-                  <Button
-                    size="small"
-                    color="inherit"
-                    endIcon={
-                      <ExpandMoreRoundedIcon
-                        sx={{
-                          transform: expandedNotes ? "rotate(180deg)" : "none",
-                          transition: "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
-                        }}
-                      />
-                    }
-                    onClick={() => setExpandedNotes((v) => !v)}
-                    sx={{ fontSize: 12, color: "text.secondary" }}
+              {selectedTask && (noteCount > 0 || hasConversation) && (
+                <Box sx={{ px: { xs: 2, sm: 3 }, pt: 0.75 }}>
+                  <Stack
+                    direction="row"
+                    alignItems="center"
+                    justifyContent="space-between"
+                    spacing={1}
+                    sx={{ pb: 0.65 }}
                   >
-                    {isZh
-                      ? `已沉淀交接上下文：${selectedTask.decisions.length} 条决策 · ${selectedTask.deadEnds.length} 条避坑`
-                      : `Context notes: ${selectedTask.decisions.length} decisions · ${selectedTask.deadEnds.length} dead ends`}
-                  </Button>
-                  <Collapse in={expandedNotes}>
-                    <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap sx={{ py: 1 }}>
-                      {selectedTask.decisions.map((d, i) => (
-                        <Tooltip key={`d-${i}-${d.slice(0, 12)}`} title={d}>
-                          <Chip
-                            size="small"
-                            color="success"
-                            variant="outlined"
-                            icon={<CheckCircleOutlineRoundedIcon />}
-                            label={d}
-                            onDelete={() => void handleRemoveNote(selectedTask.id, "decision", i)}
-                            sx={{ maxWidth: 320 }}
+                    {noteCount > 0 ? (
+                      <Button
+                        size="small"
+                        color="inherit"
+                        endIcon={
+                          <ExpandMoreRoundedIcon
+                            sx={{
+                              transform: expandedNotes ? "rotate(180deg)" : "none",
+                              transition: "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+                            }}
                           />
-                        </Tooltip>
-                      ))}
-                      {selectedTask.deadEnds.map((d, i) => (
-                        <Tooltip key={`e-${i}-${d.slice(0, 12)}`} title={d}>
-                          <Chip
-                            size="small"
-                            color="warning"
-                            variant="outlined"
-                            icon={<ReportProblemOutlinedIcon />}
-                            label={d}
-                            onDelete={() => void handleRemoveNote(selectedTask.id, "deadEnd", i)}
-                            sx={{ maxWidth: 320 }}
-                          />
-                        </Tooltip>
-                      ))}
-                    </Stack>
-                  </Collapse>
+                        }
+                        onClick={() => setExpandedNotes((v) => !v)}
+                        sx={{ fontSize: 12, color: "text.secondary", px: 1 }}
+                      >
+                        {isZh
+                          ? `已沉淀交接上下文：${selectedTask.decisions.length} 条决策 · ${selectedTask.deadEnds.length} 条避坑`
+                          : `Context notes: ${selectedTask.decisions.length} decisions · ${selectedTask.deadEnds.length} dead ends`}
+                      </Button>
+                    ) : (
+                      <Typography
+                        variant="caption"
+                        color="text.disabled"
+                        noWrap
+                        sx={{ fontSize: 11.5, pl: 0.5 }}
+                      >
+                        {getHarnessLabel(selectedTask.activeHarnessId)} ·{" "}
+                        {selectedTask.branch || "main"}
+                      </Typography>
+                    )}
+
+                    {hasConversation && (
+                      <Stack direction="row" spacing={0.65} alignItems="center" flexShrink={0}>
+                        <Button
+                          size="small"
+                          color={chatSearchOpen ? "primary" : "inherit"}
+                          startIcon={<SearchRoundedIcon sx={{ fontSize: "14px !important" }} />}
+                          onClick={() => {
+                            if (chatSearchOpen) {
+                              handleCloseChatSearch();
+                            } else {
+                              setChatSearchOpen(true);
+                              setChatSearchFocusSignal((v) => v + 1);
+                            }
+                          }}
+                          sx={{
+                            height: 26,
+                            px: 1.05,
+                            borderRadius: "999px",
+                            fontSize: 11.5,
+                            color: chatSearchOpen ? "primary.main" : "text.secondary",
+                            bgcolor: chatSearchOpen
+                              ? (t) =>
+                                  t.palette.mode === "dark"
+                                    ? "rgba(138,180,248,0.14)"
+                                    : "rgba(26,115,232,0.08)"
+                              : "transparent",
+                            "&:hover": { bgcolor: "action.hover", color: "text.primary" },
+                          }}
+                        >
+                          {isZh ? "搜索对话" : "Search chat"}
+                          <Box
+                            component="span"
+                            sx={{
+                              ml: 0.6,
+                              fontSize: 10,
+                              opacity: 0.72,
+                              fontFamily: '"JetBrains Mono", monospace',
+                            }}
+                          >
+                            ⌘F
+                          </Box>
+                        </Button>
+
+                        <Button
+                          size="small"
+                          color="inherit"
+                          startIcon={
+                            <FileDownloadOutlinedIcon sx={{ fontSize: "14px !important" }} />
+                          }
+                          endIcon={
+                            <KeyboardArrowDownRoundedIcon sx={{ fontSize: "14px !important" }} />
+                          }
+                          onClick={(e) => setExportMenuAnchor(e.currentTarget)}
+                          sx={{
+                            height: 26,
+                            px: 1.05,
+                            borderRadius: "999px",
+                            fontSize: 11.5,
+                            color: "text.secondary",
+                            "&:hover": { bgcolor: "action.hover", color: "text.primary" },
+                          }}
+                        >
+                          {isZh ? "导出 .md" : "Export .md"}
+                        </Button>
+                      </Stack>
+                    )}
+                  </Stack>
+
+                  {noteCount > 0 && (
+                    <Collapse in={expandedNotes}>
+                      <Stack
+                        direction="row"
+                        spacing={0.75}
+                        flexWrap="wrap"
+                        useFlexGap
+                        sx={{ pb: 1, pt: 0.25 }}
+                      >
+                        {selectedTask.decisions.map((d, i) => (
+                          <Tooltip key={`d-${i}-${d.slice(0, 12)}`} title={d}>
+                            <Chip
+                              size="small"
+                              color="success"
+                              variant="outlined"
+                              icon={<CheckCircleOutlineRoundedIcon />}
+                              label={d}
+                              onDelete={() => void handleRemoveNote(selectedTask.id, "decision", i)}
+                              sx={{ maxWidth: 320 }}
+                            />
+                          </Tooltip>
+                        ))}
+                        {selectedTask.deadEnds.map((d, i) => (
+                          <Tooltip key={`e-${i}-${d.slice(0, 12)}`} title={d}>
+                            <Chip
+                              size="small"
+                              color="warning"
+                              variant="outlined"
+                              icon={<ReportProblemOutlinedIcon />}
+                              label={d}
+                              onDelete={() => void handleRemoveNote(selectedTask.id, "deadEnd", i)}
+                              sx={{ maxWidth: 320 }}
+                            />
+                          </Tooltip>
+                        ))}
+                      </Stack>
+                    </Collapse>
+                  )}
                   <Divider />
                 </Box>
               )}
+
+              <ChatSearchBar
+                open={chatSearchOpen && hasConversation}
+                query={chatSearchQuery}
+                activeMatchOrdinal={safeSearchOrdinal}
+                totalMatches={matchedTimelineIndices.length}
+                focusSignal={chatSearchFocusSignal}
+                isZh={isZh}
+                onQueryChange={setChatSearchQuery}
+                onPrev={handlePrevSearchMatch}
+                onNext={handleNextSearchMatch}
+                onClose={handleCloseChatSearch}
+              />
 
               {/* Scrollable conversation OR elegant animated Hero Empty State */}
               <Box sx={{ position: "relative", flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
@@ -2624,6 +3127,8 @@ export function App() {
                       isTaskRunning={isTaskRunning}
                       selectedTaskId={selectedTask?.id ?? ""}
                       harnessModels={harnessModels}
+                      matchedIdxSet={matchedIdxSet}
+                      activeMatchIdx={activeMatchTimelineIdx}
                       getHarnessLabel={getHarnessLabel}
                       onCopy={copyText}
                       onSelectTask={handleSelectTask}
@@ -2714,7 +3219,7 @@ export function App() {
                 )}
               </Box>
 
-              {/* Isolated composer with per-session drafts and stable props */}
+              {/* Isolated composer with per-session drafts, slash templates, and stable props */}
               <ChatComposer
                 taskId={selectedTask?.id ?? ""}
                 disabled={!selectedTask}
@@ -2723,12 +3228,17 @@ export function App() {
                   selectedTask ? getHarnessLabel(selectedTask.activeHarnessId) : "Agent"
                 }
                 queuedItems={currentQueuedItems}
+                promptTemplates={promptTemplates}
                 isZh={isZh}
                 onSubmit={handleComposerSubmit}
                 onStopRun={handleStopRun}
                 onRemoveQueued={handleRemoveQueued}
                 onSendQueuedNow={handleSendQueuedNow}
                 onOpenTerminal={handleOpenTerminalFromComposer}
+                onOpenHandoff={() => setHandoffOpen(true)}
+                onOpenFork={() => setForkOpen(true)}
+                onCreatePromptTemplate={handleCreatePromptTemplate}
+                onDeletePromptTemplate={handleDeletePromptTemplate}
                 onNotify={setToast}
               />
             </Paper>
@@ -3133,6 +3643,82 @@ export function App() {
         />
 
         <GuideDialog open={guideOpen} onClose={() => setGuideOpen(false)} isZh={isZh} />
+
+        <Menu
+          anchorEl={exportMenuAnchor}
+          open={Boolean(exportMenuAnchor)}
+          onClose={() => setExportMenuAnchor(null)}
+          slotProps={{ paper: { sx: { borderRadius: "13px", mt: 0.5, minWidth: 210 } } }}
+        >
+          <MenuItem onClick={handleExportSessionMarkdown}>
+            <Stack direction="row" spacing={1.25} alignItems="center">
+              <FileDownloadOutlinedIcon sx={{ fontSize: 17, color: "primary.main" }} />
+              <Typography variant="body2" fontSize={13}>
+                {isZh ? "下载 .md 文件" : "Download .md file"}
+              </Typography>
+            </Stack>
+          </MenuItem>
+          <MenuItem onClick={() => void handleCopySessionMarkdown()}>
+            <Stack direction="row" spacing={1.25} alignItems="center">
+              <ContentCopyRoundedIcon sx={{ fontSize: 16, color: "text.secondary" }} />
+              <Typography variant="body2" fontSize={13}>
+                {isZh ? "复制全文 Markdown" : "Copy full Markdown"}
+              </Typography>
+            </Stack>
+          </MenuItem>
+        </Menu>
+
+        <CommandPaletteDialog
+          open={commandPaletteOpen}
+          onClose={() => setCommandPaletteOpen(false)}
+          tasks={tasks}
+          selectedTask={selectedTask}
+          taskStatusMap={taskStatusMap}
+          latestTimestampByTask={latestTimestampByTask}
+          harnesses={harnesses}
+          hasConversation={hasConversation}
+          stageOpen={stageOpen}
+          themeMode={themeMode}
+          isZh={isZh}
+          getHarnessLabel={getHarnessLabel}
+          onSelectTask={handleSelectTask}
+          onNewTask={() => {
+            setNewTaskPreset({
+              harnessId: selectedTask?.activeHarnessId,
+              repoPath: selectedTask?.repoPath || workspaceRoot,
+            });
+            setNewTaskOpen(true);
+          }}
+          onImportSessions={() => setImportOpen(true)}
+          onOpenHandoff={() => setHandoffOpen(true)}
+          onOpenFork={() => setForkOpen(true)}
+          onSwitchHarness={(id) => void handleSwitchHarness(id)}
+          onOpenModelSettings={() => setModelSettingsOpen(true)}
+          onRefreshQuotas={() => void fetchQuotas(true)}
+          onOpenChatSearch={() => {
+            setChatSearchOpen(true);
+            setChatSearchFocusSignal((v) => v + 1);
+          }}
+          onExportMarkdown={handleExportSessionMarkdown}
+          onCopyMarkdown={() => void handleCopySessionMarkdown()}
+          onToggleStage={() => {
+            if (stageOpen && stageSize === "fullscreen") {
+              setStageSize("side");
+            } else {
+              setStageOpen((v) => !v);
+            }
+          }}
+          onOpenStageTab={(tab, wide) => {
+            setStageOpen(true);
+            setStageTab(tab);
+            if (wide) {
+              handleStageSizeChange("wide");
+            }
+          }}
+          onToggleTheme={() => setThemeMode((v) => (v === "light" ? "dark" : "light"))}
+          onToggleLocale={() => setLocale((v) => (v === "zh" ? "en" : "zh"))}
+          onOpenGuide={() => setGuideOpen(true)}
+        />
 
         <Snackbar
           open={Boolean(toast)}

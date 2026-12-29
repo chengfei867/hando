@@ -1,0 +1,872 @@
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Avatar,
+  Box,
+  Chip,
+  CircularProgress,
+  Dialog,
+  Divider,
+  IconButton,
+  InputBase,
+  Stack,
+  Typography,
+  type PaletteMode,
+} from "@mui/material";
+import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import AddRoundedIcon from "@mui/icons-material/AddRounded";
+import CloudDownloadOutlinedIcon from "@mui/icons-material/CloudDownloadOutlined";
+import SwapHorizRoundedIcon from "@mui/icons-material/SwapHorizRounded";
+import CallSplitRoundedIcon from "@mui/icons-material/CallSplitRounded";
+import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
+import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
+import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
+import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import ViewSidebarOutlinedIcon from "@mui/icons-material/ViewSidebarOutlined";
+import PublicRoundedIcon from "@mui/icons-material/PublicRounded";
+import TerminalRoundedIcon from "@mui/icons-material/TerminalRounded";
+import DifferenceOutlinedIcon from "@mui/icons-material/DifferenceOutlined";
+import DarkModeOutlinedIcon from "@mui/icons-material/DarkModeOutlined";
+import LightModeOutlinedIcon from "@mui/icons-material/LightModeOutlined";
+import TranslateRoundedIcon from "@mui/icons-material/TranslateRounded";
+import HelpOutlineRoundedIcon from "@mui/icons-material/HelpOutlineRounded";
+import KeyboardReturnRoundedIcon from "@mui/icons-material/KeyboardReturnRounded";
+import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
+import type {
+  HarnessDetectionResult,
+  HarnessId,
+  StageTab,
+  TaskWorkspace,
+} from "@hando/protocol";
+import { HARNESS_ACCENTS } from "../theme.js";
+import type { EffectiveTaskStatus } from "./AgentWorkspaceTree.js";
+
+type CommandGroupKey = "sessions" | "agent" | "conversation" | "workbench";
+
+interface CommandItem {
+  id: string;
+  group: CommandGroupKey;
+  title: string;
+  subtitle?: string;
+  searchText: string;
+  icon: React.ReactNode;
+  badge?: React.ReactNode;
+  shortcut?: string;
+  onExecute: () => void;
+}
+
+interface CommandPaletteDialogProps {
+  open: boolean;
+  onClose: () => void;
+  tasks: TaskWorkspace[];
+  selectedTask: TaskWorkspace | null;
+  taskStatusMap: Record<string, EffectiveTaskStatus>;
+  latestTimestampByTask: Record<string, string>;
+  harnesses: HarnessDetectionResult[];
+  hasConversation: boolean;
+  stageOpen: boolean;
+  themeMode: PaletteMode;
+  isZh: boolean;
+  getHarnessLabel: (id: string) => string;
+  onSelectTask: (taskId: string) => void;
+  onNewTask: () => void;
+  onImportSessions: () => void;
+  onOpenHandoff: () => void;
+  onOpenFork: () => void;
+  onSwitchHarness: (harnessId: HarnessId) => void;
+  onOpenModelSettings: () => void;
+  onRefreshQuotas: () => void;
+  onOpenChatSearch: () => void;
+  onExportMarkdown: () => void;
+  onCopyMarkdown: () => void;
+  onToggleStage: () => void;
+  onOpenStageTab: (tab: StageTab, wide?: boolean) => void;
+  onToggleTheme: () => void;
+  onToggleLocale: () => void;
+  onOpenGuide: () => void;
+}
+
+function repoBaseName(repoPath: string): string {
+  const trimmed = repoPath.replace(/\/+$/, "");
+  const parts = trimmed.split("/");
+  return parts[parts.length - 1] || trimmed;
+}
+
+function Keycap({ children }: { children: React.ReactNode }) {
+  return (
+    <Box
+      component="kbd"
+      sx={{
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        px: 0.7,
+        minWidth: 20,
+        height: 20,
+        borderRadius: "6px",
+        fontSize: 10.5,
+        fontWeight: 600,
+        fontFamily: '"JetBrains Mono", monospace',
+        color: "text.secondary",
+        bgcolor: (t) =>
+          t.palette.mode === "dark" ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.06)",
+        border: "1px solid",
+        borderColor: "divider",
+        lineHeight: 1,
+      }}
+    >
+      {children}
+    </Box>
+  );
+}
+
+export const CommandPaletteDialog = memo(function CommandPaletteDialog({
+  open,
+  onClose,
+  tasks,
+  selectedTask,
+  taskStatusMap,
+  latestTimestampByTask,
+  harnesses,
+  hasConversation,
+  stageOpen,
+  themeMode,
+  isZh,
+  getHarnessLabel,
+  onSelectTask,
+  onNewTask,
+  onImportSessions,
+  onOpenHandoff,
+  onOpenFork,
+  onSwitchHarness,
+  onOpenModelSettings,
+  onRefreshQuotas,
+  onOpenChatSearch,
+  onExportMarkdown,
+  onCopyMarkdown,
+  onToggleStage,
+  onOpenStageTab,
+  onToggleTheme,
+  onToggleLocale,
+  onOpenGuide,
+}: CommandPaletteDialogProps) {
+  const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const keyboardNavRef = useRef(false);
+
+  useEffect(() => {
+    if (open) {
+      setQuery("");
+      setActiveIndex(0);
+      const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
+      return () => window.clearTimeout(timer);
+    }
+  }, [open]);
+
+  const sortedTasks = useMemo(() => {
+    return [...tasks].sort((a, b) => {
+      const ta = Date.parse(latestTimestampByTask[a.id] || a.updatedAt || a.createdAt) || 0;
+      const tb = Date.parse(latestTimestampByTask[b.id] || b.updatedAt || b.createdAt) || 0;
+      return tb - ta;
+    });
+  }, [tasks, latestTimestampByTask]);
+
+  const installedHarnesses = useMemo(
+    () => harnesses.filter((h) => h.installed),
+    [harnesses],
+  );
+
+  const tokens = useMemo(
+    () =>
+      query
+        .trim()
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean),
+    [query],
+  );
+
+  const allItems = useMemo<CommandItem[]>(() => {
+    const items: CommandItem[] = [];
+
+    // 1. Sessions (show top 8 when query empty; search all when typing)
+    const sessionPool = tokens.length > 0 ? sortedTasks : sortedTasks.slice(0, 8);
+    for (const task of sessionPool) {
+      const acc = HARNESS_ACCENTS[task.activeHarnessId] ?? HARNESS_ACCENTS.custom;
+      const harnessName = getHarnessLabel(task.activeHarnessId);
+      const dirName = repoBaseName(task.repoPath);
+      const effStatus = taskStatusMap[task.id] ?? "idle";
+      const isCurrent = selectedTask?.id === task.id;
+
+      items.push({
+        id: `session:${task.id}`,
+        group: "sessions",
+        title: task.title,
+        subtitle: `${harnessName} · ${dirName}${task.branch ? ` (${task.branch})` : ""}`,
+        searchText: `session 会话 跳转 ${task.title} ${harnessName} ${task.activeHarnessId} ${dirName} ${task.repoPath} ${task.branch ?? ""}`.toLowerCase(),
+        icon: (
+          <Avatar
+            sx={{
+              width: 24,
+              height: 24,
+              bgcolor: acc.bg,
+              color: acc.fg,
+              fontSize: 10,
+              fontWeight: 700,
+            }}
+          >
+            {acc.short}
+          </Avatar>
+        ),
+        badge: (
+          <Stack direction="row" spacing={0.75} alignItems="center">
+            {effStatus === "running" && <CircularProgress size={11} thickness={5} />}
+            {effStatus === "unread_completed" && (
+              <Box
+                sx={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: "50%",
+                  bgcolor: "success.main",
+                  boxShadow: "0 0 0 2.5px rgba(30, 142, 62, 0.22)",
+                }}
+              />
+            )}
+            {effStatus === "failed" && (
+              <Box sx={{ width: 7, height: 7, borderRadius: "50%", bgcolor: "error.main" }} />
+            )}
+            <Chip
+              size="small"
+              icon={<FolderOutlinedIcon sx={{ fontSize: "12px !important" }} />}
+              label={dirName}
+              variant="outlined"
+              sx={{
+                height: 20,
+                fontSize: 10.5,
+                maxWidth: 120,
+                "& .MuiChip-label": { px: 0.65 },
+              }}
+            />
+            {isCurrent && (
+              <Chip
+                size="small"
+                color="primary"
+                label={isZh ? "当前" : "Current"}
+                sx={{ height: 19, fontSize: 10, "& .MuiChip-label": { px: 0.65 } }}
+              />
+            )}
+          </Stack>
+        ),
+        onExecute: () => onSelectTask(task.id),
+      });
+    }
+
+    // 2. Agent & Handoff
+    items.push({
+      id: "act:new-session",
+      group: "agent",
+      title: isZh ? "新建 Agent 会话" : "New Agent Session",
+      subtitle: isZh ? "选择工作区目录与 Harness 创建新对话" : "Create a new session in a workspace",
+      searchText: "new session create task 新建 会话 任务 创建 worktree",
+      icon: <AddRoundedIcon fontSize="small" color="primary" />,
+      onExecute: onNewTask,
+    });
+
+    items.push({
+      id: "act:import-sessions",
+      group: "agent",
+      title: isZh ? "一键导入本机历史会话" : "Import Local Agent Sessions",
+      subtitle: isZh
+        ? "自动扫描 Codex CLI / Claude Code / Antigravity 本地会话"
+        : "Scan and import existing local transcripts",
+      searchText: "import history scan sessions 一键导入 历史 会话 扫描",
+      icon: <CloudDownloadOutlinedIcon fontSize="small" color="primary" />,
+      onExecute: onImportSessions,
+    });
+
+    if (selectedTask) {
+      items.push({
+        id: "act:handoff",
+        group: "agent",
+        title: isZh ? "发起跨 Agent 交接" : "Cross-Agent Handoff",
+        subtitle: isZh
+          ? `将「${selectedTask.title}」的上下文与 Git 快照交接给下一位 Agent`
+          : `Hand off "${selectedTask.title}" with context & live Git snapshot`,
+        searchText: "handoff transfer fork context 跨 agent 交接 转移 接力",
+        icon: <SwapHorizRoundedIcon fontSize="small" color="primary" />,
+        onExecute: onOpenHandoff,
+      });
+    }
+
+    items.push({
+      id: "act:fork-compare",
+      group: "agent",
+      title: isZh ? "启动分叉对比 (Fork & Compare)" : "Start Fork & Compare",
+      subtitle: isZh
+        ? "让两个 Agent 在独立 Git Worktree 并行解题对比"
+        : "Run two agents side-by-side in isolated Git worktrees",
+      searchText: "fork compare ab parallel worktree 分叉 对比 并行 双分支",
+      icon: <CallSplitRoundedIcon fontSize="small" color="primary" />,
+      onExecute: onOpenFork,
+    });
+
+    if (selectedTask) {
+      for (const h of installedHarnesses) {
+        const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
+        const isActive = selectedTask.activeHarnessId === h.id;
+        items.push({
+          id: `act:switch-harness:${h.id}`,
+          group: "agent",
+          title: isZh
+            ? `切换当前会话至 ${h.descriptor.displayName}`
+            : `Switch session to ${h.descriptor.displayName}`,
+          subtitle: isActive
+            ? isZh
+              ? "当前正在使用该 Harness"
+              : "Currently active on this session"
+            : h.defaultModel || h.descriptor.vendor,
+          searchText: `switch harness agent 切换 ${h.descriptor.displayName} ${h.id} ${h.descriptor.vendor}`.toLowerCase(),
+          icon: (
+            <Avatar
+              sx={{
+                width: 22,
+                height: 22,
+                bgcolor: acc.bg,
+                color: acc.fg,
+                fontSize: 9.5,
+                fontWeight: 700,
+              }}
+            >
+              {acc.short}
+            </Avatar>
+          ),
+          badge: isActive ? (
+            <Chip
+              size="small"
+              variant="outlined"
+              color="success"
+              label={isZh ? "使用中" : "Active"}
+              sx={{ height: 19, fontSize: 10, "& .MuiChip-label": { px: 0.65 } }}
+            />
+          ) : undefined,
+          onExecute: () => onSwitchHarness(h.id),
+        });
+      }
+    }
+
+    items.push({
+      id: "act:models",
+      group: "agent",
+      title: isZh ? "配置各 Agent 模型型号" : "Configure Agent Models",
+      subtitle: isZh ? "查看本机探测到的真实模型并设置默认型号" : "Select discovered models per harness",
+      searchText: "model settings config 模型 配置 型号 设置",
+      icon: <TuneRoundedIcon fontSize="small" />,
+      onExecute: onOpenModelSettings,
+    });
+
+    items.push({
+      id: "act:quotas",
+      group: "agent",
+      title: isZh ? "刷新各 Agent 实时剩余额度" : "Refresh Live Agent Quotas",
+      subtitle: isZh ? "立即重新拉取本机所有已安装 Harness 的实时配额与用量" : "Fetch latest live quota & token usage",
+      searchText: "quota usage limit token refresh 额度 配额 用量 刷新",
+      icon: <SpeedRoundedIcon fontSize="small" />,
+      onExecute: onRefreshQuotas,
+    });
+
+    // 3. Conversation Tools
+    if (selectedTask && hasConversation) {
+      items.push({
+        id: "conv:search",
+        group: "conversation",
+        title: isZh ? "在当前对话内搜索" : "Search in Current Conversation",
+        subtitle: isZh ? "检索用户消息、助手回复、思考过程与工具调用" : "Find text across messages, thoughts, and tools",
+        searchText: "find search chat conversation 搜索 检索 查找 对话 消息",
+        icon: <SearchRoundedIcon fontSize="small" />,
+        shortcut: "⌘F",
+        onExecute: onOpenChatSearch,
+      });
+
+      items.push({
+        id: "conv:export-md",
+        group: "conversation",
+        title: isZh ? "导出当前对话为 Markdown 文件 (.md)" : "Export Conversation as Markdown (.md)",
+        subtitle: isZh
+          ? "包含元信息、决策/避坑清单、折叠思考轨迹与完整对话"
+          : "Download structured .md with decisions, collapsible trace & replies",
+        searchText: "export download markdown md save 导出 下载 保存 对话 文档",
+        icon: <FileDownloadOutlinedIcon fontSize="small" />,
+        onExecute: onExportMarkdown,
+      });
+
+      items.push({
+        id: "conv:copy-md",
+        group: "conversation",
+        title: isZh ? "复制当前对话完整 Markdown" : "Copy Full Conversation Markdown",
+        subtitle: isZh ? "一键将结构化对话全文复制到剪贴板" : "Copy formatted session transcript to clipboard",
+        searchText: "copy clipboard markdown transcript 复制 剪贴板 全文 对话",
+        icon: <ContentCopyRoundedIcon fontSize="small" />,
+        onExecute: onCopyMarkdown,
+      });
+    }
+
+    // 4. Stage & View
+    items.push({
+      id: "view:toggle-stage",
+      group: "workbench",
+      title: stageOpen
+        ? isZh
+          ? "收起右侧舞台面板"
+          : "Hide Right Stage Panel"
+        : isZh
+          ? "展开右侧舞台面板"
+          : "Show Right Stage Panel",
+      subtitle: isZh ? "浏览器 / 交互终端 / Git 代码变更面板" : "Shared browser, PTY terminal, and Git diff stage",
+      searchText: "stage sidebar panel toggle 舞台 右侧栏 面板 展开 收起",
+      icon: <ViewSidebarOutlinedIcon fontSize="small" />,
+      onExecute: onToggleStage,
+    });
+
+    items.push({
+      id: "view:browser",
+      group: "workbench",
+      title: isZh ? "打开共享浏览器舞台" : "Open Shared Browser Stage",
+      subtitle: isZh ? "持久化 Chromium + 实时人工接管" : "Persistent Chromium with live human takeover",
+      searchText: "browser chromium stage mcp takeover 共享浏览器 网页 接管",
+      icon: <PublicRoundedIcon fontSize="small" />,
+      onExecute: () => onOpenStageTab("browser"),
+    });
+
+    items.push({
+      id: "view:terminal",
+      group: "workbench",
+      title: isZh ? "打开宽屏交互终端" : "Open Wide Interactive Terminal",
+      subtitle: isZh ? "原生运行各 Agent TUI 或本机 zsh Shell" : "Run full native agent TUI or local zsh shell",
+      searchText: "terminal pty shell zsh wide 交互终端 宽屏 命令行",
+      icon: <TerminalRoundedIcon fontSize="small" />,
+      onExecute: () => onOpenStageTab("terminal", true),
+    });
+
+    items.push({
+      id: "view:diff",
+      group: "workbench",
+      title: isZh ? "查看代码变更 (Git Diff)" : "Inspect Git Changes (Diff)",
+      subtitle: isZh ? "查看当前工作区未提交变更文件与差异详情" : "View uncommitted files and unified diff",
+      searchText: "git diff changes status 代码变更 差异 修改",
+      icon: <DifferenceOutlinedIcon fontSize="small" />,
+      onExecute: () => onOpenStageTab("diff"),
+    });
+
+    items.push({
+      id: "view:theme",
+      group: "workbench",
+      title:
+        themeMode === "light"
+          ? isZh
+            ? "切换为深色主题"
+            : "Switch to Dark Theme"
+          : isZh
+            ? "切换为浅色主题"
+            : "Switch to Light Theme",
+      subtitle: isZh ? "自动记忆主题偏好且刷新不闪屏" : "Persisted across sessions with zero flash",
+      searchText: "theme dark light mode appearance 主题 深色 暗色 浅色 亮色 外观",
+      icon:
+        themeMode === "light" ? (
+          <DarkModeOutlinedIcon fontSize="small" />
+        ) : (
+          <LightModeOutlinedIcon fontSize="small" />
+        ),
+      onExecute: onToggleTheme,
+    });
+
+    items.push({
+      id: "view:locale",
+      group: "workbench",
+      title: isZh ? "切换界面语言为 English" : "Switch Language to 中文",
+      subtitle: isZh ? "中 / 英双语工作台即时切换" : "Toggle bilingual Chinese / English interface",
+      searchText: "language locale english chinese 语言 中文 英文 双语 切换",
+      icon: <TranslateRoundedIcon fontSize="small" />,
+      onExecute: onToggleLocale,
+    });
+
+    items.push({
+      id: "view:guide",
+      group: "workbench",
+      title: isZh ? "打开 Hando 使用指南" : "Open Quick Guide",
+      subtitle: isZh ? "了解多 Agent 调度、无损交接与共享浏览器工作流" : "Learn multi-agent orchestration & handoff workflows",
+      searchText: "help guide docs manual 使用指南 帮助 说明 教程",
+      icon: <HelpOutlineRoundedIcon fontSize="small" />,
+      onExecute: onOpenGuide,
+    });
+
+    return items;
+  }, [
+    tokens.length,
+    sortedTasks,
+    taskStatusMap,
+    selectedTask,
+    installedHarnesses,
+    hasConversation,
+    stageOpen,
+    themeMode,
+    isZh,
+    getHarnessLabel,
+    onSelectTask,
+    onNewTask,
+    onImportSessions,
+    onOpenHandoff,
+    onOpenFork,
+    onSwitchHarness,
+    onOpenModelSettings,
+    onRefreshQuotas,
+    onOpenChatSearch,
+    onExportMarkdown,
+    onCopyMarkdown,
+    onToggleStage,
+    onOpenStageTab,
+    onToggleTheme,
+    onToggleLocale,
+    onOpenGuide,
+  ]);
+
+  const filteredItems = useMemo(() => {
+    if (tokens.length === 0) return allItems;
+    return allItems.filter((item) => {
+      const hay = `${item.title} ${item.subtitle ?? ""} ${item.searchText}`.toLowerCase();
+      return tokens.every((tk) => hay.includes(tk));
+    });
+  }, [allItems, tokens]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query]);
+
+  useEffect(() => {
+    if (!keyboardNavRef.current) return;
+    keyboardNavRef.current = false;
+    const container = listRef.current;
+    if (!container) return;
+    const el = container.querySelector<HTMLElement>(`[data-cmd-idx="${activeIndex}"]`);
+    el?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex]);
+
+  function executeItem(item: CommandItem | undefined) {
+    if (!item) return;
+    onClose();
+    window.setTimeout(() => item.onExecute(), 0);
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent) {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (filteredItems.length === 0) return;
+      keyboardNavRef.current = true;
+      setActiveIndex((prev) => (prev + 1) % filteredItems.length);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (filteredItems.length === 0) return;
+      keyboardNavRef.current = true;
+      setActiveIndex((prev) => (prev - 1 + filteredItems.length) % filteredItems.length);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      executeItem(filteredItems[activeIndex]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      onClose();
+    }
+  }
+
+  const groupMeta: Record<CommandGroupKey, string> = {
+    sessions: isZh ? "会话跳转" : "Sessions",
+    agent: isZh ? "Agent 与协同" : "Agent & Handoff",
+    conversation: isZh ? "对话工具" : "Conversation Tools",
+    workbench: isZh ? "工作台与视图" : "Stage & View",
+  };
+
+  // Group items preserving flat index mapping
+  const groupedSections = useMemo(() => {
+    const order: CommandGroupKey[] = ["sessions", "agent", "conversation", "workbench"];
+    const sections: Array<{
+      key: CommandGroupKey;
+      label: string;
+      entries: Array<{ item: CommandItem; flatIdx: number }>;
+    }> = [];
+    let cursor = 0;
+    for (const gk of order) {
+      const groupItems = filteredItems.filter((i) => i.group === gk);
+      if (groupItems.length === 0) continue;
+      sections.push({
+        key: gk,
+        label: groupMeta[gk],
+        entries: groupItems.map((item) => ({ item, flatIdx: cursor++ })),
+      });
+    }
+    return sections;
+  }, [filteredItems, groupMeta.sessions, groupMeta.agent, groupMeta.conversation, groupMeta.workbench]);
+
+  // Note: because filteredItems is already ordered by group (sessions -> agent -> conversation -> workbench),
+  // flatIdx in groupedSections matches filteredItems[flatIdx] 1-to-1!
+
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      fullWidth
+      maxWidth="sm"
+      onKeyDown={handleKeyDown}
+      sx={{
+        "& .MuiDialog-container": {
+          alignItems: "flex-start",
+          pt: { xs: "5vh", sm: "10vh" },
+        },
+      }}
+      slotProps={{
+        backdrop: {
+          sx: {
+            backdropFilter: "blur(5px)",
+            bgcolor: (t) =>
+              t.palette.mode === "dark" ? "rgba(6, 8, 12, 0.62)" : "rgba(15, 23, 42, 0.28)",
+          },
+        },
+        paper: {
+          elevation: 0,
+          sx: {
+            maxWidth: 600,
+            width: "100%",
+            borderRadius: "18px",
+            border: "1px solid",
+            borderColor: (t) =>
+              t.palette.mode === "dark" ? "rgba(255,255,255,0.12)" : "rgba(15,23,42,0.10)",
+            bgcolor: (t) =>
+              t.palette.mode === "dark" ? "rgba(23, 26, 33, 0.98)" : "rgba(255, 255, 255, 0.98)",
+            boxShadow: (t) =>
+              t.palette.mode === "dark"
+                ? "0 28px 80px rgba(0, 0, 0, 0.72)"
+                : "0 24px 70px rgba(15, 23, 42, 0.18)",
+            overflow: "hidden",
+          },
+        },
+      }}
+    >
+      {/* Top Borderless Raycast-style Search Bar */}
+      <Stack
+        direction="row"
+        alignItems="center"
+        spacing={1.25}
+        sx={{ px: 2.25, py: 1.6, borderBottom: "1px solid", borderColor: "divider" }}
+      >
+        <SearchRoundedIcon sx={{ fontSize: 21, color: "primary.main", flexShrink: 0 }} />
+        <InputBase
+          inputRef={inputRef}
+          autoFocus
+          fullWidth
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder={
+            isZh
+              ? "搜索会话、切换 Agent、导出 Markdown 或执行工作台动作…"
+              : "Jump to session, switch agent, export Markdown, or run action…"
+          }
+          sx={{
+            fontSize: 15,
+            fontWeight: 500,
+            "& input::placeholder": {
+              opacity: 0.65,
+              fontWeight: 400,
+            },
+          }}
+        />
+        {query && (
+          <IconButton
+            size="small"
+            onClick={() => {
+              setQuery("");
+              inputRef.current?.focus();
+            }}
+            sx={{ p: 0.4 }}
+          >
+            <CloseRoundedIcon sx={{ fontSize: 16 }} />
+          </IconButton>
+        )}
+        <Keycap>ESC</Keycap>
+      </Stack>
+
+      {/* Categorized Results List */}
+      <Box
+        ref={listRef}
+        sx={{
+          maxHeight: "min(440px, 56vh)",
+          overflowY: "auto",
+          py: 1,
+          px: 1,
+        }}
+      >
+        {groupedSections.length === 0 ? (
+          <Box sx={{ py: 6, px: 3, textAlign: "center" }}>
+            <Typography variant="body2" color="text.secondary" fontWeight={500}>
+              {isZh ? `未找到与「${query}」匹配的会话或动作` : `No sessions or commands matching "${query}"`}
+            </Typography>
+            <Typography variant="caption" color="text.disabled" sx={{ mt: 0.5, display: "block" }}>
+              {isZh
+                ? "试试输入仓库目录名、Agent 名称（如 Codex / Claude）或动作关键词"
+                : "Try searching by workspace folder, harness name, or command"}
+            </Typography>
+          </Box>
+        ) : (
+          <Stack spacing={1}>
+            {groupedSections.map((section, sIdx) => (
+              <Box key={section.key}>
+                {sIdx > 0 && <Divider sx={{ mb: 1, mx: 1, opacity: 0.6 }} />}
+                <Typography
+                  variant="caption"
+                  fontWeight={700}
+                  color="text.secondary"
+                  sx={{
+                    display: "block",
+                    px: 1.25,
+                    pb: 0.45,
+                    fontSize: 11,
+                    letterSpacing: "0.03em",
+                    textTransform: "uppercase",
+                  }}
+                >
+                  {section.label}
+                </Typography>
+
+                <Stack spacing={0.25}>
+                  {section.entries.map(({ item, flatIdx }) => {
+                    const selected = flatIdx === activeIndex;
+                    return (
+                      <Stack
+                        key={item.id}
+                        data-cmd-idx={flatIdx}
+                        direction="row"
+                        alignItems="center"
+                        spacing={1.35}
+                        onMouseEnter={() => setActiveIndex(flatIdx)}
+                        onClick={() => executeItem(item)}
+                        sx={{
+                          px: 1.35,
+                          py: 0.9,
+                          borderRadius: "11px",
+                          cursor: "pointer",
+                          userSelect: "none",
+                          bgcolor: selected
+                            ? (t) =>
+                                t.palette.mode === "dark"
+                                  ? "rgba(138, 180, 248, 0.14)"
+                                  : "rgba(26, 115, 232, 0.08)"
+                            : "transparent",
+                          transition: "background-color 90ms ease",
+                        }}
+                      >
+                        <Box
+                          sx={{
+                            width: 28,
+                            height: 28,
+                            borderRadius: "8px",
+                            display: "grid",
+                            placeItems: "center",
+                            flexShrink: 0,
+                            color: selected ? "primary.main" : "text.secondary",
+                            bgcolor: (t) =>
+                              t.palette.mode === "dark"
+                                ? "rgba(255,255,255,0.045)"
+                                : "rgba(15,23,42,0.04)",
+                          }}
+                        >
+                          {item.icon}
+                        </Box>
+
+                        <Box sx={{ flex: 1, minWidth: 0 }}>
+                          <Typography
+                            variant="body2"
+                            fontWeight={selected ? 600 : 500}
+                            fontSize={13.5}
+                            noWrap
+                            color={selected ? "primary.main" : "text.primary"}
+                          >
+                            {item.title}
+                          </Typography>
+                          {item.subtitle && (
+                            <Typography
+                              variant="caption"
+                              color="text.secondary"
+                              noWrap
+                              sx={{ display: "block", fontSize: 11.5, lineHeight: 1.35 }}
+                            >
+                              {item.subtitle}
+                            </Typography>
+                          )}
+                        </Box>
+
+                        {item.badge && <Box sx={{ flexShrink: 0 }}>{item.badge}</Box>}
+
+                        {item.shortcut && (
+                          <Box sx={{ flexShrink: 0 }}>
+                            <Keycap>{item.shortcut}</Keycap>
+                          </Box>
+                        )}
+
+                        {selected && (
+                          <KeyboardReturnRoundedIcon
+                            sx={{ fontSize: 15, color: "primary.main", opacity: 0.8, flexShrink: 0 }}
+                          />
+                        )}
+                      </Stack>
+                    );
+                  })}
+                </Stack>
+              </Box>
+            ))}
+          </Stack>
+        )}
+      </Box>
+
+      {/* Bottom Keyboard Shortcut Hint Bar */}
+      <Stack
+        direction="row"
+        alignItems="center"
+        justifyContent="space-between"
+        sx={{
+          px: 2.25,
+          py: 1,
+          borderTop: "1px solid",
+          borderColor: "divider",
+          bgcolor: (t) =>
+            t.palette.mode === "dark" ? "rgba(255,255,255,0.02)" : "rgba(248,250,253,0.9)",
+        }}
+      >
+        <Stack direction="row" spacing={1.75} alignItems="center">
+          <Stack direction="row" spacing={0.5} alignItems="center">
+            <Keycap>↑↓</Keycap>
+            <Typography variant="caption" color="text.secondary" fontSize={11.5}>
+              {isZh ? "选择" : "Select"}
+            </Typography>
+          </Stack>
+          <Stack direction="row" spacing={0.5} alignItems="center">
+            <Keycap>Enter</Keycap>
+            <Typography variant="caption" color="text.secondary" fontSize={11.5}>
+              {isZh ? "执行" : "Run"}
+            </Typography>
+          </Stack>
+          <Stack direction="row" spacing={0.5} alignItems="center">
+            <Keycap>Esc</Keycap>
+            <Typography variant="caption" color="text.secondary" fontSize={11.5}>
+              {isZh ? "关闭" : "Close"}
+            </Typography>
+          </Stack>
+        </Stack>
+
+        <Typography variant="caption" color="text.disabled" fontSize={11}>
+          {isZh
+            ? `共 ${filteredItems.length} 项可用指令`
+            : `${filteredItems.length} commands`}
+        </Typography>
+      </Stack>
+    </Dialog>
+  );
+});
