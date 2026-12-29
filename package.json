@@ -9,6 +9,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
+    "predev": "pnpm --filter @hando/protocol build && pnpm --filter @hando/adapters build",
     "dev": "pnpm --parallel --filter @hando/daemon --filter @hando/web dev",
     "dev:daemon": "pnpm --filter @hando/daemon dev",
     "dev:web": "pnpm --filter @hando/web dev",
