@@ -6,9 +6,15 @@ import type {
   BrowserTakeoverMode,
   HarnessDetectionResult,
   HarnessId,
+  HarnessTransport,
   TaskWorkspace,
+  UnifiedEvent,
 } from "@hando/protocol";
-import { buildHandoffPacket, type BuildHandoffInput } from "./handoff-builder.js";
+import {
+  buildHandoffPacket,
+  inspectGitWorkspace,
+  type BuildHandoffInput,
+} from "./handoff-builder.js";
 
 export interface DaemonOptions {
   host?: string;
@@ -56,7 +62,7 @@ export function createDaemonServer(options: DaemonOptions = {}): Server {
   const tasks: TaskWorkspace[] = [
     {
       id: "task_welcome",
-      title: "Bootstrap Hando Workbench",
+      title: "初始化 Hando 多 Agent 工作台",
       repoPath: workspaceRoot,
       branch: "main",
       activeHarnessId: "claude-code",
@@ -66,14 +72,38 @@ export function createDaemonServer(options: DaemonOptions = {}): Server {
     },
   ];
 
+  const eventsByTask = new Map<string, UnifiedEvent[]>([
+    [
+      "task_welcome",
+      [
+        {
+          id: "evt_boot_1",
+          taskId: "task_welcome",
+          harnessId: "claude-code",
+          timestamp: now,
+          type: "system_notice",
+          level: "info",
+          message:
+            "本地控制面已就绪。你可以在此记录任务指令与关键决策，随时一键交接给 Codex、Claude Code、Antigravity (agy)、dsh 或 OpenCode。",
+        },
+      ],
+    ],
+  ]);
+
   const browserStage: BrowserStageState = {
     sessionId: "browser_shared_01",
-    status: "stopped",
+    status: "running",
     currentUrl: "http://127.0.0.1:4311",
     cdpEndpoint: "http://127.0.0.1:9222",
     takeoverMode: "agent",
     attachedHarnessId: "claude-code",
   };
+
+  function appendEvent(taskId: string, event: UnifiedEvent): void {
+    const list = eventsByTask.get(taskId) ?? [];
+    list.push(event);
+    eventsByTask.set(taskId, list);
+  }
 
   return createServer(async (req, res) => {
     applyLocalCors(req, res);
@@ -106,8 +136,34 @@ export function createDaemonServer(options: DaemonOptions = {}): Server {
         return;
       }
 
+      if (req.method === "POST" && url.pathname === "/api/harnesses/launch-plan") {
+        const body = await readJsonBody<{
+          harnessId?: HarnessId;
+          cwd?: string;
+          prompt?: string;
+          transport?: HarnessTransport;
+        }>(req);
+
+        const adapter = registry.get(body.harnessId ?? "codex");
+        if (!adapter) {
+          sendJson(res, 404, { error: "Unknown harness adapter" });
+          return;
+        }
+
+        const plan = await adapter.buildLaunchPlan({
+          cwd: body.cwd?.trim() || workspaceRoot,
+          prompt: body.prompt?.trim() || undefined,
+          transport: body.transport,
+        });
+        sendJson(res, 200, { plan });
+        return;
+      }
+
       if (req.method === "GET" && url.pathname === "/api/tasks") {
-        sendJson(res, 200, { tasks });
+        sendJson(res, 200, {
+          tasks,
+          eventsByTask: Object.fromEntries(eventsByTask.entries()),
+        });
         return;
       }
 
@@ -119,34 +175,81 @@ export function createDaemonServer(options: DaemonOptions = {}): Server {
         }>(req);
 
         const timestamp = new Date().toISOString();
+        const repoPath = body.repoPath?.trim() || workspaceRoot;
+        const git = await inspectGitWorkspace(repoPath);
         const task: TaskWorkspace = {
           id: `task_${randomUUID().slice(0, 8)}`,
-          title: body.title?.trim() || "Untitled Agent Task",
-          repoPath: body.repoPath?.trim() || workspaceRoot,
-          branch: "main",
+          title: body.title?.trim() || "未命名 Agent 任务",
+          repoPath,
+          branch: git.branch ?? "main",
           activeHarnessId: body.activeHarnessId ?? "codex",
           status: "idle",
           createdAt: timestamp,
           updatedAt: timestamp,
         };
         tasks.unshift(task);
-        sendJson(res, 201, { task });
+        appendEvent(task.id, {
+          id: `evt_${randomUUID().slice(0, 8)}`,
+          taskId: task.id,
+          harnessId: task.activeHarnessId,
+          timestamp,
+          type: "system_notice",
+          level: "info",
+          message: `已创建任务工作区（分支 ${task.branch}），当前挂载 Harness：${task.activeHarnessId}。`,
+        });
+        sendJson(res, 201, { task, events: eventsByTask.get(task.id) ?? [] });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/events") {
+        const body = await readJsonBody<{
+          taskId?: string;
+          content?: string;
+          harnessId?: HarnessId;
+        }>(req);
+        const task = tasks.find((entry) => entry.id === body.taskId) ?? tasks[0];
+        if (!task || !body.content?.trim()) {
+          sendJson(res, 400, { error: "taskId and content are required" });
+          return;
+        }
+        const timestamp = new Date().toISOString();
+        const event: UnifiedEvent = {
+          id: `evt_${randomUUID().slice(0, 8)}`,
+          taskId: task.id,
+          harnessId: body.harnessId ?? task.activeHarnessId,
+          timestamp,
+          type: "user_message",
+          content: body.content.trim(),
+        };
+        appendEvent(task.id, event);
+        task.updatedAt = timestamp;
+        sendJson(res, 201, { event });
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/workspace/git") {
+        const targetPath = url.searchParams.get("path")?.trim() || workspaceRoot;
+        const snapshot = await inspectGitWorkspace(targetPath);
+        sendJson(res, 200, { git: snapshot });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/handoff/preview") {
         const body = await readJsonBody<Partial<BuildHandoffInput>>(req);
         const task = tasks.find((entry) => entry.id === body.taskId) ?? tasks[0];
+        const fromHarnessId = body.fromHarnessId ?? task?.activeHarnessId ?? "claude-code";
+        const toHarnessId = body.toHarnessId ?? "codex";
+
         const result = await buildHandoffPacket({
           taskId: task?.id ?? "task_ad_hoc",
-          fromHarnessId: body.fromHarnessId ?? task?.activeHarnessId ?? "claude-code",
-          toHarnessId: body.toHarnessId ?? "codex",
+          fromHarnessId,
+          toHarnessId,
           repoPath: body.repoPath ?? task?.repoPath ?? workspaceRoot,
           worktreePath: body.worktreePath ?? task?.worktreePath,
-          goal: body.goal?.trim() || task?.title || "Continue active task",
+          goal: body.goal?.trim() || task?.title || "继续推进当前任务",
           summary:
             body.summary?.trim() ||
-            "Session context ready for cross-harness transfer with live git snapshot.",
+            "已汇总当前任务上下文、Git 变更快照及共享浏览器现场，可交由目标 Harness 无缝接管。",
           decisions: body.decisions ?? [],
           deadEnds: body.deadEnds ?? [],
           blockers: body.blockers ?? [],
@@ -154,15 +257,29 @@ export function createDaemonServer(options: DaemonOptions = {}): Server {
           handoffNote: body.handoffNote?.trim() || undefined,
           browserCdpUrl: browserStage.cdpEndpoint,
           browserCurrentUrl: browserStage.currentUrl,
+          locale: body.locale ?? "zh",
         });
 
-        if (task && body.toHarnessId) {
-          task.activeHarnessId = body.toHarnessId;
-          task.updatedAt = new Date().toISOString();
-          browserStage.attachedHarnessId = body.toHarnessId;
+        let handoffEvent: UnifiedEvent | undefined;
+        if (task) {
+          const timestamp = new Date().toISOString();
+          task.activeHarnessId = toHarnessId;
+          task.updatedAt = timestamp;
+          browserStage.attachedHarnessId = toHarnessId;
+          handoffEvent = {
+            id: `evt_${randomUUID().slice(0, 8)}`,
+            taskId: task.id,
+            harnessId: toHarnessId,
+            timestamp,
+            type: "handoff_created",
+            packetId: result.packet.id,
+            fromHarnessId,
+            toHarnessId,
+          };
+          appendEvent(task.id, handoffEvent);
         }
 
-        sendJson(res, 200, result);
+        sendJson(res, 200, { ...result, event: handoffEvent });
         return;
       }
 

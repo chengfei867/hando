@@ -4,11 +4,21 @@ import { promisify } from "node:util";
 import {
   HANDOFF_SCHEMA_VERSION,
   renderHandoffMarkdown,
+  type HandoffLocale,
   type HandoffPacket,
   type HarnessId,
 } from "@hando/protocol";
 
 const execFileAsync = promisify(execFile);
+
+export interface GitWorkspaceSnapshot {
+  repoPath: string;
+  branch?: string;
+  headCommit?: string;
+  changedFiles: string[];
+  diffStat?: string;
+  diffPreview?: string;
+}
 
 export interface BuildHandoffInput {
   taskId: string;
@@ -25,6 +35,7 @@ export interface BuildHandoffInput {
   handoffNote?: string;
   browserCdpUrl?: string;
   browserCurrentUrl?: string;
+  locale?: HandoffLocale;
 }
 
 async function runGit(cwd: string, args: string[]): Promise<string | undefined> {
@@ -36,15 +47,13 @@ async function runGit(cwd: string, args: string[]): Promise<string | undefined> 
   }
 }
 
-export async function buildHandoffPacket(
-  input: BuildHandoffInput,
-): Promise<{ packet: HandoffPacket; markdown: string }> {
-  const cwd = input.worktreePath || input.repoPath;
-  const [branch, headCommit, statusOutput, diffStat] = await Promise.all([
+export async function inspectGitWorkspace(cwd: string): Promise<GitWorkspaceSnapshot> {
+  const [branch, headCommit, statusOutput, diffStat, rawDiff] = await Promise.all([
     runGit(cwd, ["branch", "--show-current"]),
     runGit(cwd, ["rev-parse", "--short", "HEAD"]),
     runGit(cwd, ["status", "--short"]),
     runGit(cwd, ["diff", "--stat"]),
+    runGit(cwd, ["diff", "--no-color"]),
   ]);
 
   const changedFiles = statusOutput
@@ -54,6 +63,22 @@ export async function buildHandoffPacket(
         .filter(Boolean)
         .map((line) => line.slice(2).trim())
     : [];
+
+  return {
+    repoPath: cwd,
+    branch: branch || undefined,
+    headCommit: headCommit || undefined,
+    changedFiles,
+    diffStat: diffStat || undefined,
+    diffPreview: rawDiff ? rawDiff.slice(0, 8000) : undefined,
+  };
+}
+
+export async function buildHandoffPacket(
+  input: BuildHandoffInput,
+): Promise<{ packet: HandoffPacket; markdown: string }> {
+  const cwd = input.worktreePath || input.repoPath;
+  const git = await inspectGitWorkspace(cwd);
 
   const packet: HandoffPacket = {
     schemaVersion: HANDOFF_SCHEMA_VERSION,
@@ -75,11 +100,11 @@ export async function buildHandoffPacket(
     workspaceSnapshot: {
       repoPath: input.repoPath,
       worktreePath: input.worktreePath,
-      branch: branch || undefined,
-      headCommit: headCommit || undefined,
-      changedFiles,
-      diffStat: diffStat || undefined,
-      keyFiles: changedFiles.slice(0, 8).map((path) => ({ path })),
+      branch: git.branch,
+      headCommit: git.headCommit,
+      changedFiles: git.changedFiles,
+      diffStat: git.diffStat,
+      keyFiles: git.changedFiles.slice(0, 8).map((path) => ({ path })),
     },
     openItems: {
       blockers: input.blockers ?? [],
@@ -96,6 +121,6 @@ export async function buildHandoffPacket(
 
   return {
     packet,
-    markdown: renderHandoffMarkdown(packet),
+    markdown: renderHandoffMarkdown(packet, input.locale ?? "zh"),
   };
 }
