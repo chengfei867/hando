@@ -105,6 +105,8 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
   );
   browserManager.setMcpConfigPath(mcpConfigPath);
 
+  let sessionWatcher: SessionWatcher;
+
   const runner = new HarnessRunner(registry, store, {
     onTaskUpdated: (task) => broadcast({ type: "task_updated", task }),
     onEvent: (taskId, event) => broadcast({ type: "task_event", taskId, event }),
@@ -119,6 +121,17 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         model: patch.model,
         streaming: patch.streaming,
       }),
+    onQueueUpdated: (taskId, queue) => broadcast({ type: "task_queue_updated", taskId, queue }),
+    onRunFinished: (taskId) => {
+      // Reconcile disk transcript once a Hando-driven run on an imported session completes
+      if (store.getTask(taskId)?.importedFrom?.sourcePath) {
+        setTimeout(() => {
+          if (!runner.isRunning(taskId) && sessionWatcher.isWatching(taskId)) {
+            sessionWatcher.syncOnce(taskId);
+          }
+        }, 350);
+      }
+    },
   });
 
   const ptyManager = new PtyManager({
@@ -126,8 +139,9 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
     onExit: (sessionId, exitCode) => broadcast({ type: "pty_exit", sessionId, exitCode }),
   });
 
-  const sessionWatcher = new SessionWatcher(store, {
+  sessionWatcher = new SessionWatcher(store, {
     onTaskUpdated: (task) => broadcast({ type: "task_updated", task }),
+    isTaskRunning: (taskId) => runner.isRunning(taskId),
   });
 
   const server = createServer(async (req, res) => {
@@ -212,6 +226,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         sendJson(res, 200, {
           tasks: state.tasks,
           eventsByTask: state.eventsByTask,
+          queuedByTask: runner.getAllQueues(),
           forkGroups: state.forkGroups,
           harnessModels: store.getHarnessModels(),
         });
@@ -318,6 +333,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
 
         if (req.method === "DELETE" && !subAction) {
           runner.stop(taskId);
+          runner.clearQueue(taskId);
           sessionWatcher.stopTask(taskId);
           const removed = store.deleteTask(taskId);
           if (removed?.worktreePath) {
@@ -333,6 +349,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
             attachments?: ChatAttachment[];
             harnessId?: HarnessId;
             model?: string;
+            deliveryMode?: "queue" | "interrupt";
           }>(req);
           const attachments = Array.isArray(body.attachments) ? body.attachments : [];
           const trimmedPrompt = body.prompt?.trim() ?? "";
@@ -347,8 +364,12 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
             harnessId: body.harnessId ?? task.activeHarnessId,
             model: body.model,
             mcpConfigPath,
+            deliveryMode: body.deliveryMode,
           });
-          sendJson(res, result.started ? 202 : 200, { ...result, task });
+          sendJson(res, result.started || result.queued || result.interrupted ? 202 : 200, {
+            ...result,
+            task,
+          });
           return;
         }
 
@@ -361,6 +382,30 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         if (req.method === "POST" && subAction === "sync") {
           const result = sessionWatcher.syncOnce(taskId);
           sendJson(res, 200, result);
+          return;
+        }
+      }
+
+      const queueMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/queue\/([^/]+)(?:\/(send-now))?$/);
+      if (queueMatch) {
+        const taskId = decodeURIComponent(queueMatch[1]);
+        const queueId = decodeURIComponent(queueMatch[2]);
+        const queueAction = queueMatch[3];
+        const task = store.getTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: "Task not found" });
+          return;
+        }
+
+        if (req.method === "DELETE" && !queueAction) {
+          const queue = runner.removeQueuedPrompt(taskId, queueId);
+          sendJson(res, 200, { queue });
+          return;
+        }
+
+        if (req.method === "POST" && queueAction === "send-now") {
+          const result = await runner.sendQueuedNow(task, queueId, mcpConfigPath);
+          sendJson(res, result.started || result.interrupted ? 202 : 200, result);
           return;
         }
       }

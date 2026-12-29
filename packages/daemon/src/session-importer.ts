@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import type {
+  ChatAttachment,
   DiscoveredExternalSession,
   HarnessId,
   ImportedSessionOrigin,
@@ -13,6 +14,46 @@ import type {
 
 export const MAX_SYNCED_EVENTS = 160;
 const MAX_TRANSCRIPT_BYTES = 35 * 1024 * 1024;
+const EXT_TO_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+export function stripInjectedImageNote(raw: string): {
+  cleanText: string;
+  attachments: ChatAttachment[];
+} {
+  const noteRegex = /\n*\[用户附带了本地图片[^\]]*\]/g;
+  const attachments: ChatAttachment[] = [];
+  const matches = raw.match(noteRegex);
+  if (matches) {
+    for (const block of matches) {
+      for (const line of block.split(/\r?\n/)) {
+        const m = line.match(/^\s*-\s+(.+\.(?:png|jpe?g|webp|gif))\s*$/i);
+        if (!m) continue;
+        const filePath = m[1].trim();
+        if (filePath.includes("/.hando/attachments/") || filePath.includes("\\.hando\\attachments\\")) {
+          const filename = basename(filePath);
+          const ext = extname(filename).toLowerCase();
+          attachments.push({
+            id: filename.replace(/\.[^.]+$/, ""),
+            kind: "image",
+            name: filename,
+            mimeType: EXT_TO_MIME[ext] ?? "image/png",
+            filePath,
+            url: `/api/attachments/${encodeURIComponent(filename)}`,
+            size: existsSync(filePath) ? statSync(filePath).size : 0,
+          });
+        }
+      }
+    }
+  }
+  const cleanText = raw.replace(noteRegex, "").trim();
+  return { cleanText, attachments };
+}
 
 export interface ParsedExternalSession {
   meta: DiscoveredExternalSession;
@@ -519,7 +560,12 @@ function parseClaudeSessionFile(
           .trim();
       }
       if (text && !text.startsWith("<command-name>") && !text.startsWith("<local-command-")) {
-        if (!firstUserText) firstUserText = text;
+        const { cleanText, attachments } = stripInjectedImageNote(text);
+        const displayText =
+          cleanText === "请查看我附带的图片并结合上下文回复。" && attachments.length > 0
+            ? ""
+            : cleanText;
+        if (!firstUserText) firstUserText = displayText || text;
         messageCount++;
         pendingThinking = "";
         if (includeEvents) {
@@ -529,7 +575,8 @@ function parseClaudeSessionFile(
             harnessId: "claude-code",
             timestamp: ts,
             type: "user_message",
-            content: text,
+            content: displayText,
+            attachments: attachments.length > 0 ? attachments : undefined,
           });
         }
       }
@@ -702,9 +749,14 @@ function parseAgyTranscriptFile(
     }
 
     if (type === "USER_INPUT" && typeof obj.content === "string" && obj.content.trim()) {
-      const text = stripPromptXmlWrappers(obj.content);
-      if (text) {
-        if (!firstUserText) firstUserText = text;
+      const stripped = stripPromptXmlWrappers(obj.content);
+      const { cleanText, attachments } = stripInjectedImageNote(stripped);
+      const displayText =
+        cleanText === "请查看我附带的图片并结合上下文回复。" && attachments.length > 0
+          ? ""
+          : cleanText;
+      if (displayText || attachments.length > 0) {
+        if (!firstUserText) firstUserText = displayText || "图片消息";
         messageCount++;
         pendingThinking = "";
         if (includeEvents) {
@@ -714,7 +766,8 @@ function parseAgyTranscriptFile(
             harnessId: "agy",
             timestamp: ts,
             type: "user_message",
-            content: text,
+            content: displayText,
+            attachments: attachments.length > 0 ? attachments : undefined,
           });
         }
       }

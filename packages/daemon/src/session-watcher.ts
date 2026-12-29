@@ -6,6 +6,7 @@ import type { StateStore } from "./store.js";
 
 export interface SessionWatcherCallbacks {
   onTaskUpdated: (task: TaskWorkspace) => void;
+  isTaskRunning?: (taskId: string) => boolean;
 }
 
 interface WatchedTaskEntry {
@@ -69,6 +70,10 @@ export class SessionWatcher {
 
   getWatchedTaskIds(): string[] {
     return Array.from(this.watchedTasks.keys());
+  }
+
+  isWatching(taskId: string): boolean {
+    return this.watchedTasks.has(taskId);
   }
 
   watch(client: WebSocket, taskId: string): void {
@@ -268,6 +273,11 @@ export class SessionWatcher {
     entry.debounceTimer = setTimeout(() => {
       entry.debounceTimer = undefined;
       if (this.watchedTasks.get(entry.taskId) !== entry || entry.clients.size === 0) {
+        return;
+      }
+      // Do NOT clobber live token-by-token HarnessRunner streaming on an imported session!
+      // Once HarnessRunner finishes, server.ts triggers syncOnce(taskId) cleanly.
+      if (this.callbacks.isTaskRunning?.(entry.taskId)) {
         return;
       }
       entry.lastStatSig = getFileStatSig(entry.sourcePath);

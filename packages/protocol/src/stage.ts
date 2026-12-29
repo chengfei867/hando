@@ -1,5 +1,5 @@
 import type { HarnessId, HarnessModelConfig } from "./harness.js";
-import type { TaskWorkspace, UnifiedEvent } from "./session.js";
+import type { QueuedPromptItem, TaskWorkspace, UnifiedEvent } from "./session.js";
 
 export type StageTab = "browser" | "terminal" | "diff";
 
@@ -37,6 +37,11 @@ export type WsServerMessage =
       events: UnifiedEvent[];
       syncedAt: string;
       watching: boolean;
+    }
+  | {
+      type: "task_queue_updated";
+      taskId: string;
+      queue: QueuedPromptItem[];
     }
   | {
       type: "task_event_patch";

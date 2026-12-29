@@ -78,6 +78,16 @@ export interface ChatAttachment {
   size: number;
 }
 
+export interface QueuedPromptItem {
+  id: string;
+  taskId: string;
+  prompt: string;
+  attachments?: ChatAttachment[];
+  harnessId?: HarnessId;
+  model?: string;
+  createdAt: string;
+}
+
 export interface BaseUnifiedEvent {
   id: string;
   taskId: string;

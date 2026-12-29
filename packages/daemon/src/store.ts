@@ -27,6 +27,10 @@ const EXT_TO_IMAGE_MIME: Record<string, string> = {
   ".gif": "image/gif",
 };
 
+function normalizeMessageForDedup(content: string): string {
+  return content.replace(/\n*\[用户附带了本地图片[^\]]*\]/g, "").trim();
+}
+
 export interface PersistedState {
   version: 1;
   tasks: TaskWorkspace[];
@@ -209,22 +213,34 @@ export class StateStore {
     const nativeAttachmentsByContent = new Map<string, ChatAttachment[]>();
     for (const evt of prevEvents) {
       if (evt.type === "user_message" && evt.attachments?.length) {
-        nativeAttachmentsByContent.set(evt.content.trim(), evt.attachments);
+        nativeAttachmentsByContent.set(normalizeMessageForDedup(evt.content), evt.attachments);
       }
     }
 
     const normalizedSyncedEvents = syncedEvents.map((evt) => {
-      if (evt.type === "user_message" && !evt.attachments?.length) {
-        const matched = nativeAttachmentsByContent.get(evt.content.trim());
-        if (matched) return { ...evt, attachments: matched };
+      if (evt.type === "user_message") {
+        const clean = normalizeMessageForDedup(evt.content);
+        if (!evt.attachments?.length) {
+          const matched = nativeAttachmentsByContent.get(clean);
+          if (matched) return { ...evt, content: clean, attachments: matched };
+        }
+        if (clean !== evt.content) {
+          return { ...evt, content: clean };
+        }
       }
       return evt;
     });
 
     const syncedContentKeys = new Set<string>();
+    const syncedAttachmentPaths = new Set<string>();
     for (const evt of normalizedSyncedEvents) {
-      if (evt.type === "user_message" || evt.type === "assistant_message") {
-        syncedContentKeys.add(`${evt.type}::${evt.content.trim()}`);
+      if (evt.type === "user_message") {
+        syncedContentKeys.add(`user_message::${normalizeMessageForDedup(evt.content)}`);
+        for (const att of evt.attachments ?? []) {
+          syncedAttachmentPaths.add(att.filePath);
+        }
+      } else if (evt.type === "assistant_message") {
+        syncedContentKeys.add(`assistant_message::${evt.content.trim()}`);
       }
     }
 
@@ -232,8 +248,34 @@ export class StateStore {
       if (evt.id.startsWith("evt_sync_") || evt.id.startsWith("evt_imp_")) {
         return false;
       }
-      if (evt.type === "user_message" || evt.type === "assistant_message") {
-        if (syncedContentKeys.has(`${evt.type}::${evt.content.trim()}`)) {
+      // Always preserve Hando-native meta events
+      if (
+        evt.type === "handoff_created" ||
+        evt.type === "system_notice" ||
+        evt.type === "approval_request"
+      ) {
+        return true;
+      }
+      // When disk transcript already synced events, drop ephemeral Hando-run execution traces
+      // (tool_call / tool_result / plan_steps / empty thinking placeholders) to prevent duplicates
+      if (normalizedSyncedEvents.length > 0) {
+        if (evt.type === "tool_call" || evt.type === "tool_result" || evt.type === "plan_steps") {
+          return false;
+        }
+        if (evt.type === "assistant_message" && !evt.content.trim()) {
+          return false;
+        }
+      }
+      if (evt.type === "user_message") {
+        const norm = normalizeMessageForDedup(evt.content);
+        if (syncedContentKeys.has(`user_message::${norm}`)) {
+          return false;
+        }
+        if (evt.attachments?.some((att) => syncedAttachmentPaths.has(att.filePath))) {
+          return false;
+        }
+      } else if (evt.type === "assistant_message") {
+        if (syncedContentKeys.has(`assistant_message::${evt.content.trim()}`)) {
           return false;
         }
       }
@@ -403,6 +445,7 @@ function areEventListsEqual(a: UnifiedEvent[], b: UnifiedEvent[]): boolean {
     }
     if (ea.type === "user_message" && eb.type === "user_message") {
       if (ea.content !== eb.content) return false;
+      if ((ea.attachments?.length ?? 0) !== (eb.attachments?.length ?? 0)) return false;
     } else if (ea.type === "assistant_message" && eb.type === "assistant_message") {
       if (ea.content !== eb.content || ea.thinking !== eb.thinking || ea.model !== eb.model) {
         return false;

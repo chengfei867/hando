@@ -58,6 +58,7 @@ import type {
   HarnessDetectionResult,
   HarnessId,
   HarnessModelConfig,
+  QueuedPromptItem,
   StageTab,
   TaskWorkspace,
   UnifiedEvent,
@@ -67,7 +68,7 @@ import type {
 import { createHandoTheme, HARNESS_ACCENTS } from "./theme.js";
 import { AgentWorkspaceTree } from "./components/AgentWorkspaceTree.js";
 import { BrowserStagePane } from "./components/BrowserStagePane.js";
-import { ChatComposer, type ComposerMode } from "./components/ChatComposer.js";
+import { ChatComposer, type ComposerMode, type DeliveryMode } from "./components/ChatComposer.js";
 import { ChatTimeline, groupTimelineEvents } from "./components/ChatTimeline.js";
 import { DiffStagePane, type GitSnapshotData } from "./components/DiffStagePane.js";
 import { ForkCompareDialog } from "./components/ForkCompareDialog.js";
@@ -124,6 +125,7 @@ export function App() {
   const [harnessModels, setHarnessModels] = useState<HarnessModelConfig>({});
   const [tasks, setTasks] = useState<TaskWorkspace[]>([]);
   const [eventsByTask, setEventsByTask] = useState<Record<string, UnifiedEvent[]>>({});
+  const [queuedByTask, setQueuedByTask] = useState<Record<string, QueuedPromptItem[]>>({});
   const [forkGroups, setForkGroups] = useState<ForkCompareGroup[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string>(() => readSavedTaskId());
   const [workspaceRoot, setWorkspaceRoot] = useState<string>("");
@@ -260,6 +262,7 @@ export function App() {
         const tData = (await tRes.json()) as {
           tasks: TaskWorkspace[];
           eventsByTask?: Record<string, UnifiedEvent[]>;
+          queuedByTask?: Record<string, QueuedPromptItem[]>;
           forkGroups?: ForkCompareGroup[];
           harnessModels?: HarnessModelConfig;
         };
@@ -270,6 +273,7 @@ export function App() {
         setHarnessModels(hData.harnessModels ?? tData.harnessModels ?? {});
         setTasks(tData.tasks);
         setEventsByTask(tData.eventsByTask ?? {});
+        setQueuedByTask(tData.queuedByTask ?? {});
         setForkGroups(tData.forkGroups ?? []);
         const savedId = readSavedTaskId();
         setSelectedTaskId((prev) => {
@@ -390,6 +394,11 @@ export function App() {
             ...prev,
             [msg.taskId]: { watching: msg.watching, syncedAt: msg.syncedAt },
           }));
+          return;
+        }
+
+        if (msg.type === "task_queue_updated") {
+          setQueuedByTask((prev) => ({ ...prev, [msg.taskId]: msg.queue }));
           return;
         }
 
@@ -603,7 +612,11 @@ export function App() {
   }
 
   const dispatchPrompt = useCallback(
-    async (promptText: string, attachments?: ChatAttachment[]) => {
+    async (
+      promptText: string,
+      attachments?: ChatAttachment[],
+      deliveryMode?: DeliveryMode,
+    ) => {
       if (!selectedTask || (!promptText.trim() && !attachments?.length)) return;
       const res = await fetch(`/api/tasks/${encodeURIComponent(selectedTask.id)}/run`, {
         method: "POST",
@@ -612,11 +625,33 @@ export function App() {
           prompt: promptText.trim(),
           attachments: attachments?.length ? attachments : undefined,
           harnessId: selectedTask.activeHarnessId,
+          deliveryMode,
         }),
       });
       if (res.ok) {
-        const data = (await res.json()) as { started: boolean; error?: string };
-        if (!data.started && data.error) {
+        const data = (await res.json()) as {
+          started: boolean;
+          queued?: boolean;
+          interrupted?: boolean;
+          queue?: QueuedPromptItem[];
+          error?: string;
+        };
+        if (Array.isArray(data.queue)) {
+          setQueuedByTask((prev) => ({ ...prev, [selectedTask.id]: data.queue! }));
+        }
+        if (data.queued) {
+          setToast(
+            isZhRef.current
+              ? "已加入待发送队列，当前轮结束后自动执行"
+              : "Added to follow-up queue",
+          );
+        } else if (data.interrupted) {
+          setToast(
+            isZhRef.current
+              ? "已打断当前执行，正在立即发送补充指令…"
+              : "Interrupting current run to send follow-up…",
+          );
+        } else if (!data.started && data.error) {
           setToast(data.error);
         }
       }
@@ -625,7 +660,12 @@ export function App() {
   );
 
   const handleComposerSubmit = useCallback(
-    async (mode: ComposerMode, text: string, attachments?: ChatAttachment[]) => {
+    async (
+      mode: ComposerMode,
+      text: string,
+      attachments?: ChatAttachment[],
+      deliveryMode?: DeliveryMode,
+    ) => {
       if (!selectedTask || (!text.trim() && !attachments?.length)) return;
       const trimmed = text.trim();
 
@@ -656,9 +696,49 @@ export function App() {
         return;
       }
 
-      await dispatchPrompt(trimmed, attachments);
+      await dispatchPrompt(trimmed, attachments, deliveryMode);
     },
     [selectedTask, dispatchPrompt],
+  );
+
+  const handleRemoveQueued = useCallback(
+    async (queueId: string) => {
+      if (!selectedTask) return;
+      const res = await fetch(
+        `/api/tasks/${encodeURIComponent(selectedTask.id)}/queue/${encodeURIComponent(queueId)}`,
+        { method: "DELETE" },
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { queue: QueuedPromptItem[] };
+        setQueuedByTask((prev) => ({ ...prev, [selectedTask.id]: data.queue }));
+      }
+    },
+    [selectedTask],
+  );
+
+  const handleSendQueuedNow = useCallback(
+    async (queueId: string) => {
+      if (!selectedTask) return;
+      const res = await fetch(
+        `/api/tasks/${encodeURIComponent(selectedTask.id)}/queue/${encodeURIComponent(queueId)}/send-now`,
+        { method: "POST" },
+      );
+      if (res.ok) {
+        const data = (await res.json()) as {
+          interrupted?: boolean;
+          queue: QueuedPromptItem[];
+        };
+        setQueuedByTask((prev) => ({ ...prev, [selectedTask.id]: data.queue }));
+        if (data.interrupted) {
+          setToast(
+            isZhRef.current
+              ? "已打断当前执行，正在立即发送该待发消息…"
+              : "Interrupted current run and sending queued message…",
+          );
+        }
+      }
+    },
+    [selectedTask],
   );
 
   const handleStopRun = useCallback(async () => {
@@ -1570,16 +1650,19 @@ export function App() {
                 )}
               </Box>
 
-              {/* Isolated Gemini-inspired composer (zero lag on typing, supports image paste/drop) */}
+              {/* Isolated Gemini-inspired composer (zero lag on typing, supports image paste/drop & mid-run queue/interrupt) */}
               <ChatComposer
                 disabled={!selectedTask}
                 isTaskRunning={isTaskRunning}
                 harnessLabel={
                   selectedTask ? getHarnessLabel(selectedTask.activeHarnessId) : "Agent"
                 }
+                queuedItems={selectedTask ? (queuedByTask[selectedTask.id] ?? []) : []}
                 isZh={isZh}
                 onSubmit={handleComposerSubmit}
                 onStopRun={handleStopRun}
+                onRemoveQueued={handleRemoveQueued}
+                onSendQueuedNow={handleSendQueuedNow}
                 onOpenTerminal={handleOpenTerminalFromComposer}
                 onNotify={setToast}
               />

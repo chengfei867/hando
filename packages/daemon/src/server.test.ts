@@ -5,7 +5,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { WebSocket } from "ws";
-import type { UnifiedEvent, WsServerMessage } from "@hando/protocol";
+import { HarnessRegistry, type HarnessAdapter } from "@hando/adapters";
+import type {
+  HarnessDetectionResult,
+  HarnessLaunchPlan,
+  HarnessLaunchRequest,
+  QueuedPromptItem,
+  UnifiedEvent,
+  WsServerMessage,
+} from "@hando/protocol";
 import { createDaemonServer } from "./server.js";
 
 test("daemon supports health, persistence, handoff, fork-compare, and browser MCP metadata", async () => {
@@ -356,14 +364,14 @@ test("imported session supports lazy on-demand live sync via WebSocket and stops
     const traversalRes = await fetch(`${baseUrl}/api/attachments/..%2Fstate.json`);
     assert.equal(traversalRes.status, 404);
 
-    // 6. Manual one-shot POST /api/tasks/:id/sync still works without leaving watchers active
+    // 6. Manual one-shot POST /api/tasks/:id/sync deduplicates injected image-note prompts
     appendFileSync(
       transcriptPath,
       `${JSON.stringify({
         step_index: 5,
         type: "USER_INPUT",
         created_at: "2026-12-29T10:02:00Z",
-        content: "手动同步验证消息",
+        content: `手动同步验证消息\n\n[用户附带了本地图片，请使用 read_file 读取以下图片文件查看内容：\n- ${uploaded.attachment.filePath}\n]`,
       })}\n`,
       "utf-8",
     );
@@ -376,13 +384,178 @@ test("imported session supports lazy on-demand live sync via WebSocket and stops
     };
     assert.equal(manualData.changed, true);
     assert.equal(manualData.watching, false);
-    assert.ok(
-      manualData.events.some(
-        (e) => e.type === "user_message" && e.content === "手动同步验证消息",
-      ),
+    const syncedUserMsgs = manualData.events.filter(
+      (e) => e.type === "user_message" && e.content === "手动同步验证消息",
     );
+    assert.equal(syncedUserMsgs.length, 1);
+    assert.ok(!syncedUserMsgs[0].content.includes("[用户附带了本地图片"));
   } finally {
     ws?.close();
+    await shutdown();
+    rmSync(tempDataDir, { recursive: true, force: true });
+  }
+});
+
+test("supports mid-run follow-up queue, delete, immediate interrupt, and auto-drain", async () => {
+  const tempDataDir = mkdtempSync(join(tmpdir(), "hando-queue-test-"));
+
+  const mockAdapter: HarnessAdapter = {
+    descriptor: {
+      id: "custom",
+      displayName: "Mock Agent",
+      vendor: "Test",
+      description: "Slow mock harness for queue & interrupt testing",
+      binaries: [process.execPath],
+      defaultTransport: "pty",
+      supportedTransports: ["pty"],
+      capabilities: {
+        structuredStream: false,
+        acp: false,
+        approvals: false,
+        mcp: false,
+        resumeSession: false,
+        ptyFallback: true,
+      },
+      homepage: "https://example.com",
+    },
+    async detect(): Promise<HarnessDetectionResult> {
+      return {
+        id: "custom",
+        descriptor: this.descriptor,
+        installed: true,
+        binaryName: process.execPath,
+        binaryPath: process.execPath,
+        detectedTransports: ["pty"],
+        discoveredModels: [],
+        checkedAt: new Date().toISOString(),
+      };
+    },
+    async buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan> {
+      const prompt = request.prompt ?? "";
+      const delayMs = prompt.includes("SLOW") ? 3000 : 120;
+      return {
+        command: process.execPath,
+        args: [
+          "-e",
+          `setTimeout(() => { console.log("DONE:" + process.argv[1]); }, ${delayMs});`,
+          prompt,
+        ],
+        cwd: request.cwd,
+        transport: "pty",
+      };
+    },
+  };
+
+  const registry = new HarnessRegistry().register(mockAdapter);
+  const { server, shutdown } = createDaemonServer({
+    workspaceRoot: process.cwd(),
+    dataDir: tempDataDir,
+    cdpPort: 9335,
+    registry,
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const createRes = await fetch(`${baseUrl}/api/tasks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "Queue Test", activeHarnessId: "custom" }),
+    });
+    assert.equal(createRes.status, 201);
+    const { task } = (await createRes.json()) as { task: { id: string } };
+
+    // 1. Start slow run
+    const run1 = await fetch(`${baseUrl}/api/tasks/${task.id}/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "SLOW_TASK_1", harnessId: "custom" }),
+    });
+    assert.equal(run1.status, 202);
+
+    // 2. Enqueue two follow-ups while running
+    const q1Res = await fetch(`${baseUrl}/api/tasks/${task.id}/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "QUEUED_DROP_ME", harnessId: "custom", deliveryMode: "queue" }),
+    });
+    assert.equal(q1Res.status, 202);
+    const q1Data = (await q1Res.json()) as {
+      queued: boolean;
+      queuedItem: QueuedPromptItem;
+      queue: QueuedPromptItem[];
+    };
+    assert.equal(q1Data.queued, true);
+    assert.equal(q1Data.queue.length, 1);
+
+    const q2Res = await fetch(`${baseUrl}/api/tasks/${task.id}/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "QUEUED_AUTO_DRAIN", harnessId: "custom", deliveryMode: "queue" }),
+    });
+    assert.equal(q2Res.status, 202);
+    const q2Data = (await q2Res.json()) as { queue: QueuedPromptItem[] };
+    assert.equal(q2Data.queue.length, 2);
+
+    // 3. Remove first queued item
+    const delRes = await fetch(`${baseUrl}/api/tasks/${task.id}/queue/${q1Data.queuedItem.id}`, {
+      method: "DELETE",
+    });
+    assert.equal(delRes.status, 200);
+    const delData = (await delRes.json()) as { queue: QueuedPromptItem[] };
+    assert.equal(delData.queue.length, 1);
+    assert.equal(delData.queue[0].prompt, "QUEUED_AUTO_DRAIN");
+
+    // 4. Interrupt active slow run with immediate steering prompt
+    const steerRes = await fetch(`${baseUrl}/api/tasks/${task.id}/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        prompt: "STEER_NOW",
+        harnessId: "custom",
+        deliveryMode: "interrupt",
+      }),
+    });
+    assert.equal(steerRes.status, 202);
+    const steerData = (await steerRes.json()) as { interrupted: boolean };
+    assert.equal(steerData.interrupted, true);
+
+    // 5. Wait for STEER_NOW and then QUEUED_AUTO_DRAIN to finish automatically
+    let finalEvents: UnifiedEvent[] = [];
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      const stateRes = await fetch(`${baseUrl}/api/tasks`);
+      const stateData = (await stateRes.json()) as {
+        eventsByTask: Record<string, UnifiedEvent[]>;
+        queuedByTask: Record<string, QueuedPromptItem[]>;
+      };
+      finalEvents = stateData.eventsByTask[task.id] ?? [];
+      const hasAutoDrainDone = finalEvents.some(
+        (e) => e.type === "assistant_message" && e.content.includes("DONE:QUEUED_AUTO_DRAIN"),
+      );
+      if (hasAutoDrainDone) {
+        assert.equal(stateData.queuedByTask[task.id]?.length ?? 0, 0);
+        break;
+      }
+    }
+
+    assert.ok(
+      finalEvents.some((e) => e.type === "assistant_message" && e.content.includes("DONE:STEER_NOW")),
+      "Steering prompt should execute immediately after interrupt",
+    );
+    assert.ok(
+      finalEvents.some(
+        (e) => e.type === "assistant_message" && e.content.includes("DONE:QUEUED_AUTO_DRAIN"),
+      ),
+      "Remaining queued prompt should auto-drain after steering finishes",
+    );
+    assert.ok(
+      !finalEvents.some((e) => e.type === "user_message" && e.content === "QUEUED_DROP_ME"),
+      "Removed queued item should never execute",
+    );
+  } finally {
     await shutdown();
     rmSync(tempDataDir, { recursive: true, force: true });
   }
