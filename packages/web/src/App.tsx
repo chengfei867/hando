@@ -420,6 +420,14 @@ export function App() {
       ws.onopen = () => {
         setDaemonError(null);
         setWsConnected(true);
+        // Keep harness descriptors fresh after daemon restarts or Vite HMR without requiring Cmd+R
+        void fetch("/api/harnesses")
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data: { harnesses?: HarnessDetectionResult[]; harnessModels?: HarnessModelConfig } | null) => {
+            if (data?.harnesses) setHarnesses(data.harnesses);
+            if (data?.harnessModels) setHarnessModels(data.harnessModels);
+          })
+          .catch(() => {});
       };
 
       ws.onmessage = (evt) => {
