@@ -7,19 +7,24 @@ interface ChatMarkdownProps {
   content: string;
   onCopy?: (text: string) => void;
   isZh?: boolean;
+  subtle?: boolean;
 }
 
-export function ChatMarkdown({ content, onCopy, isZh = true }: ChatMarkdownProps) {
+export function ChatMarkdown({ content, onCopy, isZh = true, subtle = false }: ChatMarkdownProps) {
   return (
     <Box
       sx={{
-        fontSize: 14.5,
-        lineHeight: 1.75,
-        color: "text.primary",
+        fontSize: subtle ? 13 : 14.5,
+        lineHeight: subtle ? 1.65 : 1.75,
+        color: subtle ? "text.secondary" : "text.primary",
         wordBreak: "break-word",
         "& > *:first-of-type": { mt: 0 },
         "& > *:last-child": { mb: 0 },
-        "& p": { my: 1 },
+        "& p": { my: subtle ? 0.55 : 1 },
+        "& strong": {
+          fontWeight: 600,
+          color: subtle ? "text.primary" : undefined,
+        },
         "& h1, & h2, & h3": {
           mt: 2,
           mb: 1,

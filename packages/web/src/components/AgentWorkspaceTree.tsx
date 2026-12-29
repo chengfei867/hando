@@ -5,6 +5,7 @@ import {
   Chip,
   CircularProgress,
   Collapse,
+  Divider,
   IconButton,
   InputBase,
   Stack,
@@ -18,17 +19,31 @@ import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
-import type { HarnessDetectionResult, HarnessId, TaskWorkspace } from "@hando/protocol";
+import CallSplitRoundedIcon from "@mui/icons-material/CallSplitRounded";
+import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
+import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
+import type {
+  ForkCompareGroup,
+  HarnessDetectionResult,
+  HarnessId,
+  HarnessModelConfig,
+  TaskWorkspace,
+} from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
 
 interface AgentWorkspaceTreeProps {
   harnesses: HarnessDetectionResult[];
+  harnessModels: HarnessModelConfig;
   tasks: TaskWorkspace[];
+  forkGroups: ForkCompareGroup[];
   selectedTaskId: string;
   scanningHarnesses: boolean;
+  expandAllSignal: number;
   onSelectTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
   onNewTaskForWorkspace: (harnessId: HarnessId, repoPath?: string) => void;
+  onOpenForkGroup: (groupId: string) => void;
+  onOpenModelSettings: () => void;
   onRefreshHarnesses: () => void;
   isZh: boolean;
 }
@@ -41,29 +56,56 @@ function workspaceDisplayName(repoPath: string): string {
 
 export function AgentWorkspaceTree({
   harnesses,
+  harnessModels,
   tasks,
+  forkGroups,
   selectedTaskId,
   scanningHarnesses,
+  expandAllSignal,
   onSelectTask,
   onDeleteTask,
   onNewTaskForWorkspace,
+  onOpenForkGroup,
+  onOpenModelSettings,
   onRefreshHarnesses,
   isZh,
 }: AgentWorkspaceTreeProps) {
   const [filterText, setFilterText] = useState("");
-  const [expandedAgents, setExpandedAgents] = useState<Record<string, boolean>>({
-    "claude-code": true,
-    codex: true,
-    agy: true,
-  });
+  const [expandedAgents, setExpandedAgents] = useState<Record<string, boolean>>({});
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
+  const [harnessesPanelOpen, setHarnessesPanelOpen] = useState(true);
 
-  // Auto-expand the active task's Agent & Workspace so newly forked/transferred/imported tasks are immediately visible
+  // Point 5: Only display installed harnesses (or harnesses that already own sessions)
+  const visibleHarnesses = useMemo(() => {
+    const ownedIds = new Set(tasks.map((t) => t.activeHarnessId));
+    const filtered = harnesses.filter((h) => h.installed || ownedIds.has(h.id));
+    return filtered.length > 0 ? filtered : harnesses.filter((h) => h.installed);
+  }, [harnesses, tasks]);
+
+  // Point 4: Whenever new sessions are imported (expandAllSignal increments), auto-expand all agents & workspaces
+  useEffect(() => {
+    if (expandAllSignal === 0) return;
+    const nextAgents: Record<string, boolean> = {};
+    const nextWorkspaces: Record<string, boolean> = {};
+    for (const h of visibleHarnesses) {
+      nextAgents[h.id] = true;
+    }
+    for (const t of tasks) {
+      nextAgents[t.activeHarnessId] = true;
+      nextWorkspaces[`${t.activeHarnessId}::${t.repoPath}`] = true;
+    }
+    setExpandedAgents(nextAgents);
+    setExpandedWorkspaces(nextWorkspaces);
+  }, [expandAllSignal, visibleHarnesses, tasks]);
+
+  // Auto-expand active task's Agent & Workspace
   useEffect(() => {
     const active = tasks.find((t) => t.id === selectedTaskId);
     if (!active) return;
     const wsKey = `${active.activeHarnessId}::${active.repoPath}`;
-    setExpandedAgents((prev) => (prev[active.activeHarnessId] ? prev : { ...prev, [active.activeHarnessId]: true }));
+    setExpandedAgents((prev) =>
+      prev[active.activeHarnessId] ? prev : { ...prev, [active.activeHarnessId]: true },
+    );
     setExpandedWorkspaces((prev) => (prev[wsKey] ? prev : { ...prev, [wsKey]: true }));
   }, [selectedTaskId, tasks]);
 
@@ -71,7 +113,7 @@ export function AgentWorkspaceTree({
 
   const groupedByAgent = useMemo(() => {
     const map = new Map<HarnessId, Map<string, TaskWorkspace[]>>();
-    for (const h of harnesses) {
+    for (const h of visibleHarnesses) {
       map.set(h.id, new Map());
     }
 
@@ -91,7 +133,7 @@ export function AgentWorkspaceTree({
     }
 
     return map;
-  }, [harnesses, tasks, query]);
+  }, [visibleHarnesses, tasks, query]);
 
   function toggleAgent(id: HarnessId) {
     setExpandedAgents((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -145,84 +187,75 @@ export function AgentWorkspaceTree({
         </Box>
       )}
 
-      <Box sx={{ flex: 1, overflowY: "auto", pr: 0.25 }}>
-        <Stack spacing={0.4}>
-          {harnesses.map((h) => {
+      {/* Main Scrollable Tree Area */}
+      <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto", pr: 0.25 }}>
+        <Stack spacing={0.45}>
+          {visibleHarnesses.map((h) => {
             const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
             const wsMap = groupedByAgent.get(h.id) ?? new Map<string, TaskWorkspace[]>();
-            const totalSessions = Array.from(wsMap.values()).reduce((sum, list) => sum + list.length, 0);
+            const totalSessions = Array.from(wsMap.values()).reduce(
+              (sum, list) => sum + list.length,
+              0,
+            );
             const isOpen = query ? totalSessions > 0 : Boolean(expandedAgents[h.id]);
 
             return (
               <Box key={h.id}>
-                {/* Level 1: Agent Harness */}
-                <Tooltip
-                  placement="right"
-                  title={
-                    h.installed
-                      ? `${h.binaryPath} (${h.detectedTransports.join(", ")})`
-                      : isZh
-                        ? `未在 PATH 中检测到 (${h.descriptor.binaries.join(" / ")})`
-                        : `Not found (${h.descriptor.binaries.join(" / ")})`
-                  }
+                {/* Level 1: Installed Agent Harness */}
+                <Stack
+                  direction="row"
+                  alignItems="center"
+                  spacing={0.75}
+                  onClick={() => toggleAgent(h.id)}
+                  sx={{
+                    px: 0.75,
+                    py: 0.7,
+                    borderRadius: "10px",
+                    cursor: "pointer",
+                    userSelect: "none",
+                    transition: "background 150ms",
+                    "&:hover": { bgcolor: "action.hover" },
+                    "& .agent-add-btn": { opacity: 0, transition: "opacity 150ms" },
+                    "&:hover .agent-add-btn": { opacity: 0.85 },
+                  }}
                 >
-                  <Stack
-                    direction="row"
-                    alignItems="center"
-                    spacing={0.75}
-                    onClick={() => toggleAgent(h.id)}
+                  <ChevronRightRoundedIcon
                     sx={{
-                      px: 0.75,
-                      py: 0.7,
-                      borderRadius: "10px",
-                      cursor: "pointer",
-                      userSelect: "none",
-                      transition: "background 150ms",
-                      "&:hover": { bgcolor: "action.hover" },
-                      "& .agent-add-btn": { opacity: 0, transition: "opacity 150ms" },
-                      "&:hover .agent-add-btn": { opacity: 0.8 },
+                      fontSize: 17,
+                      color: "text.secondary",
+                      transform: isOpen ? "rotate(90deg)" : "none",
+                      transition: "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)",
+                    }}
+                  />
+                  <Avatar
+                    sx={{
+                      width: 20,
+                      height: 20,
+                      bgcolor: acc.bg,
+                      color: acc.fg,
+                      fontSize: 9.5,
+                      fontWeight: 700,
                     }}
                   >
-                    <ChevronRightRoundedIcon
-                      sx={{
-                        fontSize: 17,
-                        color: "text.secondary",
-                        transform: isOpen ? "rotate(90deg)" : "none",
-                        transition: "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)",
-                      }}
-                    />
-                    <Avatar
-                      sx={{
-                        width: 20,
-                        height: 20,
-                        bgcolor: acc.bg,
-                        color: acc.fg,
-                        fontSize: 9.5,
-                        fontWeight: 700,
-                      }}
-                    >
-                      {acc.short}
-                    </Avatar>
-                    <Typography variant="body2" fontWeight={600} fontSize={13} noWrap sx={{ flex: 1 }}>
-                      {h.descriptor.displayName}
+                    {acc.short}
+                  </Avatar>
+                  <Typography
+                    variant="body2"
+                    fontWeight={600}
+                    fontSize={13}
+                    noWrap
+                    sx={{ flex: 1 }}
+                  >
+                    {h.descriptor.displayName}
+                  </Typography>
+
+                  {totalSessions > 0 && (
+                    <Typography variant="caption" color="text.secondary" fontSize={11}>
+                      {totalSessions}
                     </Typography>
+                  )}
 
-                    <Box
-                      sx={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: "50%",
-                        bgcolor: h.installed ? "success.main" : "text.disabled",
-                        opacity: h.installed ? 1 : 0.4,
-                      }}
-                    />
-
-                    {totalSessions > 0 && (
-                      <Typography variant="caption" color="text.secondary" fontSize={11}>
-                        {totalSessions}
-                      </Typography>
-                    )}
-
+                  <Tooltip title={isZh ? "在该 Agent 下新建会话" : "New session"}>
                     <IconButton
                       className="agent-add-btn"
                       size="small"
@@ -234,8 +267,8 @@ export function AgentWorkspaceTree({
                     >
                       <AddRoundedIcon sx={{ fontSize: 15 }} />
                     </IconButton>
-                  </Stack>
-                </Tooltip>
+                  </Tooltip>
+                </Stack>
 
                 {/* Level 2: Workspaces under this Agent */}
                 <Collapse in={isOpen} timeout={180} unmountOnExit>
@@ -269,7 +302,7 @@ export function AgentWorkspaceTree({
                                   userSelect: "none",
                                   "&:hover": { bgcolor: "action.hover" },
                                   "& .ws-add-btn": { opacity: 0, transition: "opacity 150ms" },
-                                  "&:hover .ws-add-btn": { opacity: 0.8 },
+                                  "&:hover .ws-add-btn": { opacity: 0.85 },
                                 }}
                               >
                                 <ChevronRightRoundedIcon
@@ -346,6 +379,14 @@ export function AgentWorkspaceTree({
                                     >
                                       {task.status === "running" ? (
                                         <CircularProgress size={11} />
+                                      ) : task.forkGroupId ? (
+                                        <CallSplitRoundedIcon
+                                          sx={{
+                                            fontSize: 13,
+                                            color: selected ? "primary.main" : "secondary.main",
+                                            flexShrink: 0,
+                                          }}
+                                        />
                                       ) : (
                                         <ChatBubbleOutlineRoundedIcon
                                           sx={{
@@ -405,6 +446,210 @@ export function AgentWorkspaceTree({
             );
           })}
         </Stack>
+
+        {/* Point 8: Show Fork Compare groups directly in the left sidebar when created */}
+        {forkGroups.length > 0 && (
+          <Box sx={{ mt: 1.5, pt: 1.25, borderTop: "1px solid", borderColor: "divider" }}>
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              fontWeight={600}
+              fontSize={11.5}
+              sx={{ px: 1, mb: 0.5, display: "block" }}
+            >
+              {isZh ? "分叉对比组" : "Fork Comparisons"}
+            </Typography>
+            <Stack spacing={0.35}>
+              {forkGroups.slice(0, 6).map((group) => (
+                <Stack
+                  key={group.id}
+                  direction="row"
+                  alignItems="center"
+                  spacing={0.85}
+                  onClick={() => onOpenForkGroup(group.id)}
+                  sx={{
+                    px: 1,
+                    py: 0.6,
+                    borderRadius: "9px",
+                    cursor: "pointer",
+                    "&:hover": { bgcolor: "action.hover" },
+                  }}
+                >
+                  <CallSplitRoundedIcon sx={{ fontSize: 14, color: "primary.main", flexShrink: 0 }} />
+                  <Typography variant="body2" fontSize={12.5} noWrap sx={{ flex: 1 }}>
+                    {group.prompt}
+                  </Typography>
+                  <Chip
+                    size="small"
+                    label="A / B"
+                    variant="outlined"
+                    sx={{ height: 18, fontSize: 10, "& .MuiChip-label": { px: 0.6 } }}
+                  />
+                </Stack>
+              ))}
+            </Stack>
+          </Box>
+        )}
+      </Box>
+
+      {/* Point 2 & 5: Restored bottom pinned "Installed Harnesses" module with collapse downward toggle */}
+      <Divider sx={{ my: 1 }} />
+      <Box sx={{ flexShrink: 0 }}>
+        <Stack
+          direction="row"
+          alignItems="center"
+          justifyContent="space-between"
+          onClick={() => setHarnessesPanelOpen((v) => !v)}
+          sx={{
+            px: 1,
+            py: 0.45,
+            mb: harnessesPanelOpen ? 0.6 : 0,
+            borderRadius: "8px",
+            cursor: "pointer",
+            userSelect: "none",
+            "&:hover": { bgcolor: "action.hover" },
+          }}
+        >
+          <Stack direction="row" spacing={0.75} alignItems="center">
+            <KeyboardArrowDownRoundedIcon
+              sx={{
+                fontSize: 17,
+                color: "text.secondary",
+                transform: harnessesPanelOpen ? "none" : "rotate(180deg)",
+                transition: "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)",
+              }}
+            />
+            <Typography variant="caption" color="text.secondary" fontWeight={600} fontSize={11.5}>
+              {isZh
+                ? `已接入 Harness (${visibleHarnesses.length})`
+                : `Connected Harnesses (${visibleHarnesses.length})`}
+            </Typography>
+          </Stack>
+
+          <Stack direction="row" spacing={0.5} alignItems="center">
+            {!harnessesPanelOpen && (
+              <Stack direction="row" spacing={-0.4}>
+                {visibleHarnesses.map((h) => {
+                  const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
+                  return (
+                    <Avatar
+                      key={`mini-${h.id}`}
+                      sx={{
+                        width: 17,
+                        height: 17,
+                        bgcolor: acc.bg,
+                        color: acc.fg,
+                        fontSize: 8,
+                        fontWeight: 700,
+                        border: "1.5px solid",
+                        borderColor: "background.default",
+                      }}
+                    >
+                      {acc.short}
+                    </Avatar>
+                  );
+                })}
+              </Stack>
+            )}
+            <Tooltip title={isZh ? "配置各 Agent 模型" : "Model settings"}>
+              <IconButton
+                size="small"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenModelSettings();
+                }}
+                sx={{ p: 0.35 }}
+              >
+                <TuneRoundedIcon sx={{ fontSize: 14 }} />
+              </IconButton>
+            </Tooltip>
+          </Stack>
+        </Stack>
+
+        <Collapse in={harnessesPanelOpen} timeout={200}>
+          <Stack spacing={0.5}>
+            {visibleHarnesses.map((h) => {
+              const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
+              const activeModel = harnessModels[h.id] || h.defaultModel;
+              return (
+                <Tooltip
+                  key={`bottom-${h.id}`}
+                  placement="right"
+                  title={
+                    h.binaryPath
+                      ? `${h.binaryPath} (${h.detectedTransports.join(", ")})`
+                      : h.descriptor.displayName
+                  }
+                >
+                  <Stack
+                    direction="row"
+                    alignItems="center"
+                    spacing={1}
+                    onClick={() => toggleAgent(h.id)}
+                    sx={{
+                      px: 1.1,
+                      py: 0.75,
+                      borderRadius: "10px",
+                      cursor: "pointer",
+                      bgcolor: (t) =>
+                        t.palette.mode === "dark"
+                          ? "rgba(255,255,255,0.035)"
+                          : "rgba(255,255,255,0.72)",
+                      border: "1px solid",
+                      borderColor: "divider",
+                      transition: "all 150ms ease",
+                      "&:hover": {
+                        borderColor: "primary.main",
+                        bgcolor: "background.paper",
+                      },
+                    }}
+                  >
+                    <Box
+                      sx={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: "50%",
+                        bgcolor: "success.main",
+                        flexShrink: 0,
+                      }}
+                    />
+                    <Box sx={{ flex: 1, minWidth: 0 }}>
+                      <Typography variant="body2" fontWeight={600} fontSize={12.5} noWrap>
+                        {h.descriptor.displayName}
+                      </Typography>
+                      {activeModel && (
+                        <Typography
+                          variant="caption"
+                          color="text.secondary"
+                          noWrap
+                          sx={{
+                            display: "block",
+                            fontSize: 10.5,
+                            fontFamily: '"JetBrains Mono", monospace',
+                          }}
+                        >
+                          {activeModel}
+                        </Typography>
+                      )}
+                    </Box>
+                    <Avatar
+                      sx={{
+                        width: 20,
+                        height: 20,
+                        bgcolor: acc.bg,
+                        color: acc.fg,
+                        fontSize: 9.5,
+                        fontWeight: 700,
+                      }}
+                    >
+                      {acc.short}
+                    </Avatar>
+                  </Stack>
+                </Tooltip>
+              );
+            })}
+          </Stack>
+        </Collapse>
       </Box>
     </Box>
   );

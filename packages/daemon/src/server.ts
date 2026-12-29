@@ -1,3 +1,6 @@
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createDefaultHarnessRegistry, type HarnessRegistry } from "@hando/adapters";
@@ -379,6 +382,59 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         return;
       }
 
+      if (req.method === "GET" && pathname === "/api/fs/list") {
+        const home = homedir();
+        const requested = url.searchParams.get("path")?.trim();
+        const currentPath = requested ? resolve(requested.replace(/^~(?=$|\/)/, home)) : home;
+
+        if (!existsSync(currentPath)) {
+          sendJson(res, 404, { error: "Directory not found" });
+          return;
+        }
+
+        const directories: Array<{ name: string; path: string; isGitRepo: boolean }> = [];
+        try {
+          const names = readdirSync(currentPath);
+          for (const name of names) {
+            if (name.startsWith(".")) continue;
+            const full = join(currentPath, name);
+            try {
+              if (!statSync(full).isDirectory()) continue;
+              directories.push({
+                name,
+                path: full,
+                isGitRepo: existsSync(join(full, ".git")),
+              });
+            } catch {
+              // skip unreadable entries
+            }
+          }
+        } catch {
+          // ignore permission errors
+        }
+
+        directories.sort((a, b) => {
+          if (a.isGitRepo !== b.isGitRepo) return a.isGitRepo ? -1 : 1;
+          return a.name.localeCompare(b.name);
+        });
+
+        const parentPath = dirname(currentPath);
+        const quickRoots = [
+          { label: "当前工作区", path: workspaceRoot },
+          { label: "workspace", path: join(home, "workspace") },
+          { label: "主目录 (~)", path: home },
+        ].filter((item, idx, arr) => existsSync(item.path) && arr.findIndex((x) => x.path === item.path) === idx);
+
+        sendJson(res, 200, {
+          currentPath,
+          parentPath: parentPath !== currentPath ? parentPath : null,
+          isGitRepo: existsSync(join(currentPath, ".git")),
+          directories: directories.slice(0, 120),
+          quickRoots,
+        });
+        return;
+      }
+
       if (req.method === "GET" && pathname === "/api/import/scan") {
         const maxPerHarness = Number(url.searchParams.get("limit") ?? "30");
         const parsed = scanExternalSessions(store.getTasks(), {
@@ -639,7 +695,8 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
 
       if (req.method === "POST" && pathname === "/api/fork-compare") {
         const body = await readJsonBody<{
-          sourceTaskId?: string;
+          sourceTaskId?: string | null;
+          repoPath?: string;
           prompt?: string;
           harnessA?: HarnessId;
           harnessB?: HarnessId;
@@ -647,9 +704,9 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           autoRun?: boolean;
         }>(req);
 
-        const sourceTask =
-          (body.sourceTaskId ? store.getTask(body.sourceTaskId) : undefined) ?? store.getTasks()[0];
-        const repoPath = sourceTask?.repoPath ?? workspaceRoot;
+        const hasSource = Boolean(body.sourceTaskId && body.sourceTaskId !== "none");
+        const sourceTask = hasSource && body.sourceTaskId ? store.getTask(body.sourceTaskId) : undefined;
+        const repoPath = body.repoPath?.trim() || sourceTask?.repoPath || workspaceRoot;
         const prompt = body.prompt?.trim();
         if (!prompt) {
           sendJson(res, 400, { error: "prompt is required" });
@@ -661,9 +718,31 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         const groupId = `fork_${randomUUID().slice(0, 8)}`;
         const timestamp = new Date().toISOString();
 
+        // If based on an existing session, compile shared context snapshot for both branches
+        let effectivePrompt = prompt;
+        if (sourceTask) {
+          const browser = browserManager.getState();
+          const ctx = await buildHandoffPacket({
+            taskId: sourceTask.id,
+            fromHarnessId: sourceTask.activeHarnessId,
+            toHarnessId: harnessA,
+            repoPath: sourceTask.repoPath,
+            worktreePath: sourceTask.worktreePath,
+            goal: sourceTask.title,
+            recentEvents: store.getEvents(sourceTask.id),
+            decisions: sourceTask.decisions,
+            deadEnds: sourceTask.deadEnds,
+            handoffNote: prompt,
+            browserCdpUrl: browser.cdpEndpoint,
+            browserCurrentUrl: browser.currentUrl,
+            locale: "zh",
+          });
+          effectivePrompt = `${ctx.markdown}\n\n---\n\n请基于以上上下文执行本次对比任务：\n${prompt}`;
+        }
+
         const createBranchTask = async (harnessId: HarnessId, label: string): Promise<TaskWorkspace> => {
           const taskId = `task_${randomUUID().slice(0, 8)}`;
-          const title = `[对比 ${label}] ${prompt.slice(0, 26)}`;
+          const title = `[对比 ${label}] ${prompt.slice(0, 24)}`;
           let worktreePath: string | undefined;
           let branch: string | undefined;
 
@@ -700,19 +779,19 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
             updatedAt: timestamp,
           };
 
-          store.addTask(task, [
-            {
-              id: `evt_${randomUUID().slice(0, 8)}`,
-              taskId,
-              harnessId,
-              timestamp,
-              type: "system_notice",
-              level: "info",
-              message: worktreePath
-                ? `分叉对比任务已就绪（独立分支 ${branch}）`
-                : `分叉对比任务已就绪（${harnessId}）`,
-            },
-          ]);
+          const initNotice: UnifiedEvent = {
+            id: `evt_${randomUUID().slice(0, 8)}`,
+            taskId,
+            harnessId,
+            timestamp,
+            type: "system_notice",
+            level: "info",
+            message: sourceTask
+              ? `基于会话「${sourceTask.title}」创建分叉对比 ${label}（分支 ${branch}）`
+              : `空白上下文分叉对比 ${label}（分支 ${branch}）`,
+          };
+
+          store.addTask(task, [initNotice]);
           broadcast({ type: "task_updated", task });
           return task;
         };
@@ -733,8 +812,20 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         store.addForkGroup(group);
 
         if (body.autoRun !== false) {
-          void runner.runPrompt({ task: leftTask, harnessId: harnessA, prompt, mcpConfigPath });
-          void runner.runPrompt({ task: rightTask, harnessId: harnessB, prompt, mcpConfigPath });
+          void runner.runPrompt({
+            task: leftTask,
+            harnessId: harnessA,
+            prompt: effectivePrompt,
+            mcpConfigPath,
+            isHandoffPayload: Boolean(sourceTask),
+          });
+          void runner.runPrompt({
+            task: rightTask,
+            harnessId: harnessB,
+            prompt: effectivePrompt,
+            mcpConfigPath,
+            isHandoffPayload: Boolean(sourceTask),
+          });
         }
 
         sendJson(res, 201, { group, leftTask, rightTask });

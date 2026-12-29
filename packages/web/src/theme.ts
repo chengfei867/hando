@@ -101,6 +101,9 @@ export function createHandoTheme(mode: PaletteMode) {
           paper: {
             borderRadius: "20px",
             backgroundImage: "none",
+            outline: "none",
+            "&:focus": { outline: "none" },
+            "&:focus-visible": { outline: "none" },
             boxShadow: isDark
               ? "0 24px 64px rgba(0,0,0,0.65)"
               : "0 24px 64px rgba(15,23,42,0.14)",

@@ -93,6 +93,251 @@ type PtyHandlers = {
   onExit?: (code: number | null) => void;
 };
 
+type TimelineRenderItem =
+  | { kind: "event"; event: UnifiedEvent }
+  | {
+      kind: "tool_group";
+      id: string;
+      steps: Array<{
+        id: string;
+        toolName: string;
+        inputSummary?: string;
+        outputSummary?: string;
+        ok?: boolean;
+      }>;
+    };
+
+function groupTimelineEvents(events: UnifiedEvent[]): TimelineRenderItem[] {
+  const result: TimelineRenderItem[] = [];
+  let currentGroup: Extract<TimelineRenderItem, { kind: "tool_group" }> | null = null;
+
+  for (const evt of events) {
+    if (evt.type === "tool_call" || evt.type === "tool_result") {
+      if (!currentGroup) {
+        currentGroup = { kind: "tool_group", id: `tg_${evt.id}`, steps: [] };
+        result.push(currentGroup);
+      }
+      if (evt.type === "tool_call") {
+        currentGroup.steps.push({
+          id: evt.id,
+          toolName: evt.toolName,
+          inputSummary: evt.inputSummary,
+        });
+      } else {
+        // Pair with latest open tool_call step if available so raw call_xxx UUIDs stay hidden
+        const openStep = [...currentGroup.steps]
+          .reverse()
+          .find((s) => s.outputSummary === undefined);
+        if (openStep) {
+          openStep.outputSummary = evt.outputSummary;
+          openStep.ok = evt.ok;
+        } else {
+          currentGroup.steps.push({
+            id: evt.id,
+            toolName: evt.toolName.startsWith("call_") ? "Tool" : evt.toolName,
+            outputSummary: evt.outputSummary,
+            ok: evt.ok,
+          });
+        }
+      }
+    } else {
+      currentGroup = null;
+      result.push({ kind: "event", event: evt });
+    }
+  }
+  return result;
+}
+
+function ThinkingDisclosure({
+  thinking,
+  streaming,
+  onCopy,
+  isZh,
+}: {
+  thinking: string;
+  streaming?: boolean;
+  onCopy: (text: string) => void;
+  isZh: boolean;
+}) {
+  const [open, setOpen] = useState(Boolean(streaming));
+
+  useEffect(() => {
+    if (streaming) setOpen(true);
+  }, [streaming]);
+
+  return (
+    <Box sx={{ mb: 1 }}>
+      <Button
+        size="small"
+        color="inherit"
+        onClick={() => setOpen((v) => !v)}
+        startIcon={
+          streaming ? (
+            <CircularProgress size={12} />
+          ) : (
+            <PsychologyOutlinedIcon sx={{ fontSize: 15, color: "primary.main" }} />
+          )
+        }
+        endIcon={
+          <ExpandMoreRoundedIcon
+            sx={{
+              fontSize: 16,
+              transform: open ? "rotate(180deg)" : "none",
+              transition: "transform 180ms ease",
+            }}
+          />
+        }
+        sx={{
+          px: 1,
+          py: 0.25,
+          minHeight: 28,
+          fontSize: 12,
+          color: "text.secondary",
+          borderRadius: "8px",
+          "&:hover": { bgcolor: "action.hover", color: "text.primary" },
+        }}
+      >
+        {streaming
+          ? isZh
+            ? "正在深度思考…"
+            : "Thinking…"
+          : isZh
+            ? "思考过程"
+            : "Thought process"}
+      </Button>
+      <Collapse in={open} timeout={180} unmountOnExit>
+        <Box
+          sx={{
+            mt: 0.5,
+            pl: 2,
+            py: 0.75,
+            borderLeft: "2px solid",
+            borderColor: "divider",
+          }}
+        >
+          <ChatMarkdown content={thinking} onCopy={onCopy} isZh={isZh} subtle />
+        </Box>
+      </Collapse>
+    </Box>
+  );
+}
+
+function ToolGroupDisclosure({
+  steps,
+  isRunning,
+  isZh,
+}: {
+  steps: Array<{
+    id: string;
+    toolName: string;
+    inputSummary?: string;
+    outputSummary?: string;
+    ok?: boolean;
+  }>;
+  isRunning: boolean;
+  isZh: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const uniqueTools = Array.from(new Set(steps.map((s) => s.toolName))).slice(0, 4);
+  const latestTool = steps[steps.length - 1]?.toolName ?? "Tool";
+
+  return (
+    <Box sx={{ pl: 5.25 }}>
+      <Button
+        size="small"
+        color="inherit"
+        onClick={() => setOpen((v) => !v)}
+        startIcon={
+          isRunning ? (
+            <CircularProgress size={12} />
+          ) : (
+            <BuildOutlinedIcon sx={{ fontSize: 14, color: "text.secondary" }} />
+          )
+        }
+        endIcon={
+          <ExpandMoreRoundedIcon
+            sx={{
+              fontSize: 16,
+              transform: open ? "rotate(180deg)" : "none",
+              transition: "transform 180ms ease",
+            }}
+          />
+        }
+        sx={{
+          px: 1.25,
+          py: 0.35,
+          minHeight: 30,
+          fontSize: 12,
+          color: "text.secondary",
+          borderRadius: "999px",
+          bgcolor: "action.hover",
+          "&:hover": { color: "text.primary" },
+        }}
+      >
+        {isRunning
+          ? isZh
+            ? `正在调用工具：${latestTool}（第 ${steps.length} 步）`
+            : `Running ${latestTool} (step ${steps.length})`
+          : isZh
+            ? `已完成 ${steps.length} 次工具调用（${uniqueTools.join("、")}）`
+            : `Completed ${steps.length} tool calls (${uniqueTools.join(", ")})`}
+      </Button>
+
+      <Collapse in={open} timeout={180} unmountOnExit>
+        <Stack spacing={1} sx={{ mt: 1, pl: 1.5, borderLeft: "2px solid", borderColor: "divider" }}>
+          {steps.map((step, idx) => (
+            <Paper
+              key={step.id}
+              variant="outlined"
+              sx={{ p: 1.25, borderRadius: "10px", bgcolor: "action.hover" }}
+            >
+              <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.5 }}>
+                <Typography variant="caption" fontWeight={600}>
+                  #{idx + 1} · {step.toolName}
+                </Typography>
+                {step.ok === false && (
+                  <Chip size="small" color="error" label="Error" sx={{ height: 18, fontSize: 10 }} />
+                )}
+              </Stack>
+              {step.inputSummary && (
+                <Box
+                  component="pre"
+                  sx={{
+                    m: 0,
+                    mb: step.outputSummary ? 0.75 : 0,
+                    fontSize: 11.5,
+                    fontFamily: '"JetBrains Mono", monospace',
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-word",
+                    color: "text.primary",
+                  }}
+                >
+                  {step.inputSummary}
+                </Box>
+              )}
+              {step.outputSummary && (
+                <Box
+                  component="pre"
+                  sx={{
+                    m: 0,
+                    fontSize: 11.5,
+                    fontFamily: '"JetBrains Mono", monospace',
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-word",
+                    color: "text.secondary",
+                  }}
+                >
+                  {step.outputSummary}
+                </Box>
+              )}
+            </Paper>
+          ))}
+        </Stack>
+      </Collapse>
+    </Box>
+  );
+}
+
 const EASE_SILK: [number, number, number, number] = [0.22, 1, 0.36, 1];
 
 export function App() {
@@ -135,8 +380,10 @@ export function App() {
     repoPath?: string;
   }>({});
   const [importOpen, setImportOpen] = useState(false);
+  const [expandAllSignal, setExpandAllSignal] = useState(0);
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
+  const [forkFocusGroupId, setForkFocusGroupId] = useState<string | undefined>(undefined);
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [expandedNotes, setExpandedNotes] = useState(false);
@@ -157,6 +404,17 @@ export function App() {
     () => (selectedTask ? (eventsByTask[selectedTask.id] ?? []) : []),
     [eventsByTask, selectedTask],
   );
+
+  const groupedTimeline = useMemo(() => groupTimelineEvents(currentEvents), [currentEvents]);
+
+  const recentWorkspaces = useMemo(() => {
+    const set = new Set<string>();
+    if (workspaceRoot) set.add(workspaceRoot);
+    for (const t of tasks) {
+      if (t.repoPath) set.add(t.repoPath);
+    }
+    return Array.from(set);
+  }, [tasks, workspaceRoot]);
 
   const hasConversation = useMemo(
     () =>
@@ -831,42 +1089,44 @@ export function App() {
           onClose={() => setHarnessMenuAnchor(null)}
           slotProps={{ paper: { sx: { borderRadius: "14px", mt: 0.75, minWidth: 200 } } }}
         >
-          {harnesses.map((h) => {
-            const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
-            return (
-              <MenuItem
-                key={h.id}
-                selected={h.id === selectedTask?.activeHarnessId}
-                onClick={() => void handleSwitchHarness(h.id)}
-              >
-                <Stack direction="row" spacing={1.25} alignItems="center" sx={{ width: "100%" }}>
-                  <Avatar
-                    sx={{
-                      width: 22,
-                      height: 22,
-                      fontSize: 10,
-                      fontWeight: 700,
-                      bgcolor: acc.bg,
-                      color: acc.fg,
-                    }}
-                  >
-                    {acc.short}
-                  </Avatar>
-                  <Typography variant="body2" sx={{ flex: 1 }}>
-                    {h.descriptor.displayName}
-                  </Typography>
-                  <Box
-                    sx={{
-                      width: 7,
-                      height: 7,
-                      borderRadius: "50%",
-                      bgcolor: h.installed ? "success.main" : "text.disabled",
-                    }}
-                  />
-                </Stack>
-              </MenuItem>
-            );
-          })}
+          {harnesses
+            .filter((h) => h.installed)
+            .map((h) => {
+              const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
+              return (
+                <MenuItem
+                  key={h.id}
+                  selected={h.id === selectedTask?.activeHarnessId}
+                  onClick={() => void handleSwitchHarness(h.id)}
+                >
+                  <Stack direction="row" spacing={1.25} alignItems="center" sx={{ width: "100%" }}>
+                    <Avatar
+                      sx={{
+                        width: 22,
+                        height: 22,
+                        fontSize: 10,
+                        fontWeight: 700,
+                        bgcolor: acc.bg,
+                        color: acc.fg,
+                      }}
+                    >
+                      {acc.short}
+                    </Avatar>
+                    <Typography variant="body2" sx={{ flex: 1 }}>
+                      {h.descriptor.displayName}
+                    </Typography>
+                    <Box
+                      sx={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: "50%",
+                        bgcolor: "success.main",
+                      }}
+                    />
+                  </Stack>
+                </MenuItem>
+              );
+            })}
         </Menu>
 
         {/* Main 3-region studio layout with silky Framer Motion transitions */}
@@ -962,15 +1222,23 @@ export function App() {
 
                   <AgentWorkspaceTree
                     harnesses={harnesses}
+                    harnessModels={harnessModels}
                     tasks={tasks}
+                    forkGroups={forkGroups}
                     selectedTaskId={selectedTask?.id ?? ""}
                     scanningHarnesses={scanningHarnesses}
+                    expandAllSignal={expandAllSignal}
                     onSelectTask={(id) => setSelectedTaskId(id)}
                     onDeleteTask={(id) => void handleDeleteTask(id)}
                     onNewTaskForWorkspace={(harnessId, repoPath) => {
                       setNewTaskPreset({ harnessId, repoPath: repoPath ?? workspaceRoot });
                       setNewTaskOpen(true);
                     }}
+                    onOpenForkGroup={(groupId) => {
+                      setForkFocusGroupId(groupId);
+                      setForkOpen(true);
+                    }}
+                    onOpenModelSettings={() => setModelSettingsOpen(true)}
                     onRefreshHarnesses={() => void loadAll(true)}
                     isZh={isZh}
                   />
@@ -1220,7 +1488,27 @@ export function App() {
                 ) : (
                   <Stack spacing={2.25} sx={{ maxWidth: 800, width: "100%", mx: "auto" }}>
                     <AnimatePresence initial={false}>
-                      {currentEvents.map((evt) => {
+                      {groupedTimeline.map((item, idx) => {
+                        if (item.kind === "tool_group") {
+                          const isLatestToolGroup =
+                            isTaskRunning && idx === groupedTimeline.length - 1;
+                          return (
+                            <motion.div
+                              key={item.id}
+                              initial={{ opacity: 0, y: 4 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={{ duration: 0.18, ease: EASE_SILK }}
+                            >
+                              <ToolGroupDisclosure
+                                steps={item.steps}
+                                isRunning={isLatestToolGroup}
+                                isZh={isZh}
+                              />
+                            </motion.div>
+                          );
+                        }
+
+                        const evt = item.event;
                         if (evt.type === "user_message") {
                           const trimmed = evt.content.trim();
                           const looksLikeHandoff =
@@ -1376,69 +1664,12 @@ export function App() {
                                   </Stack>
 
                                   {evt.thinking && (
-                                    <Accordion
-                                      defaultExpanded={Boolean(evt.thinkingStreaming)}
-                                      disableGutters
-                                      elevation={0}
-                                      sx={{
-                                        mb: 1.25,
-                                        border: "1px solid",
-                                        borderColor: "divider",
-                                        borderRadius: "12px !important",
-                                        "&::before": { display: "none" },
-                                        bgcolor: (t) =>
-                                          t.palette.mode === "dark"
-                                            ? "rgba(255,255,255,0.03)"
-                                            : "#F8FAFD",
-                                      }}
-                                    >
-                                      <AccordionSummary
-                                        expandIcon={<ExpandMoreRoundedIcon sx={{ fontSize: 18 }} />}
-                                        sx={{
-                                          minHeight: 36,
-                                          "& .MuiAccordionSummary-content": { my: 0.6 },
-                                        }}
-                                      >
-                                        <Stack direction="row" spacing={0.85} alignItems="center">
-                                          <PsychologyOutlinedIcon
-                                            sx={{ fontSize: 16, color: "primary.main" }}
-                                          />
-                                          <Typography variant="caption" fontWeight={600} color="text.secondary">
-                                            {evt.thinkingStreaming
-                                              ? isZh
-                                                ? "正在思考…"
-                                                : "Thinking…"
-                                              : isZh
-                                                ? "思考过程"
-                                                : "Thought Process"}
-                                          </Typography>
-                                        </Stack>
-                                      </AccordionSummary>
-                                      <AccordionDetails
-                                        sx={{
-                                          pt: 0,
-                                          pb: 1.5,
-                                          pl: 2.25,
-                                          borderLeft: "2px solid",
-                                          borderColor: "primary.light",
-                                          ml: 2,
-                                          mr: 1.5,
-                                          mb: 1,
-                                        }}
-                                      >
-                                        <Typography
-                                          variant="body2"
-                                          color="text.secondary"
-                                          sx={{
-                                            whiteSpace: "pre-wrap",
-                                            fontSize: 13,
-                                            lineHeight: 1.68,
-                                          }}
-                                        >
-                                          {evt.thinking}
-                                        </Typography>
-                                      </AccordionDetails>
-                                    </Accordion>
+                                    <ThinkingDisclosure
+                                      thinking={evt.thinking}
+                                      streaming={evt.thinkingStreaming}
+                                      onCopy={(text) => void copyText(text)}
+                                      isZh={isZh}
+                                    />
                                   )}
 
                                   {evt.content && (
@@ -1450,59 +1681,6 @@ export function App() {
                                   )}
                                 </Box>
                               </Stack>
-                            </motion.div>
-                          );
-                        }
-
-                        if (evt.type === "tool_call" || evt.type === "tool_result") {
-                          return (
-                            <motion.div
-                              key={evt.id}
-                              initial={{ opacity: 0, y: 6 }}
-                              animate={{ opacity: 1, y: 0 }}
-                              transition={{ duration: 0.2, ease: EASE_SILK }}
-                            >
-                              <Accordion
-                                disableGutters
-                                elevation={0}
-                                sx={{
-                                  ml: 5.25,
-                                  border: "1px solid",
-                                  borderColor: "divider",
-                                  borderRadius: "10px !important",
-                                  "&::before": { display: "none" },
-                                  bgcolor: "action.hover",
-                                }}
-                              >
-                                <AccordionSummary
-                                  expandIcon={<ExpandMoreRoundedIcon sx={{ fontSize: 18 }} />}
-                                  sx={{ minHeight: 36, "& .MuiAccordionSummary-content": { my: 0.75 } }}
-                                >
-                                  <Stack direction="row" spacing={1} alignItems="center">
-                                    <BuildOutlinedIcon sx={{ fontSize: 14, color: "text.secondary" }} />
-                                    <Typography variant="caption" fontWeight={600} color="text.secondary">
-                                      {evt.type === "tool_call"
-                                        ? `${isZh ? "调用工具" : "Tool"} · ${evt.toolName}`
-                                        : `${isZh ? "工具返回" : "Result"} · ${evt.toolName}`}
-                                    </Typography>
-                                  </Stack>
-                                </AccordionSummary>
-                                <AccordionDetails sx={{ pt: 0, pb: 1.5 }}>
-                                  <Box
-                                    component="pre"
-                                    sx={{
-                                      m: 0,
-                                      fontSize: 12,
-                                      fontFamily: '"JetBrains Mono", monospace',
-                                      whiteSpace: "pre-wrap",
-                                      wordBreak: "break-word",
-                                      color: "text.secondary",
-                                    }}
-                                  >
-                                    {evt.type === "tool_call" ? evt.inputSummary : evt.outputSummary}
-                                  </Box>
-                                </AccordionDetails>
-                              </Accordion>
                             </motion.div>
                           );
                         }
@@ -2039,6 +2217,8 @@ export function App() {
           defaultRepoPath={newTaskPreset.repoPath || workspaceRoot}
           defaultHarnessId={newTaskPreset.harnessId}
           harnesses={harnesses}
+          harnessModels={harnessModels}
+          recentWorkspaces={recentWorkspaces}
           onClose={() => setNewTaskOpen(false)}
           onCreate={handleCreateTask}
           isZh={isZh}
@@ -2057,6 +2237,9 @@ export function App() {
               setEventsByTask((prev) => ({ ...prev, ...newEvents }));
               setSelectedTaskId(newTasks[0].id);
             }
+            // Point 4: Immediately refresh full task list and auto-expand all agents & workspaces
+            setExpandAllSignal((v) => v + 1);
+            void loadAll(false);
             setToast(
               isZh
                 ? `已导入 ${importedCount} 条历史 Session${skippedCount > 0 ? `（跳过 ${skippedCount} 条已存在）` : ""}`
@@ -2106,15 +2289,26 @@ export function App() {
         <ForkCompareDialog
           open={forkOpen}
           sourceTask={selectedTask}
+          initialGroupId={forkFocusGroupId}
+          defaultRepoPath={workspaceRoot}
+          recentWorkspaces={recentWorkspaces}
           harnesses={harnesses}
           tasks={tasks}
           eventsByTask={eventsByTask}
           forkGroups={forkGroups}
-          onClose={() => setForkOpen(false)}
+          onClose={() => {
+            setForkOpen(false);
+            setForkFocusGroupId(undefined);
+          }}
           onForkCreated={({ group, leftTask, rightTask }) => {
             setForkGroups((prev) => [group, ...prev]);
-            setTasks((prev) => [leftTask, rightTask, ...prev]);
-            setToast(isZh ? "已并行启动双分支分叉对比" : "Fork & Compare started");
+            setTasks((prev) => [
+              leftTask,
+              rightTask,
+              ...prev.filter((t) => t.id !== leftTask.id && t.id !== rightTask.id),
+            ]);
+            setExpandAllSignal((v) => v + 1);
+            setToast(isZh ? "已并行启动双分支分叉对比，并同步至左侧会话树" : "Fork & Compare started");
           }}
           onSelectTask={(id) => setSelectedTaskId(id)}
           getHarnessLabel={getHarnessLabel}

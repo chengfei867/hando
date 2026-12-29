@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Avatar,
   Box,
   Button,
   FormControl,
@@ -10,6 +11,7 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
+import TerminalRoundedIcon from "@mui/icons-material/TerminalRounded";
 import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
 import RestartAltRoundedIcon from "@mui/icons-material/RestartAltRounded";
 import VerticalAlignBottomRoundedIcon from "@mui/icons-material/VerticalAlignBottomRounded";
@@ -23,6 +25,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { HarnessDetectionResult, HarnessId, WsClientMessage } from "@hando/protocol";
+import { HARNESS_ACCENTS } from "../theme.js";
 
 export type StageSizeMode = "side" | "wide" | "fullscreen";
 
@@ -266,20 +269,72 @@ export function TerminalPane({
             value={selectedTarget}
             onChange={(e) => setSelectedTarget(e.target.value as HarnessId | "shell")}
             sx={{ borderRadius: "10px", fontSize: 13 }}
+            renderValue={(val) => {
+              if (val === "shell") {
+                return (
+                  <Stack direction="row" spacing={1} alignItems="center">
+                    <TerminalRoundedIcon sx={{ fontSize: 18, color: "text.secondary" }} />
+                    <Typography variant="body2" fontSize={13}>
+                      {isZh ? "本机 Shell (zsh)" : "Local Shell (zsh)"}
+                    </Typography>
+                  </Stack>
+                );
+              }
+              const acc = HARNESS_ACCENTS[val as HarnessId] ?? HARNESS_ACCENTS.custom;
+              const match = harnesses.find((h) => h.id === val);
+              return (
+                <Stack direction="row" spacing={1} alignItems="center">
+                  <Avatar
+                    sx={{
+                      width: 20,
+                      height: 20,
+                      bgcolor: acc.bg,
+                      color: acc.fg,
+                      fontSize: 9.5,
+                      fontWeight: 700,
+                    }}
+                  >
+                    {acc.short}
+                  </Avatar>
+                  <Typography variant="body2" fontSize={13}>
+                    {match?.descriptor.displayName ?? val}
+                  </Typography>
+                </Stack>
+              );
+            }}
           >
-            {harnesses.map((h) => (
-              <MenuItem key={h.id} value={h.id}>
-                {h.descriptor.displayName}{" "}
-                {h.installed
-                  ? isZh
-                    ? "（已就绪）"
-                    : "(Ready)"
-                  : isZh
-                    ? "（未安装）"
-                    : "(Not found)"}
-              </MenuItem>
-            ))}
-            <MenuItem value="shell">{isZh ? "本机 Shell (zsh)" : "Local Shell (zsh)"}</MenuItem>
+            {harnesses
+              .filter((h) => h.installed)
+              .map((h) => {
+                const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
+                return (
+                  <MenuItem key={h.id} value={h.id}>
+                    <Stack direction="row" spacing={1} alignItems="center">
+                      <Avatar
+                        sx={{
+                          width: 20,
+                          height: 20,
+                          bgcolor: acc.bg,
+                          color: acc.fg,
+                          fontSize: 9.5,
+                          fontWeight: 700,
+                        }}
+                      >
+                        {acc.short}
+                      </Avatar>
+                      <Typography variant="body2">{h.descriptor.displayName}</Typography>
+                    </Stack>
+                  </MenuItem>
+                );
+              })}
+            <MenuItem value="shell">
+              <Stack direction="row" spacing={1} alignItems="center">
+                <TerminalRoundedIcon sx={{ fontSize: 18, color: "text.secondary" }} />
+                <Typography variant="body2">
+                  {isZh ? "本机 Shell (zsh)" : "Local Shell (zsh)"}
+                </Typography>
+              </Stack>
+            </MenuItem>
           </Select>
         </FormControl>
 

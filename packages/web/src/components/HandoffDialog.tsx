@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  Avatar,
   Box,
   Button,
   Chip,
@@ -33,6 +34,7 @@ import type {
   TaskWorkspace,
   UnifiedEvent,
 } from "@hando/protocol";
+import { HARNESS_ACCENTS } from "../theme.js";
 
 interface HandoffDialogProps {
   open: boolean;
@@ -185,9 +187,28 @@ export function HandoffDialog({
               <Typography variant="caption" color="text.secondary">
                 {isZh ? "当前来源 Harness" : "Source Harness"}
               </Typography>
-              <Typography variant="subtitle1" fontWeight={600}>
-                {task ? getHarnessLabel(task.activeHarnessId) : "-"}
-              </Typography>
+              <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 0.4 }}>
+                {task && (() => {
+                  const acc = HARNESS_ACCENTS[task.activeHarnessId] ?? HARNESS_ACCENTS.custom;
+                  return (
+                    <Avatar
+                      sx={{
+                        width: 22,
+                        height: 22,
+                        bgcolor: acc.bg,
+                        color: acc.fg,
+                        fontSize: 10,
+                        fontWeight: 700,
+                      }}
+                    >
+                      {acc.short}
+                    </Avatar>
+                  );
+                })()}
+                <Typography variant="subtitle1" fontWeight={600}>
+                  {task ? getHarnessLabel(task.activeHarnessId) : "-"}
+                </Typography>
+              </Stack>
             </Box>
 
             <ArrowForwardRoundedIcon color="primary" />
@@ -198,19 +219,51 @@ export function HandoffDialog({
                 value={targetHarness}
                 label={isZh ? "接收 Harness" : "Target Harness"}
                 onChange={(e) => setTargetHarness(e.target.value as HarnessId)}
+                renderValue={(val) => {
+                  const acc = HARNESS_ACCENTS[val as HarnessId] ?? HARNESS_ACCENTS.custom;
+                  return (
+                    <Stack direction="row" spacing={1} alignItems="center">
+                      <Avatar
+                        sx={{
+                          width: 20,
+                          height: 20,
+                          bgcolor: acc.bg,
+                          color: acc.fg,
+                          fontSize: 9.5,
+                          fontWeight: 700,
+                        }}
+                      >
+                        {acc.short}
+                      </Avatar>
+                      <Typography variant="body2">{getHarnessLabel(val as HarnessId)}</Typography>
+                    </Stack>
+                  );
+                }}
               >
-                {harnesses.map((h) => (
-                  <MenuItem key={h.id} value={h.id}>
-                    {h.descriptor.displayName}{" "}
-                    {h.installed
-                      ? isZh
-                        ? "（已安装）"
-                        : "(Ready)"
-                      : isZh
-                        ? "（未检测到）"
-                        : "(Missing)"}
-                  </MenuItem>
-                ))}
+                {harnesses
+                  .filter((h) => h.installed)
+                  .map((h) => {
+                    const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
+                    return (
+                      <MenuItem key={h.id} value={h.id}>
+                        <Stack direction="row" spacing={1} alignItems="center">
+                          <Avatar
+                            sx={{
+                              width: 20,
+                              height: 20,
+                              bgcolor: acc.bg,
+                              color: acc.fg,
+                              fontSize: 9.5,
+                              fontWeight: 700,
+                            }}
+                          >
+                            {acc.short}
+                          </Avatar>
+                          <Typography variant="body2">{h.descriptor.displayName}</Typography>
+                        </Stack>
+                      </MenuItem>
+                    );
+                  })}
               </Select>
             </FormControl>
           </Paper>
