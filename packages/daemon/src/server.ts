@@ -813,7 +813,6 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
               broadcast({ type: "task_event", taskId: newTaskId, event: targetEvent });
 
               targetTask = forkedTask;
-              targetEvents = [targetEvent];
               handoffEvent = targetEvent;
 
               if (body.autoRun) {
@@ -827,6 +826,10 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
                   handoffPacketId: built.packet.id,
                 });
               }
+
+              // Read events AFTER autoRun so initial user_message & streaming assistant placeholder
+              // emitted during runPrompt are included (preventing HTTP response from wiping WS events)
+              targetEvents = [...store.getEvents(forkedTask.id)];
             } else {
               // Transfer mode: move this session completely to target harness in the same workspace
               task.activeHarnessId = toHarnessId;

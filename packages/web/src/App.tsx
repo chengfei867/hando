@@ -156,7 +156,9 @@ export function App() {
   );
   const prevRunningIdsRef = useRef<Set<string>>(new Set());
   const selectedTaskIdRef = useRef<string>("");
+  const tasksRef = useRef<TaskWorkspace[]>([]);
   const [tasks, setTasks] = useState<TaskWorkspace[]>([]);
+  tasksRef.current = tasks;
   const [eventsByTask, setEventsByTask] = useState<Record<string, UnifiedEvent[]>>({});
   const [queuedByTask, setQueuedByTask] = useState<Record<string, QueuedPromptItem[]>>({});
   const [forkGroups, setForkGroups] = useState<ForkCompareGroup[]>([]);
@@ -486,8 +488,28 @@ export function App() {
 
         if (msg.type === "task_event_patch") {
           setEventsByTask((prev) => {
-            const list = prev[msg.taskId];
-            if (!list) return prev;
+            const list = prev[msg.taskId] ?? [];
+            const exists = list.some(
+              (e) => e.id === msg.eventId && e.type === "assistant_message",
+            );
+            if (!exists) {
+              // Resilient upsert: never drop a live streaming reply even if an earlier snapshot raced
+              const harnessId =
+                tasksRef.current.find((t) => t.id === msg.taskId)?.activeHarnessId ?? "agy";
+              const recovered: UnifiedEvent = {
+                id: msg.eventId,
+                taskId: msg.taskId,
+                harnessId,
+                timestamp: new Date().toISOString(),
+                type: "assistant_message",
+                content: msg.content,
+                thinking: msg.thinking,
+                thinkingStreaming: msg.thinkingStreaming,
+                model: msg.model,
+                streaming: msg.streaming,
+              };
+              return { ...prev, [msg.taskId]: [...list, recovered] };
+            }
             return {
               ...prev,
               [msg.taskId]: list.map((e) =>
@@ -2300,7 +2322,18 @@ export function App() {
             if (mode === "fork" && targetTask) {
               setTasks((prev) => [targetTask, ...prev.filter((t) => t.id !== targetTask.id)]);
               if (targetEvents) {
-                setEventsByTask((prev) => ({ ...prev, [targetTask.id]: targetEvents }));
+                setEventsByTask((prev) => {
+                  const existing = prev[targetTask.id] ?? [];
+                  const merged = [...targetEvents];
+                  const seen = new Set(merged.map((e) => e.id));
+                  for (const evt of existing) {
+                    if (!seen.has(evt.id)) {
+                      seen.add(evt.id);
+                      merged.push(evt);
+                    }
+                  }
+                  return { ...prev, [targetTask.id]: merged };
+                });
               }
               setSelectedTaskId(targetTask.id);
             }
