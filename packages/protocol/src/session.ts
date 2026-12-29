@@ -15,9 +15,23 @@ export interface TaskWorkspace {
   worktreePath?: string;
   branch?: string;
   activeHarnessId: HarnessId;
+  harnessSessions?: Partial<Record<HarnessId, string>>;
+  decisions: string[];
+  deadEnds: string[];
+  parentTaskId?: string;
+  forkGroupId?: string;
   status: TaskStatus;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ForkCompareGroup {
+  id: string;
+  sourceTaskId?: string;
+  prompt: string;
+  leftTaskId: string;
+  rightTaskId: string;
+  createdAt: string;
 }
 
 export interface BaseUnifiedEvent {
@@ -60,6 +74,8 @@ export type UnifiedEvent =
       packetId: string;
       fromHarnessId: HarnessId;
       toHarnessId: HarnessId;
+      filePath?: string;
+      markdown?: string;
     })
   | (BaseUnifiedEvent & {
       type: "system_notice";

@@ -49,9 +49,17 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
     }
 
     if (transport === "stream-json" && request.prompt) {
+      if (request.sessionId) {
+        return {
+          command: "codex",
+          args: ["exec", "resume", request.sessionId, "--json", "--skip-git-repo-check", request.prompt],
+          cwd: request.cwd,
+          transport: "stream-json",
+        };
+      }
       return {
         command: "codex",
-        args: ["exec", "--json", request.prompt],
+        args: ["exec", "--json", "--skip-git-repo-check", "-C", request.cwd, request.prompt],
         cwd: request.cwd,
         transport: "stream-json",
       };

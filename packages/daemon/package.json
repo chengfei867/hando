@@ -6,7 +6,12 @@
   "main": "./dist/index.js",
   "dependencies": {
     "@hando/adapters": "workspace:*",
-    "@hando/protocol": "workspace:*"
+    "@hando/protocol": "workspace:*",
+    "playwright-core": "^1.52.0",
+    "ws": "^8.18.2"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.1"
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",

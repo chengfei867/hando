@@ -1,0 +1,343 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Alert,
+  Box,
+  Button,
+  Chip,
+  CircularProgress,
+  IconButton,
+  InputBase,
+  Paper,
+  Stack,
+  Tooltip,
+  Typography,
+} from "@mui/material";
+import ArrowBackRoundedIcon from "@mui/icons-material/ArrowBackRounded";
+import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
+import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
+import PanToolAltRoundedIcon from "@mui/icons-material/PanToolAltRounded";
+import SmartToyRoundedIcon from "@mui/icons-material/SmartToyRounded";
+import PlayArrowRoundedIcon from "@mui/icons-material/PlayArrowRounded";
+import StopRoundedIcon from "@mui/icons-material/StopRounded";
+import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import PublicRoundedIcon from "@mui/icons-material/PublicRounded";
+import type { BrowserStageState, WsClientMessage } from "@hando/protocol";
+
+interface BrowserStagePaneProps {
+  browser: BrowserStageState | null;
+  latestFrame: { data: string; width: number; height: number } | null;
+  sendWs: (msg: WsClientMessage) => void;
+  onStart: (url?: string) => Promise<void>;
+  onStop: () => Promise<void>;
+  onNavigate: (url: string) => Promise<void>;
+  onPageAction: (action: "back" | "forward" | "reload") => Promise<void>;
+  onToggleTakeover: () => Promise<void>;
+  onCopy: (text: string) => void;
+  getHarnessLabel: (id: string) => string;
+  isZh: boolean;
+}
+
+export function BrowserStagePane({
+  browser,
+  latestFrame,
+  sendWs,
+  onStart,
+  onStop,
+  onNavigate,
+  onPageAction,
+  onToggleTakeover,
+  onCopy,
+  getHarnessLabel,
+  isZh,
+}: BrowserStagePaneProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [urlDraft, setUrlDraft] = useState(browser?.currentUrl ?? "https://example.com");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (browser?.currentUrl) {
+      setUrlDraft(browser.currentUrl);
+    }
+  }, [browser?.currentUrl]);
+
+  useEffect(() => {
+    if (!latestFrame || !canvasRef.current) return;
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const img = new Image();
+    img.onload = () => {
+      if (canvas.width !== latestFrame.width || canvas.height !== latestFrame.height) {
+        canvas.width = latestFrame.width;
+        canvas.height = latestFrame.height;
+      }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    };
+    img.src = `data:image/jpeg;base64,${latestFrame.data}`;
+  }, [latestFrame]);
+
+  const isRunning = browser?.status === "running";
+  const isStarting = browser?.status === "starting" || busy;
+  const isHuman = browser?.takeoverMode === "human";
+
+  function toViewportCoords(e: React.MouseEvent<HTMLCanvasElement>) {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = (browser?.viewportWidth ?? 1280) / rect.width;
+    const scaleY = (browser?.viewportHeight ?? 800) / rect.height;
+    return {
+      x: Math.max(0, (e.clientX - rect.left) * scaleX),
+      y: Math.max(0, (e.clientY - rect.top) * scaleY),
+    };
+  }
+
+  function handleCanvasMouse(
+    action: "mousePressed" | "mouseReleased" | "mouseMoved",
+    e: React.MouseEvent<HTMLCanvasElement>,
+  ) {
+    if (!isHuman || !isRunning) return;
+    if (action === "mousePressed") {
+      canvasRef.current?.focus();
+    }
+    const { x, y } = toViewportCoords(e);
+    const button = e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
+    sendWs({ type: "browser_mouse", action, x, y, button, clickCount: 1 });
+  }
+
+  function handleCanvasWheel(e: React.WheelEvent<HTMLCanvasElement>) {
+    if (!isHuman || !isRunning) return;
+    const { x, y } = toViewportCoords(e);
+    sendWs({
+      type: "browser_mouse",
+      action: "mouseWheel",
+      x,
+      y,
+      deltaX: e.deltaX,
+      deltaY: e.deltaY,
+    });
+  }
+
+  function handleCanvasKeyDown(e: React.KeyboardEvent<HTMLCanvasElement>) {
+    if (!isHuman || !isRunning) return;
+    e.preventDefault();
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+      sendWs({ type: "browser_key", action: "char", key: e.key, code: e.code, text: e.key });
+    } else {
+      sendWs({ type: "browser_key", action: "keyDown", key: e.key, code: e.code });
+      sendWs({ type: "browser_key", action: "keyUp", key: e.key, code: e.code });
+    }
+  }
+
+  async function handleStartClick() {
+    setBusy(true);
+    try {
+      await onStart(urlDraft);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleNavigateSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!urlDraft.trim()) return;
+    await onNavigate(urlDraft.trim());
+  }
+
+  return (
+    <Box sx={{ display: "flex", flexDirection: "column", height: "100%", gap: 1.5 }}>
+      <Paper
+        variant="outlined"
+        component="form"
+        onSubmit={handleNavigateSubmit}
+        sx={{
+          display: "flex",
+          alignItems: "center",
+          gap: 0.5,
+          px: 1,
+          py: 0.5,
+          borderRadius: 999,
+          bgcolor: "action.hover",
+          borderColor: "divider",
+        }}
+      >
+        <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("back")}>
+          <ArrowBackRoundedIcon fontSize="small" />
+        </IconButton>
+        <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("forward")}>
+          <ArrowForwardRoundedIcon fontSize="small" />
+        </IconButton>
+        <IconButton size="small" disabled={!isRunning} onClick={() => void onPageAction("reload")}>
+          <RefreshRoundedIcon fontSize="small" />
+        </IconButton>
+
+        <InputBase
+          value={urlDraft}
+          onChange={(e) => setUrlDraft(e.target.value)}
+          placeholder="https://..."
+          sx={{
+            flex: 1,
+            fontSize: 12.5,
+            fontFamily: '"JetBrains Mono", monospace',
+            px: 1,
+          }}
+        />
+
+        {isRunning ? (
+          <Tooltip title={isZh ? "关闭共享浏览器" : "Stop browser"}>
+            <IconButton size="small" color="error" onClick={() => void onStop()}>
+              <StopRoundedIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+        ) : (
+          <Button
+            size="small"
+            variant="contained"
+            disabled={isStarting}
+            startIcon={
+              isStarting ? <CircularProgress size={14} color="inherit" /> : <PlayArrowRoundedIcon />
+            }
+            onClick={() => void handleStartClick()}
+            sx={{ px: 1.75 }}
+          >
+            {isStarting ? (isZh ? "启动中…" : "Starting…") : isZh ? "启动" : "Start"}
+          </Button>
+        )}
+      </Paper>
+
+      <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
+        <Chip
+          size="small"
+          icon={isHuman ? <PanToolAltRoundedIcon /> : <SmartToyRoundedIcon />}
+          label={
+            isHuman
+              ? isZh
+                ? "人工接管中（可直接点击/输入）"
+                : "Human Takeover Active"
+              : isZh
+                ? `Agent 共享托管 · ${browser?.attachedHarnessId ? getHarnessLabel(browser.attachedHarnessId) : "-"}`
+                : `Agent Shared · ${browser?.attachedHarnessId ?? "-"}`
+          }
+          color={isHuman ? "warning" : isRunning ? "success" : "default"}
+          variant={isHuman ? "filled" : "outlined"}
+        />
+
+        <Button
+          size="small"
+          variant={isHuman ? "contained" : "outlined"}
+          color={isHuman ? "warning" : "primary"}
+          disabled={!isRunning}
+          startIcon={isHuman ? <SmartToyRoundedIcon /> : <PanToolAltRoundedIcon />}
+          onClick={() => void onToggleTakeover()}
+        >
+          {isHuman ? (isZh ? "交还给 Agent" : "Hand Back") : isZh ? "人工接管" : "Take Over"}
+        </Button>
+      </Stack>
+
+      {isHuman && isRunning && (
+        <Alert severity="warning" sx={{ py: 0.25, borderRadius: 3, fontSize: 12.5 }}>
+          {isZh
+            ? "点击下方实时画面即可操作网页、完成登录或验证码；交还后登录态与页面现场会完整保留给当前或交接后的 Agent。"
+            : "Click the live canvas to interact, log in, or solve prompts. State stays preserved on hand back."}
+        </Alert>
+      )}
+
+      {browser?.lastError && (
+        <Alert severity="error" sx={{ py: 0.25, borderRadius: 3, fontSize: 12.5 }}>
+          {browser.lastError}
+        </Alert>
+      )}
+
+      <Box
+        sx={{
+          flex: 1,
+          minHeight: 300,
+          borderRadius: 4,
+          overflow: "hidden",
+          border: "1px solid",
+          borderColor: isHuman && isRunning ? "warning.main" : "divider",
+          bgcolor: (theme) => (theme.palette.mode === "dark" ? "#0E0F11" : "#F8FAFD"),
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          position: "relative",
+        }}
+      >
+        {isRunning ? (
+          <canvas
+            ref={canvasRef}
+            tabIndex={0}
+            onMouseDown={(e) => handleCanvasMouse("mousePressed", e)}
+            onMouseUp={(e) => handleCanvasMouse("mouseReleased", e)}
+            onMouseMove={(e) => {
+              if (e.buttons > 0) handleCanvasMouse("mouseMoved", e);
+            }}
+            onWheel={handleCanvasWheel}
+            onKeyDown={handleCanvasKeyDown}
+            style={{
+              width: "100%",
+              height: "100%",
+              objectFit: "contain",
+              cursor: isHuman ? "pointer" : "default",
+              outline: "none",
+              display: "block",
+            }}
+          />
+        ) : (
+          <Stack spacing={2} alignItems="center" sx={{ p: 4, textAlign: "center", maxWidth: 340 }}>
+            <PublicRoundedIcon sx={{ fontSize: 44, color: "text.secondary", opacity: 0.6 }} />
+            <Box>
+              <Typography variant="subtitle1" fontWeight={600} gutterBottom>
+                {isZh ? "共享托管浏览器尚未启动" : "Shared Browser Stopped"}
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                {isZh
+                  ? "点击启动后将自动拉起持久化 Chromium（CDP + Browser MCP），所有 Agent 共用登录态，支持随时人工接管。"
+                  : "Launch a persistent Chromium instance exposed via CDP & Browser MCP with instant human takeover."}
+              </Typography>
+            </Box>
+            <Button
+              variant="contained"
+              disabled={isStarting}
+              startIcon={
+                isStarting ? <CircularProgress size={16} color="inherit" /> : <PlayArrowRoundedIcon />
+              }
+              onClick={() => void handleStartClick()}
+            >
+              {isStarting
+                ? isZh
+                  ? "正在启动 Chromium…"
+                  : "Launching Chromium…"
+                : isZh
+                  ? "启动共享浏览器"
+                  : "Launch Shared Browser"}
+            </Button>
+          </Stack>
+        )}
+      </Box>
+
+      <Stack
+        direction="row"
+        alignItems="center"
+        justifyContent="space-between"
+        sx={{ px: 0.5 }}
+      >
+        <Typography variant="caption" color="text.secondary" noWrap>
+          CDP: <code>{browser?.cdpEndpoint ?? "http://127.0.0.1:9222"}</code>
+        </Typography>
+        {browser?.mcpConfigPath && (
+          <Button
+            size="small"
+            variant="text"
+            endIcon={<ContentCopyRoundedIcon sx={{ fontSize: 14 }} />}
+            onClick={() => onCopy(browser.mcpConfigPath!)}
+            sx={{ fontSize: 12 }}
+          >
+            {isZh ? "复制 Browser MCP 配置路径" : "Copy MCP Config"}
+          </Button>
+        )}
+      </Stack>
+    </Box>
+  );
+}

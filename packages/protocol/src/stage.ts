@@ -1,14 +1,70 @@
 import type { HarnessId } from "./harness.js";
+import type { TaskWorkspace, UnifiedEvent } from "./session.js";
 
-export type StageTab = "browser" | "diff" | "preview" | "terminal";
+export type StageTab = "browser" | "terminal" | "diff";
 
 export type BrowserTakeoverMode = "agent" | "human";
 
+export interface BrowserConsoleEntry {
+  level: string;
+  text: string;
+  timestamp: string;
+}
+
 export interface BrowserStageState {
   sessionId: string;
-  status: "stopped" | "running";
-  currentUrl?: string;
+  status: "stopped" | "starting" | "running" | "error";
+  currentUrl: string;
+  title?: string;
   cdpEndpoint?: string;
+  executablePath?: string;
+  mcpConfigPath?: string;
   takeoverMode: BrowserTakeoverMode;
   attachedHarnessId?: HarnessId;
+  viewportWidth: number;
+  viewportHeight: number;
+  lastError?: string;
+  consoleLogs: BrowserConsoleEntry[];
 }
+
+export type WsServerMessage =
+  | { type: "task_updated"; task: TaskWorkspace }
+  | { type: "task_event"; taskId: string; event: UnifiedEvent }
+  | { type: "task_event_patch"; taskId: string; eventId: string; content: string; streaming: boolean }
+  | { type: "browser_state"; browser: BrowserStageState }
+  | { type: "browser_frame"; data: string; width: number; height: number }
+  | { type: "pty_opened"; sessionId: string; command: string; cwd: string }
+  | { type: "pty_data"; sessionId: string; data: string }
+  | { type: "pty_exit"; sessionId: string; exitCode: number | null }
+  | { type: "error"; message: string };
+
+export type WsClientMessage =
+  | {
+      type: "pty_open";
+      sessionId: string;
+      taskId?: string;
+      harnessId?: HarnessId | "shell";
+      cwd?: string;
+      cols: number;
+      rows: number;
+    }
+  | { type: "pty_input"; sessionId: string; data: string }
+  | { type: "pty_resize"; sessionId: string; cols: number; rows: number }
+  | { type: "pty_close"; sessionId: string }
+  | {
+      type: "browser_mouse";
+      action: "mousePressed" | "mouseReleased" | "mouseMoved" | "mouseWheel";
+      x: number;
+      y: number;
+      button?: "left" | "right" | "middle";
+      clickCount?: number;
+      deltaX?: number;
+      deltaY?: number;
+    }
+  | {
+      type: "browser_key";
+      action: "keyDown" | "keyUp" | "char";
+      key?: string;
+      code?: string;
+      text?: string;
+    };

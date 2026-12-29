@@ -7,6 +7,7 @@ import {
   type HandoffLocale,
   type HandoffPacket,
   type HarnessId,
+  type UnifiedEvent,
 } from "@hando/protocol";
 
 const execFileAsync = promisify(execFile);
@@ -27,7 +28,8 @@ export interface BuildHandoffInput {
   repoPath: string;
   worktreePath?: string;
   goal: string;
-  summary: string;
+  summary?: string;
+  recentEvents?: UnifiedEvent[];
   decisions?: string[];
   deadEnds?: string[];
   blockers?: string[];
@@ -70,13 +72,46 @@ export async function inspectGitWorkspace(cwd: string): Promise<GitWorkspaceSnap
     headCommit: headCommit || undefined,
     changedFiles,
     diffStat: diffStat || undefined,
-    diffPreview: rawDiff ? rawDiff.slice(0, 8000) : undefined,
+    diffPreview: rawDiff ? rawDiff.slice(0, 10000) : undefined,
   };
+}
+
+function distillEventsSummary(events: UnifiedEvent[] | undefined, locale: HandoffLocale): string {
+  if (!events || events.length === 0) {
+    return locale === "zh"
+      ? "已汇总当前任务上下文、Git 变更快照及共享浏览器现场，可交由目标 Harness 无缝接管。"
+      : "Compiled current workspace context, live git snapshot, and shared browser handles for seamless handoff.";
+  }
+
+  const relevant = events
+    .filter((e) => e.type === "user_message" || e.type === "assistant_message")
+    .slice(-4);
+
+  if (relevant.length === 0) {
+    return locale === "zh"
+      ? "工作区已初始化并同步实时 Git 快照，可直接交接给下一棒 Harness 继续推进。"
+      : "Workspace initialized with live git snapshot and ready for the receiving harness.";
+  }
+
+  return relevant
+    .map((e) => {
+      const role =
+        e.type === "user_message"
+          ? locale === "zh"
+            ? "用户"
+            : "User"
+          : e.harnessId;
+      const body = e.type === "user_message" || e.type === "assistant_message" ? e.content : "";
+      const clipped = body.replace(/\s+/g, " ").trim().slice(0, 160);
+      return `[${role}] ${clipped}${body.length > 160 ? "…" : ""}`;
+    })
+    .join(" | ");
 }
 
 export async function buildHandoffPacket(
   input: BuildHandoffInput,
 ): Promise<{ packet: HandoffPacket; markdown: string }> {
+  const locale = input.locale ?? "zh";
   const cwd = input.worktreePath || input.repoPath;
   const git = await inspectGitWorkspace(cwd);
 
@@ -93,7 +128,7 @@ export async function buildHandoffPacket(
     },
     taskBrief: {
       goal: input.goal,
-      summary: input.summary,
+      summary: input.summary?.trim() || distillEventsSummary(input.recentEvents, locale),
       decisions: input.decisions ?? [],
       deadEnds: input.deadEnds ?? [],
     },
@@ -115,12 +150,12 @@ export async function buildHandoffPacket(
       browserCdpUrl: input.browserCdpUrl,
       browserCurrentUrl: input.browserCurrentUrl,
       devServerUrls: ["http://127.0.0.1:4311"],
-      mcpServers: ["hando-browser-mcp"],
+      mcpServers: ["hando-browser"],
     },
   };
 
   return {
     packet,
-    markdown: renderHandoffMarkdown(packet, input.locale ?? "zh"),
+    markdown: renderHandoffMarkdown(packet, locale),
   };
 }
