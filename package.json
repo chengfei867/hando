@@ -1,0 +1,25 @@
+{
+  "name": "hando",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first web workbench for multi-agent harnesses, seamless context handoffs, and a shared interactive browser.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @hando/daemon --filter @hando/web dev",
+    "dev:daemon": "pnpm --filter @hando/daemon dev",
+    "dev:web": "pnpm --filter @hando/web dev",
+    "build": "pnpm -r --workspace-concurrency=1 build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3"
+  },
+  "packageManager": "pnpm@10.30.3+sha512.c961d1e0a2d8e354ecaa5166b822516668b7f44cb5bd95122d590dd81922f606f5473b6d23ec4a5be05e7fcd18e8488d47d978bbe981872f1145d06e9a740017"
+}
