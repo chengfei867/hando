@@ -63,12 +63,8 @@ export function ImportSessionsDialog({
       if (res.ok) {
         const data = (await res.json()) as { sessions: DiscoveredExternalSession[] };
         setSessions(data.sessions);
-        // Pre-select all not-yet-imported sessions
-        const fresh = new Set<string>();
-        for (const s of data.sessions) {
-          if (!s.alreadyImported) fresh.add(`${s.harnessId}:${s.externalId}`);
-        }
-        setSelectedKeys(fresh);
+        // Default to nothing checked so users pick explicitly (or click "Import All")
+        setSelectedKeys(new Set());
       }
     } finally {
       setLoading(false);
@@ -161,7 +157,7 @@ export function ImportSessionsDialog({
       <DialogContent dividers>
         <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
           {isZh
-            ? "自动扫描本机 Codex、Claude Code、Antigravity (agy/duagy) 等工具的本地历史记录，按「Agent → 工作区 → Session」自动归类导入，已导入会话会自动去重。"
+            ? "自动扫描本机 Codex、Claude Code、Antigravity 等工具的本地历史记录，按「Agent → 工作区 → Session」自动归类导入，已导入会话会自动去重。"
             : "Automatically scans local Codex, Claude Code, and Antigravity sessions and imports them grouped by Agent → Workspace → Session."}
         </Typography>
 
