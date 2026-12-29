@@ -277,7 +277,18 @@ test("imported session supports lazy on-demand live sync via WebSocket and stops
         created_at: "2026-12-29T10:01:01Z",
         model: "gemini-4-neon-xhigh",
         thinking: "调用工具检查本地文件",
-        tool_calls: [{ name: "read_file", args: { Path: '"/tmp/demo.ts"' } }],
+        tool_calls: [
+          {
+            name: "update_steps",
+            args: {
+              steps: JSON.stringify([
+                { title: "检查本地文件", status: "in_progress" },
+                { title: "回复用户", status: "pending" },
+              ]),
+            },
+          },
+          { name: "read_file", args: { Path: '"/tmp/demo.ts"' } },
+        ],
       }),
       JSON.stringify({
         step_index: 4,
@@ -297,13 +308,21 @@ test("imported session supports lazy on-demand live sync via WebSocket and stops
       ),
     );
     assert.ok(liveSynced.events.some((e) => e.type === "tool_call" && e.toolName === "read_file"));
-    const latestAssistant = liveSynced.events.find(
-      (e): e is Extract<UnifiedEvent, { type: "assistant_message" }> =>
-        e.type === "assistant_message" && e.content === "这是实时同步的新回复！",
+    assert.ok(
+      liveSynced.events.some(
+        (e) =>
+          e.type === "plan_steps" &&
+          e.steps.length === 2 &&
+          e.steps[0].title === "检查本地文件" &&
+          e.steps[0].status === "in_progress",
+      ),
     );
-    assert.ok(latestAssistant);
-    assert.match(latestAssistant.thinking ?? "", /调用工具检查本地文件/);
-    assert.match(latestAssistant.thinking ?? "", /整理结论回复用户/);
+    const allThinking = liveSynced.events
+      .filter((e): e is Extract<UnifiedEvent, { type: "assistant_message" }> => e.type === "assistant_message")
+      .map((e) => e.thinking ?? "")
+      .join("\n");
+    assert.match(allThinking, /调用工具检查本地文件/);
+    assert.match(allThinking, /整理结论回复用户/);
 
     // 4. Unwatch immediately releases the file watcher
     ws.send(JSON.stringify({ type: "session_unwatch", taskId }));
@@ -314,7 +333,30 @@ test("imported session supports lazy on-demand live sync via WebSocket and stops
     };
     assert.equal(healthAfterUnwatch.activeSessionWatchers, 0);
 
-    // 5. Manual one-shot POST /api/tasks/:id/sync still works without leaving watchers active
+    // 5. Image attachment upload + serve + safe path validation
+    const tinyPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const uploadRes = await fetch(`${baseUrl}/api/attachments`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "paste.png",
+        mimeType: "image/png",
+        dataBase64: `data:image/png;base64,${tinyPngBase64}`,
+      }),
+    });
+    assert.equal(uploadRes.status, 201);
+    const uploaded = (await uploadRes.json()) as {
+      attachment: { id: string; url: string; filePath: string; mimeType: string };
+    };
+    assert.equal(uploaded.attachment.mimeType, "image/png");
+    const fetchImgRes = await fetch(`${baseUrl}${uploaded.attachment.url}`);
+    assert.equal(fetchImgRes.status, 200);
+    assert.equal(fetchImgRes.headers.get("content-type"), "image/png");
+    const traversalRes = await fetch(`${baseUrl}/api/attachments/..%2Fstate.json`);
+    assert.equal(traversalRes.status, 404);
+
+    // 6. Manual one-shot POST /api/tasks/:id/sync still works without leaving watchers active
     appendFileSync(
       transcriptPath,
       `${JSON.stringify({

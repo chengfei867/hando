@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { HarnessRegistry } from "@hando/adapters";
-import type { HarnessId, TaskWorkspace, UnifiedEvent } from "@hando/protocol";
+import type { ChatAttachment, HarnessId, TaskWorkspace, UnifiedEvent } from "@hando/protocol";
+import { extractPlanStepsFromTool } from "./session-importer.js";
 import type { StateStore } from "./store.js";
 
 export interface AssistantPatchPayload {
@@ -88,6 +89,7 @@ export class HarnessRunner {
   async runPrompt(options: {
     task: TaskWorkspace;
     prompt: string;
+    attachments?: ChatAttachment[];
     harnessId?: HarnessId;
     model?: string;
     mcpConfigPath?: string;
@@ -95,6 +97,9 @@ export class HarnessRunner {
     handoffPacketId?: string;
   }): Promise<{ started: boolean; error?: string }> {
     const { task, prompt, mcpConfigPath } = options;
+    const attachments = options.attachments?.length ? options.attachments : undefined;
+    const effectiveCliPrompt =
+      prompt.trim() || (attachments ? "请查看我附带的图片并结合上下文回复。" : "");
     const harnessId = options.harnessId ?? task.activeHarnessId;
     const configuredModel = options.model?.trim() || this.store.getHarnessModel(harnessId);
 
@@ -128,6 +133,7 @@ export class HarnessRunner {
       timestamp: new Date().toISOString(),
       type: "user_message",
       content: prompt,
+      attachments,
       isHandoffPayload: options.isHandoffPayload,
       handoffPacketId: options.handoffPacketId,
     });
@@ -154,11 +160,12 @@ export class HarnessRunner {
 
     const plan = await adapter.buildLaunchPlan({
       cwd,
-      prompt,
+      prompt: effectiveCliPrompt,
       model: configuredModel,
       transport,
       sessionId: existingSessionId,
       mcpConfigPath: harnessId === "claude-code" ? mcpConfigPath : undefined,
+      images: attachments?.map((a) => a.filePath),
     });
 
     const commandPath =
@@ -441,15 +448,27 @@ export class HarnessRunner {
             hooks.appendText(block.text);
           }
         } else if (block.type === "tool_use" && typeof block.name === "string") {
-          this.emitEvent(task.id, {
-            id: `evt_${randomUUID().slice(0, 8)}`,
-            taskId: task.id,
-            harnessId: "claude-code",
-            timestamp: new Date().toISOString(),
-            type: "tool_call",
-            toolName: block.name,
-            inputSummary: summarize(block.input),
-          });
+          const planSteps = extractPlanStepsFromTool(block.name, block.input);
+          if (planSteps) {
+            this.emitEvent(task.id, {
+              id: `evt_${randomUUID().slice(0, 8)}`,
+              taskId: task.id,
+              harnessId: "claude-code",
+              timestamp: new Date().toISOString(),
+              type: "plan_steps",
+              steps: planSteps,
+            });
+          } else {
+            this.emitEvent(task.id, {
+              id: `evt_${randomUUID().slice(0, 8)}`,
+              taskId: task.id,
+              harnessId: "claude-code",
+              timestamp: new Date().toISOString(),
+              type: "tool_call",
+              toolName: block.name,
+              inputSummary: summarize(block.input),
+            });
+          }
         }
       }
       return;
@@ -626,15 +645,28 @@ export class HarnessRunner {
       ) {
         const toolName =
           typeof su.tool_name === "string" && su.tool_name.trim() ? su.tool_name.trim() : "Tool";
-        this.emitEvent(task.id, {
-          id: `evt_${randomUUID().slice(0, 8)}`,
-          taskId: task.id,
-          harnessId: "agy",
-          timestamp: new Date().toISOString(),
-          type: "tool_call",
-          toolName,
-          inputSummary: summarize(su.args ?? su.input ?? ""),
-        });
+        const rawArgs = su.args ?? su.input ?? "";
+        const planSteps = extractPlanStepsFromTool(toolName, rawArgs);
+        if (planSteps) {
+          this.emitEvent(task.id, {
+            id: `evt_${randomUUID().slice(0, 8)}`,
+            taskId: task.id,
+            harnessId: "agy",
+            timestamp: new Date().toISOString(),
+            type: "plan_steps",
+            steps: planSteps,
+          });
+        } else {
+          this.emitEvent(task.id, {
+            id: `evt_${randomUUID().slice(0, 8)}`,
+            taskId: task.id,
+            harnessId: "agy",
+            timestamp: new Date().toISOString(),
+            type: "tool_call",
+            toolName,
+            inputSummary: summarize(rawArgs),
+          });
+        }
       }
       return;
     }

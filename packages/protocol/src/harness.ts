@@ -61,4 +61,5 @@ export interface HarnessLaunchRequest {
   transport?: HarnessTransport;
   mcpConfigPath?: string;
   sessionId?: string;
+  images?: string[];
 }

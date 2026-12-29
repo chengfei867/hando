@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   Accordion,
   AccordionDetails,
@@ -10,280 +10,705 @@ import {
   Chip,
   CircularProgress,
   Collapse,
+  Dialog,
+  IconButton,
   Paper,
   Stack,
   Typography,
 } from "@mui/material";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
-import BuildOutlinedIcon from "@mui/icons-material/BuildOutlined";
+import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
-import PsychologyOutlinedIcon from "@mui/icons-material/PsychologyOutlined";
+import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import SwapHorizRoundedIcon from "@mui/icons-material/SwapHorizRounded";
 import CallSplitRoundedIcon from "@mui/icons-material/CallSplitRounded";
-import type { HarnessModelConfig, UnifiedEvent } from "@hando/protocol";
+import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
+import RadioButtonUncheckedRoundedIcon from "@mui/icons-material/RadioButtonUncheckedRounded";
+import ErrorOutlineRoundedIcon from "@mui/icons-material/ErrorOutlineRounded";
+import RemoveCircleOutlineRoundedIcon from "@mui/icons-material/RemoveCircleOutlineRounded";
+import ChecklistRoundedIcon from "@mui/icons-material/ChecklistRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import TerminalOutlinedIcon from "@mui/icons-material/TerminalOutlined";
+import type {
+  ChatAttachment,
+  HarnessId,
+  HarnessModelConfig,
+  PlanStepItem,
+  UnifiedEvent,
+} from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
 import { ChatMarkdown } from "./ChatMarkdown.js";
 
-export type TimelineRenderItem =
-  | { kind: "event"; event: UnifiedEvent }
+export type TraceEntry =
   | {
-      kind: "tool_group";
+      kind: "thinking";
       id: string;
-      steps: Array<{
-        id: string;
-        toolName: string;
-        inputSummary?: string;
-        outputSummary?: string;
-        ok?: boolean;
-      }>;
+      text: string;
+      streaming?: boolean;
+    }
+  | {
+      kind: "tool";
+      id: string;
+      toolName: string;
+      inputSummary?: string;
+      outputSummary?: string;
+      ok?: boolean;
     };
 
+export interface AssistantTurnGroup {
+  kind: "assistant_turn";
+  id: string;
+  harnessId: HarnessId;
+  model?: string;
+  streaming: boolean;
+  thinkingStreaming: boolean;
+  traceEntries: TraceEntry[];
+  latestPlanSteps?: PlanStepItem[];
+  replies: Array<{ id: string; content: string; streaming?: boolean }>;
+}
+
+export type TimelineRenderItem =
+  | { kind: "event"; event: UnifiedEvent }
+  | AssistantTurnGroup;
+
+/**
+ * Industry-standard turn-level grouping (Claude.ai / Cursor / Gemini style):
+ * Merges consecutive assistant_message, tool_call, tool_result, and plan_steps
+ * from the same agent into ONE unified turn with a single Agent header, a
+ * chronological collapsible execution trace, a live steps checklist, and the final reply.
+ */
 export function groupTimelineEvents(events: UnifiedEvent[]): TimelineRenderItem[] {
   const result: TimelineRenderItem[] = [];
-  let currentGroup: Extract<TimelineRenderItem, { kind: "tool_group" }> | null = null;
+  let currentTurn: AssistantTurnGroup | null = null;
+
+  const ensureTurn = (evt: UnifiedEvent): AssistantTurnGroup => {
+    if (currentTurn && currentTurn.harnessId === evt.harnessId) {
+      return currentTurn;
+    }
+    currentTurn = {
+      kind: "assistant_turn",
+      id: `turn_${evt.id}`,
+      harnessId: evt.harnessId,
+      streaming: false,
+      thinkingStreaming: false,
+      traceEntries: [],
+      replies: [],
+    };
+    result.push(currentTurn);
+    return currentTurn;
+  };
 
   for (const evt of events) {
-    if (evt.type === "tool_call" || evt.type === "tool_result") {
-      if (!currentGroup) {
-        currentGroup = { kind: "tool_group", id: `tg_${evt.id}`, steps: [] };
-        result.push(currentGroup);
-      }
-      if (evt.type === "tool_call") {
-        currentGroup.steps.push({
+    if (
+      evt.type === "assistant_message" ||
+      evt.type === "tool_call" ||
+      evt.type === "tool_result" ||
+      evt.type === "plan_steps"
+    ) {
+      const turn = ensureTurn(evt);
+
+      if (evt.type === "assistant_message") {
+        if (evt.model) turn.model = evt.model;
+        if (evt.streaming) turn.streaming = true;
+        if (evt.thinkingStreaming) turn.thinkingStreaming = true;
+
+        if (evt.thinking?.trim()) {
+          turn.traceEntries.push({
+            kind: "thinking",
+            id: `${evt.id}_think`,
+            text: evt.thinking.trim(),
+            streaming: evt.thinkingStreaming,
+          });
+        }
+        if (evt.content.trim()) {
+          turn.replies.push({
+            id: evt.id,
+            content: evt.content,
+            streaming: evt.streaming,
+          });
+        }
+      } else if (evt.type === "tool_call") {
+        turn.traceEntries.push({
+          kind: "tool",
           id: evt.id,
           toolName: evt.toolName,
           inputSummary: evt.inputSummary,
         });
-      } else {
-        const openStep = [...currentGroup.steps]
+      } else if (evt.type === "tool_result") {
+        const openTool = [...turn.traceEntries]
           .reverse()
-          .find((s) => s.outputSummary === undefined);
-        if (openStep) {
-          openStep.outputSummary = evt.outputSummary;
-          openStep.ok = evt.ok;
+          .find(
+            (item): item is Extract<TraceEntry, { kind: "tool" }> =>
+              item.kind === "tool" && item.outputSummary === undefined,
+          );
+        if (openTool) {
+          openTool.outputSummary = evt.outputSummary;
+          openTool.ok = evt.ok;
         } else {
-          currentGroup.steps.push({
+          turn.traceEntries.push({
+            kind: "tool",
             id: evt.id,
             toolName: evt.toolName.startsWith("call_") ? "Tool" : evt.toolName,
             outputSummary: evt.outputSummary,
             ok: evt.ok,
           });
         }
+      } else if (evt.type === "plan_steps") {
+        turn.latestPlanSteps = evt.steps;
       }
     } else {
-      currentGroup = null;
+      currentTurn = null;
       result.push({ kind: "event", event: evt });
     }
   }
+
   return result;
 }
 
-const ThinkingDisclosure = memo(function ThinkingDisclosure({
-  thinking,
-  streaming,
-  onCopy,
-  isZh,
+const CompactToolRow = memo(function CompactToolRow({
+  step,
 }: {
-  thinking: string;
-  streaming?: boolean;
-  onCopy: (text: string) => void;
-  isZh: boolean;
+  step: Extract<TraceEntry, { kind: "tool" }>;
 }) {
-  const [open, setOpen] = useState(Boolean(streaming));
-
-  useEffect(() => {
-    if (streaming) setOpen(true);
-  }, [streaming]);
+  const [expanded, setExpanded] = useState(false);
+  const hasDetail = Boolean(step.inputSummary || step.outputSummary);
+  const firstLineSummary = (step.inputSummary ?? step.outputSummary ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
 
   return (
-    <Box sx={{ mb: 1 }}>
-      <Button
-        size="small"
-        color="inherit"
-        onClick={() => setOpen((v) => !v)}
-        startIcon={
-          streaming ? (
-            <CircularProgress size={12} />
-          ) : (
-            <PsychologyOutlinedIcon sx={{ fontSize: 15, color: "primary.main" }} />
-          )
-        }
-        endIcon={
-          <ExpandMoreRoundedIcon
-            sx={{
-              fontSize: 16,
-              transform: open ? "rotate(180deg)" : "none",
-              transition: "transform 180ms ease",
-            }}
-          />
-        }
+    <Box>
+      <Stack
+        direction="row"
+        spacing={0.85}
+        alignItems="center"
+        onClick={() => hasDetail && setExpanded((v) => !v)}
         sx={{
-          px: 1,
-          py: 0.25,
-          minHeight: 28,
-          fontSize: 12,
-          color: "text.secondary",
-          borderRadius: "8px",
-          "&:hover": { bgcolor: "action.hover", color: "text.primary" },
+          py: 0.4,
+          px: 0.75,
+          borderRadius: "7px",
+          cursor: hasDetail ? "pointer" : "default",
+          transition: "background 120ms ease",
+          "&:hover": hasDetail ? { bgcolor: "action.hover" } : undefined,
         }}
       >
-        {streaming
-          ? isZh
-            ? "正在深度思考…"
-            : "Thinking…"
-          : isZh
-            ? "思考过程"
-            : "Thought process"}
-      </Button>
-      <Collapse in={open} timeout={180} unmountOnExit>
         <Box
           sx={{
-            mt: 0.5,
-            pl: 2,
-            py: 0.75,
-            borderLeft: "2px solid",
-            borderColor: "divider",
+            width: 6,
+            height: 6,
+            borderRadius: "50%",
+            flexShrink: 0,
+            bgcolor: step.ok === false ? "error.main" : "success.main",
+            opacity: 0.8,
+          }}
+        />
+        <Typography
+          component="span"
+          sx={{
+            fontSize: 11.5,
+            fontWeight: 600,
+            fontFamily: '"JetBrains Mono", monospace',
+            color: "text.primary",
+            flexShrink: 0,
           }}
         >
-          <ChatMarkdown content={thinking} onCopy={onCopy} isZh={isZh} subtle />
-        </Box>
-      </Collapse>
+          {step.toolName}
+        </Typography>
+        {firstLineSummary && (
+          <Typography
+            variant="caption"
+            color="text.secondary"
+            noWrap
+            sx={{ flex: 1, minWidth: 0, fontSize: 11.5 }}
+          >
+            {firstLineSummary}
+          </Typography>
+        )}
+        {hasDetail && (
+          <ChevronRightRoundedIcon
+            sx={{
+              fontSize: 15,
+              color: "text.disabled",
+              flexShrink: 0,
+              transform: expanded ? "rotate(90deg)" : "none",
+              transition: "transform 150ms ease",
+            }}
+          />
+        )}
+      </Stack>
+
+      {hasDetail && (
+        <Collapse in={expanded} timeout={150} unmountOnExit>
+          <Box
+            sx={{
+              ml: 2,
+              mt: 0.35,
+              mb: 0.65,
+              p: 1,
+              borderRadius: "8px",
+              bgcolor: (t) =>
+                t.palette.mode === "dark" ? "rgba(255,255,255,0.035)" : "rgba(15,23,42,0.03)",
+              border: "1px solid",
+              borderColor: "divider",
+            }}
+          >
+            {step.inputSummary && (
+              <Box
+                component="pre"
+                sx={{
+                  m: 0,
+                  mb: step.outputSummary ? 0.75 : 0,
+                  fontSize: 11,
+                  fontFamily: '"JetBrains Mono", monospace',
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                  color: "text.primary",
+                }}
+              >
+                {step.inputSummary}
+              </Box>
+            )}
+            {step.outputSummary && (
+              <Box
+                component="pre"
+                sx={{
+                  m: 0,
+                  fontSize: 11,
+                  fontFamily: '"JetBrains Mono", monospace',
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                  color: "text.secondary",
+                }}
+              >
+                {step.outputSummary}
+              </Box>
+            )}
+          </Box>
+        </Collapse>
+      )}
     </Box>
   );
 });
 
-const ToolGroupDisclosure = memo(function ToolGroupDisclosure({
+const PlanStepsCard = memo(function PlanStepsCard({
   steps,
-  isRunning,
   isZh,
 }: {
-  steps: Array<{
-    id: string;
-    toolName: string;
-    inputSummary?: string;
-    outputSummary?: string;
-    ok?: boolean;
-  }>;
-  isRunning: boolean;
+  steps: PlanStepItem[];
   isZh: boolean;
 }) {
-  const [open, setOpen] = useState(false);
-  const uniqueTools = Array.from(new Set(steps.map((s) => s.toolName))).slice(0, 4);
-  const latestTool = steps[steps.length - 1]?.toolName ?? "Tool";
+  const doneCount = steps.filter((s) => s.status === "done" || s.status === "skipped").length;
+  const inProgressStep = steps.find((s) => s.status === "in_progress");
+  const allDone = steps.length > 0 && doneCount === steps.length;
+  const userToggledRef = useRef(false);
+  const [open, setOpen] = useState(!allDone);
+
+  useEffect(() => {
+    if (userToggledRef.current) return;
+    setOpen(!allDone);
+  }, [allDone]);
 
   return (
-    <Box sx={{ pl: 5.25 }}>
-      <Button
-        size="small"
-        color="inherit"
-        onClick={() => setOpen((v) => !v)}
-        startIcon={
-          isRunning ? (
-            <CircularProgress size={12} />
-          ) : (
-            <BuildOutlinedIcon sx={{ fontSize: 14, color: "text.secondary" }} />
-          )
-        }
-        endIcon={
-          <ExpandMoreRoundedIcon
-            sx={{
-              fontSize: 16,
-              transform: open ? "rotate(180deg)" : "none",
-              transition: "transform 180ms ease",
-            }}
-          />
-        }
+    <Paper
+      variant="outlined"
+      sx={{
+        mb: 1.25,
+        borderRadius: "11px",
+        borderColor: "divider",
+        bgcolor: (t) =>
+          t.palette.mode === "dark" ? "rgba(255,255,255,0.025)" : "rgba(248,250,253,0.9)",
+        overflow: "hidden",
+      }}
+    >
+      <Stack
+        direction="row"
+        alignItems="center"
+        spacing={0.85}
+        onClick={() => {
+          userToggledRef.current = true;
+          setOpen((v) => !v);
+        }}
         sx={{
-          px: 1.25,
-          py: 0.35,
-          minHeight: 30,
-          fontSize: 12,
-          color: "text.secondary",
-          borderRadius: "999px",
-          bgcolor: "action.hover",
-          "&:hover": { color: "text.primary" },
+          px: 1.35,
+          py: 0.75,
+          cursor: "pointer",
+          userSelect: "none",
+          "&:hover": { bgcolor: "action.hover" },
         }}
       >
-        {isRunning
-          ? isZh
-            ? `正在调用工具：${latestTool}（第 ${steps.length} 步）`
-            : `Running ${latestTool} (step ${steps.length})`
-          : isZh
-            ? `已完成 ${steps.length} 次工具调用（${uniqueTools.join("、")}）`
-            : `Completed ${steps.length} tool calls (${uniqueTools.join(", ")})`}
-      </Button>
+        {allDone ? (
+          <CheckCircleRoundedIcon sx={{ fontSize: 15, color: "success.main", flexShrink: 0 }} />
+        ) : inProgressStep ? (
+          <CircularProgress size={12} thickness={5} sx={{ flexShrink: 0 }} />
+        ) : (
+          <ChecklistRoundedIcon sx={{ fontSize: 15, color: "text.secondary", flexShrink: 0 }} />
+        )}
 
-      <Collapse in={open} timeout={180} unmountOnExit>
-        <Stack spacing={1} sx={{ mt: 1, pl: 1.5, borderLeft: "2px solid", borderColor: "divider" }}>
-          {steps.map((step, idx) => (
-            <Paper
-              key={step.id}
-              variant="outlined"
-              sx={{ p: 1.25, borderRadius: "10px", bgcolor: "action.hover" }}
-            >
-              <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.5 }}>
-                <Typography variant="caption" fontWeight={600}>
-                  #{idx + 1} · {step.toolName}
-                </Typography>
-                {step.ok === false && (
-                  <Chip size="small" color="error" label="Error" sx={{ height: 18, fontSize: 10 }} />
+        <Typography
+          variant="caption"
+          fontWeight={600}
+          sx={{
+            fontSize: 12,
+            color: allDone ? "text.secondary" : "text.primary",
+            flexShrink: 0,
+          }}
+        >
+          {allDone
+            ? isZh
+              ? `已完成 ${doneCount}/${steps.length} 步骤`
+              : `Completed ${doneCount}/${steps.length} steps`
+            : isZh
+              ? `${doneCount}/${steps.length} 步骤`
+              : `${doneCount}/${steps.length} steps`}
+        </Typography>
+
+        {!open && inProgressStep && (
+          <Typography
+            variant="caption"
+            color="text.secondary"
+            noWrap
+            sx={{ flex: 1, minWidth: 0, fontSize: 11.5 }}
+          >
+            · {inProgressStep.title}
+          </Typography>
+        )}
+        <Box sx={{ flex: !open && inProgressStep ? 0 : 1 }} />
+
+        <ExpandMoreRoundedIcon
+          sx={{
+            fontSize: 16,
+            color: "text.secondary",
+            transform: open ? "rotate(180deg)" : "none",
+            transition: "transform 160ms ease",
+          }}
+        />
+      </Stack>
+
+      <Collapse in={open} timeout={170}>
+        <Stack
+          spacing={0.5}
+          sx={{
+            px: 1.5,
+            pb: 1.15,
+            pt: 0.25,
+            borderTop: "1px solid",
+            borderColor: "divider",
+          }}
+        >
+          {steps.map((step, idx) => {
+            const isActive = step.status === "in_progress";
+            const isDone = step.status === "done";
+            const isFailed = step.status === "failed";
+            const isSkipped = step.status === "skipped";
+            return (
+              <Stack
+                key={`${idx}-${step.title}`}
+                direction="row"
+                spacing={0.9}
+                alignItems="center"
+                sx={{ py: 0.15 }}
+              >
+                {isDone ? (
+                  <CheckCircleRoundedIcon sx={{ fontSize: 14, color: "success.main", flexShrink: 0 }} />
+                ) : isActive ? (
+                  <Box
+                    sx={{
+                      width: 8,
+                      height: 8,
+                      mx: "3px",
+                      borderRadius: "50%",
+                      bgcolor: "warning.main",
+                      boxShadow: "0 0 0 3px rgba(237,108,2,0.22)",
+                      flexShrink: 0,
+                    }}
+                  />
+                ) : isFailed ? (
+                  <ErrorOutlineRoundedIcon sx={{ fontSize: 14, color: "error.main", flexShrink: 0 }} />
+                ) : isSkipped ? (
+                  <RemoveCircleOutlineRoundedIcon
+                    sx={{ fontSize: 14, color: "text.disabled", flexShrink: 0 }}
+                  />
+                ) : (
+                  <RadioButtonUncheckedRoundedIcon
+                    sx={{ fontSize: 14, color: "text.disabled", flexShrink: 0 }}
+                  />
                 )}
+                <Typography
+                  variant="caption"
+                  sx={{
+                    fontSize: 12.5,
+                    fontWeight: isActive ? 600 : 400,
+                    color: isActive
+                      ? "text.primary"
+                      : isDone || isSkipped
+                        ? "text.secondary"
+                        : "text.secondary",
+                    textDecoration: isSkipped ? "line-through" : "none",
+                  }}
+                >
+                  {step.title}
+                </Typography>
               </Stack>
-              {step.inputSummary && (
-                <Box
-                  component="pre"
-                  sx={{
-                    m: 0,
-                    mb: step.outputSummary ? 0.75 : 0,
-                    fontSize: 11.5,
-                    fontFamily: '"JetBrains Mono", monospace',
-                    whiteSpace: "pre-wrap",
-                    wordBreak: "break-word",
-                    color: "text.primary",
-                  }}
-                >
-                  {step.inputSummary}
-                </Box>
-              )}
-              {step.outputSummary && (
-                <Box
-                  component="pre"
-                  sx={{
-                    m: 0,
-                    fontSize: 11.5,
-                    fontFamily: '"JetBrains Mono", monospace',
-                    whiteSpace: "pre-wrap",
-                    wordBreak: "break-word",
-                    color: "text.secondary",
-                  }}
-                >
-                  {step.outputSummary}
-                </Box>
-              )}
-            </Paper>
-          ))}
+            );
+          })}
         </Stack>
       </Collapse>
-    </Box>
+    </Paper>
+  );
+});
+
+const AssistantTurnRow = memo(function AssistantTurnRow({
+  turn,
+  isLatestTurn,
+  isTaskRunning,
+  fallbackModel,
+  getHarnessLabel,
+  onCopy,
+  isZh,
+}: {
+  turn: AssistantTurnGroup;
+  isLatestTurn: boolean;
+  isTaskRunning: boolean;
+  fallbackModel?: string;
+  getHarnessLabel: (id: string) => string;
+  onCopy: (text: string) => void;
+  isZh: boolean;
+}) {
+  const acc = HARNESS_ACCENTS[turn.harnessId] ?? HARNESS_ACCENTS.custom;
+  const displayModel = turn.model || fallbackModel;
+
+  const thinkingEntries = turn.traceEntries.filter((e) => e.kind === "thinking");
+  const toolEntries = turn.traceEntries.filter(
+    (e): e is Extract<TraceEntry, { kind: "tool" }> => e.kind === "tool",
+  );
+  const hasTrace = turn.traceEntries.length > 0;
+  const hasFinalReply = turn.replies.length > 0;
+  const hasInProgressSteps = Boolean(turn.latestPlanSteps?.some((s) => s.status === "in_progress"));
+
+  // Treat the latest turn as live/working if streaming, running, or mid-turn CLI sync (thinking/tools without final reply yet)
+  const isActivelyWorking =
+    turn.streaming ||
+    (isLatestTurn && (isTaskRunning || hasInProgressSteps || (!hasFinalReply && hasTrace)));
+
+  const userToggledTraceRef = useRef(false);
+  const [traceOpen, setTraceOpen] = useState(isActivelyWorking && !hasFinalReply);
+
+  useEffect(() => {
+    if (userToggledTraceRef.current) return;
+    if (isActivelyWorking && !hasFinalReply) {
+      setTraceOpen(true);
+    } else if (hasFinalReply && !turn.thinkingStreaming && !isTaskRunning) {
+      setTraceOpen(false);
+    }
+  }, [isActivelyWorking, hasFinalReply, turn.thinkingStreaming, isTaskRunning]);
+
+  const latestTool = toolEntries[toolEntries.length - 1];
+
+  const traceLabel = (() => {
+    if (isActivelyWorking && !hasFinalReply) {
+      if (turn.thinkingStreaming) {
+        return isZh ? "正在深度思考…" : "Thinking…";
+      }
+      if (latestTool) {
+        return isZh
+          ? `正在执行 · ${latestTool.toolName}（已执行 ${toolEntries.length} 次工具调用）`
+          : `Working · ${latestTool.toolName} (${toolEntries.length} tool calls)`;
+      }
+      return isZh ? "正在思考与分析…" : "Thinking & analyzing…";
+    }
+
+    const parts: string[] = [];
+    if (thinkingEntries.length > 0) {
+      parts.push(isZh ? "思考过程" : "Thought process");
+    }
+    if (toolEntries.length > 0) {
+      parts.push(
+        isZh
+          ? `${toolEntries.length} 次工具调用`
+          : `${toolEntries.length} tool ${toolEntries.length === 1 ? "call" : "calls"}`,
+      );
+    }
+    return parts.join(" · ");
+  })();
+
+  return (
+    <Stack direction="row" spacing={1.5} alignItems="flex-start">
+      <Avatar
+        sx={{
+          width: 28,
+          height: 28,
+          bgcolor: acc.bg,
+          color: acc.fg,
+          fontSize: 11,
+          fontWeight: 700,
+          mt: 0.2,
+          flexShrink: 0,
+        }}
+      >
+        {acc.short}
+      </Avatar>
+
+      <Box sx={{ flex: 1, minWidth: 0 }}>
+        {/* Unified Agent Turn Header */}
+        <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.75 }}>
+          <Typography variant="caption" fontWeight={600} color="text.secondary">
+            {getHarnessLabel(turn.harnessId)}
+          </Typography>
+          {displayModel && (
+            <Chip
+              size="small"
+              label={displayModel}
+              variant="outlined"
+              sx={{
+                height: 20,
+                fontSize: 11,
+                fontFamily: '"JetBrains Mono", monospace',
+                color: "text.secondary",
+              }}
+            />
+          )}
+          {isActivelyWorking && (
+            <Stack direction="row" spacing={0.5} alignItems="center">
+              <CircularProgress size={11} />
+              <Typography variant="caption" color="primary" fontSize={11.5}>
+                {turn.thinkingStreaming
+                  ? isZh
+                    ? "思考中…"
+                    : "Thinking…"
+                  : hasFinalReply
+                    ? isZh
+                      ? "回复中…"
+                      : "Streaming…"
+                    : isZh
+                      ? "执行中…"
+                      : "Working…"}
+              </Typography>
+            </Stack>
+          )}
+        </Stack>
+
+        {/* Unified Understated Process Trace (Thinking + Tool Calls aligned under Agent header) */}
+        {hasTrace && (
+          <Box sx={{ mb: hasFinalReply || turn.latestPlanSteps ? 1 : 0 }}>
+            <Stack
+              direction="row"
+              spacing={0.75}
+              alignItems="center"
+              onClick={() => {
+                userToggledTraceRef.current = true;
+                setTraceOpen((v) => !v);
+              }}
+              sx={{
+                display: "inline-flex",
+                maxWidth: "100%",
+                px: 1,
+                py: 0.35,
+                ml: -1,
+                borderRadius: "8px",
+                cursor: "pointer",
+                userSelect: "none",
+                color: "text.secondary",
+                transition: "background 140ms ease, color 140ms ease",
+                "&:hover": { bgcolor: "action.hover", color: "text.primary" },
+              }}
+            >
+              {isActivelyWorking && !hasFinalReply ? (
+                <CircularProgress size={12} sx={{ flexShrink: 0 }} />
+              ) : thinkingEntries.length > 0 ? (
+                <AutoAwesomeRoundedIcon
+                  sx={{ fontSize: 14, color: "primary.main", opacity: 0.85, flexShrink: 0 }}
+                />
+              ) : (
+                <TerminalOutlinedIcon
+                  sx={{ fontSize: 14, color: "text.secondary", flexShrink: 0 }}
+                />
+              )}
+              <Typography variant="caption" fontWeight={500} noWrap sx={{ fontSize: 12.5 }}>
+                {traceLabel}
+              </Typography>
+              <ChevronRightRoundedIcon
+                sx={{
+                  fontSize: 16,
+                  flexShrink: 0,
+                  transform: traceOpen ? "rotate(90deg)" : "none",
+                  transition: "transform 160ms ease",
+                }}
+              />
+            </Stack>
+
+            <Collapse in={traceOpen} timeout={180} unmountOnExit>
+              <Box
+                sx={{
+                  mt: 0.65,
+                  pl: 1.75,
+                  py: 0.5,
+                  borderLeft: "2px solid",
+                  borderColor: "divider",
+                  maxHeight: isActivelyWorking && !hasFinalReply ? 320 : 480,
+                  overflowY: "auto",
+                }}
+              >
+                <Stack spacing={0.85}>
+                  {turn.traceEntries.map((entry) =>
+                    entry.kind === "thinking" ? (
+                      <Box
+                        key={entry.id}
+                        sx={{
+                          px: 1.15,
+                          py: 0.75,
+                          borderRadius: "9px",
+                          bgcolor: (t) =>
+                            t.palette.mode === "dark"
+                              ? "rgba(255,255,255,0.025)"
+                              : "rgba(15,23,42,0.025)",
+                        }}
+                      >
+                        <ChatMarkdown content={entry.text} onCopy={onCopy} isZh={isZh} subtle />
+                      </Box>
+                    ) : (
+                      <CompactToolRow key={entry.id} step={entry} />
+                    ),
+                  )}
+                </Stack>
+              </Box>
+            </Collapse>
+          </Box>
+        )}
+
+        {/* Live Task Steps Checklist (update_steps / TodoWrite / update_plan) */}
+        {turn.latestPlanSteps && turn.latestPlanSteps.length > 0 && (
+          <PlanStepsCard steps={turn.latestPlanSteps} isZh={isZh} />
+        )}
+
+        {/* Final Markdown Reply */}
+        {turn.replies.length > 0 && (
+          <Stack spacing={1.25}>
+            {turn.replies.map((reply) => (
+              <ChatMarkdown key={reply.id} content={reply.content} onCopy={onCopy} isZh={isZh} />
+            ))}
+          </Stack>
+        )}
+      </Box>
+    </Stack>
   );
 });
 
 const TimelineEventRow = memo(function TimelineEventRow({
   evt,
   selectedTaskId,
-  fallbackModel,
   getHarnessLabel,
   onCopy,
   onSelectTask,
+  onPreviewImage,
   isZh,
 }: {
   evt: UnifiedEvent;
   selectedTaskId: string;
-  fallbackModel?: string;
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
   onSelectTask: (taskId: string) => void;
+  onPreviewImage: (att: ChatAttachment) => void;
   isZh: boolean;
 }) {
   if (evt.type === "user_message") {
@@ -338,6 +763,8 @@ const TimelineEventRow = memo(function TimelineEventRow({
       );
     }
 
+    const attachments = evt.attachments ?? [];
+
     return (
       <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
         <Paper
@@ -351,78 +778,47 @@ const TimelineEventRow = memo(function TimelineEventRow({
             color: "text.primary",
           }}
         >
-          <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", lineHeight: 1.65, fontSize: 14 }}>
-            {evt.content}
-          </Typography>
+          {attachments.length > 0 && (
+            <Stack
+              direction="row"
+              spacing={1}
+              flexWrap="wrap"
+              useFlexGap
+              sx={{ mb: trimmed ? 1 : 0 }}
+            >
+              {attachments.map((att) => (
+                <Box
+                  key={att.id}
+                  component="img"
+                  src={att.url}
+                  alt={att.name}
+                  onClick={() => onPreviewImage(att)}
+                  sx={{
+                    maxWidth: 220,
+                    maxHeight: 170,
+                    borderRadius: "10px",
+                    objectFit: "cover",
+                    cursor: "zoom-in",
+                    border: "1px solid",
+                    borderColor: "divider",
+                    display: "block",
+                    transition: "transform 140ms ease, box-shadow 140ms ease",
+                    "&:hover": {
+                      transform: "scale(1.015)",
+                      boxShadow: "0 6px 18px rgba(0,0,0,0.16)",
+                    },
+                  }}
+                />
+              ))}
+            </Stack>
+          )}
+          {trimmed && (
+            <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", lineHeight: 1.65, fontSize: 14 }}>
+              {evt.content}
+            </Typography>
+          )}
         </Paper>
       </Box>
-    );
-  }
-
-  if (evt.type === "assistant_message") {
-    const acc = HARNESS_ACCENTS[evt.harnessId] ?? HARNESS_ACCENTS.custom;
-    const displayModel = evt.model || fallbackModel;
-    return (
-      <Stack direction="row" spacing={1.5} alignItems="flex-start">
-        <Avatar
-          sx={{
-            width: 28,
-            height: 28,
-            bgcolor: acc.bg,
-            color: acc.fg,
-            fontSize: 11,
-            fontWeight: 700,
-            mt: 0.3,
-          }}
-        >
-          {acc.short}
-        </Avatar>
-        <Box sx={{ flex: 1, minWidth: 0 }}>
-          <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.75 }}>
-            <Typography variant="caption" fontWeight={600} color="text.secondary">
-              {getHarnessLabel(evt.harnessId)}
-            </Typography>
-            {displayModel && (
-              <Chip
-                size="small"
-                label={displayModel}
-                variant="outlined"
-                sx={{
-                  height: 20,
-                  fontSize: 11,
-                  fontFamily: '"JetBrains Mono", monospace',
-                  color: "text.secondary",
-                }}
-              />
-            )}
-            {evt.streaming && (
-              <Stack direction="row" spacing={0.5} alignItems="center">
-                <CircularProgress size={11} />
-                <Typography variant="caption" color="primary">
-                  {evt.thinkingStreaming
-                    ? isZh
-                      ? "思考中…"
-                      : "Thinking…"
-                    : isZh
-                      ? "回复中…"
-                      : "Streaming…"}
-                </Typography>
-              </Stack>
-            )}
-          </Stack>
-
-          {evt.thinking && (
-            <ThinkingDisclosure
-              thinking={evt.thinking}
-              streaming={evt.thinkingStreaming}
-              onCopy={onCopy}
-              isZh={isZh}
-            />
-          )}
-
-          {evt.content && <ChatMarkdown content={evt.content} onCopy={onCopy} isZh={isZh} />}
-        </Box>
-      </Stack>
     );
   }
 
@@ -523,35 +919,88 @@ export const ChatTimeline = memo(function ChatTimeline({
   onSelectTask,
   isZh,
 }: ChatTimelineProps) {
+  const [previewAttachment, setPreviewAttachment] = useState<ChatAttachment | null>(null);
+
   return (
-    <Stack spacing={2.25} sx={{ maxWidth: 800, width: "100%", mx: "auto" }}>
-      {items.map((item, idx) => {
-        if (item.kind === "tool_group") {
-          const isLatestToolGroup = isTaskRunning && idx === items.length - 1;
+    <>
+      <Stack spacing={2.5} sx={{ maxWidth: 800, width: "100%", mx: "auto" }}>
+        {items.map((item, idx) => {
+          if (item.kind === "assistant_turn") {
+            return (
+              <AssistantTurnRow
+                key={item.id}
+                turn={item}
+                isLatestTurn={idx === items.length - 1}
+                isTaskRunning={isTaskRunning}
+                fallbackModel={harnessModels[item.harnessId]}
+                getHarnessLabel={getHarnessLabel}
+                onCopy={onCopy}
+                isZh={isZh}
+              />
+            );
+          }
+
           return (
-            <ToolGroupDisclosure
-              key={item.id}
-              steps={item.steps}
-              isRunning={isLatestToolGroup}
+            <TimelineEventRow
+              key={item.event.id}
+              evt={item.event}
+              selectedTaskId={selectedTaskId}
+              getHarnessLabel={getHarnessLabel}
+              onCopy={onCopy}
+              onSelectTask={onSelectTask}
+              onPreviewImage={setPreviewAttachment}
               isZh={isZh}
             />
           );
-        }
+        })}
+      </Stack>
 
-        const evt = item.event;
-        return (
-          <TimelineEventRow
-            key={evt.id}
-            evt={evt}
-            selectedTaskId={selectedTaskId}
-            fallbackModel={harnessModels[evt.harnessId]}
-            getHarnessLabel={getHarnessLabel}
-            onCopy={onCopy}
-            onSelectTask={onSelectTask}
-            isZh={isZh}
-          />
-        );
-      })}
-    </Stack>
+      <Dialog
+        open={Boolean(previewAttachment)}
+        onClose={() => setPreviewAttachment(null)}
+        maxWidth="lg"
+        slotProps={{
+          paper: {
+            sx: {
+              borderRadius: "16px",
+              overflow: "hidden",
+              bgcolor: "background.paper",
+              maxWidth: "90vw",
+              maxHeight: "90vh",
+            },
+          },
+        }}
+      >
+        {previewAttachment && (
+          <Box sx={{ position: "relative", p: 1.5 }}>
+            <Stack
+              direction="row"
+              alignItems="center"
+              justifyContent="space-between"
+              sx={{ mb: 1, px: 0.5 }}
+            >
+              <Typography variant="caption" color="text.secondary" noWrap>
+                {previewAttachment.name}
+              </Typography>
+              <IconButton size="small" onClick={() => setPreviewAttachment(null)}>
+                <CloseRoundedIcon fontSize="small" />
+              </IconButton>
+            </Stack>
+            <Box
+              component="img"
+              src={previewAttachment.url}
+              alt={previewAttachment.name}
+              sx={{
+                display: "block",
+                maxWidth: "84vw",
+                maxHeight: "78vh",
+                objectFit: "contain",
+                borderRadius: "10px",
+              }}
+            />
+          </Box>
+        )}
+      </Dialog>
+    </>
   );
 });

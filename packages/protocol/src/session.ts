@@ -63,6 +63,21 @@ export interface ForkCompareGroup {
   createdAt: string;
 }
 
+export interface PlanStepItem {
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped" | "failed";
+}
+
+export interface ChatAttachment {
+  id: string;
+  kind: "image";
+  name: string;
+  mimeType: string;
+  filePath: string;
+  url: string;
+  size: number;
+}
+
 export interface BaseUnifiedEvent {
   id: string;
   taskId: string;
@@ -74,6 +89,7 @@ export type UnifiedEvent =
   | (BaseUnifiedEvent & {
       type: "user_message";
       content: string;
+      attachments?: ChatAttachment[];
       isHandoffPayload?: boolean;
       handoffPacketId?: string;
     })
@@ -112,6 +128,10 @@ export type UnifiedEvent =
       targetTaskId?: string;
       filePath?: string;
       markdown?: string;
+    })
+  | (BaseUnifiedEvent & {
+      type: "plan_steps";
+      steps: PlanStepItem[];
     })
   | (BaseUnifiedEvent & {
       type: "system_notice";

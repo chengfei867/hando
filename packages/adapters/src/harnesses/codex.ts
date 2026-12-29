@@ -148,6 +148,7 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
     }
 
     if (transport === "stream-json" && request.prompt) {
+      const imageArgs = (request.images ?? []).flatMap((img) => ["-i", img]);
       if (request.sessionId) {
         return {
           command: "codex",
@@ -156,6 +157,7 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
             "resume",
             request.sessionId,
             ...modelArgs,
+            ...imageArgs,
             "--json",
             "--skip-git-repo-check",
             request.prompt,
@@ -169,6 +171,7 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
         args: [
           "exec",
           ...modelArgs,
+          ...imageArgs,
           "--json",
           "--skip-git-repo-check",
           "-C",

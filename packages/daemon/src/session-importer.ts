@@ -6,6 +6,7 @@ import type {
   DiscoveredExternalSession,
   HarnessId,
   ImportedSessionOrigin,
+  PlanStepItem,
   TaskWorkspace,
   UnifiedEvent,
 } from "@hando/protocol";
@@ -77,6 +78,70 @@ function summarizeToolArgs(raw: unknown): string {
     }
   }
   return String(raw).slice(0, 220);
+}
+
+function normalizePlanStatus(raw: unknown): PlanStepItem["status"] {
+  const s = typeof raw === "string" ? raw.toLowerCase().trim() : "";
+  if (s === "done" || s === "completed") return "done";
+  if (s === "in_progress" || s === "running" || s === "active") return "in_progress";
+  if (s === "skipped") return "skipped";
+  if (s === "failed" || s === "error") return "failed";
+  return "pending";
+}
+
+export function extractPlanStepsFromTool(
+  toolName: string,
+  rawArgs: unknown,
+): PlanStepItem[] | null {
+  const lower = toolName.toLowerCase();
+  if (lower !== "update_steps" && lower !== "todowrite" && lower !== "update_plan") {
+    return null;
+  }
+
+  let argsObj: Record<string, unknown> | null = null;
+  if (typeof rawArgs === "string") {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        argsObj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  } else if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    argsObj = rawArgs as Record<string, unknown>;
+  }
+  if (!argsObj) return null;
+
+  let rawList: unknown = argsObj.steps ?? argsObj.todos ?? argsObj.plan;
+  if (typeof rawList === "string") {
+    try {
+      rawList = JSON.parse(rawList);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(rawList) || rawList.length === 0) return null;
+
+  const steps: PlanStepItem[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const title =
+      typeof rec.title === "string"
+        ? rec.title.trim()
+        : typeof rec.content === "string"
+          ? rec.content.trim()
+          : typeof rec.step === "string"
+            ? rec.step.trim()
+            : "";
+    if (!title) continue;
+    steps.push({
+      title,
+      status: normalizePlanStatus(rec.status),
+    });
+  }
+  return steps.length > 0 ? steps : null;
 }
 
 function appendThinking(prev: string, next: string): string {
@@ -271,6 +336,22 @@ function parseCodexSessionFile(
     }
 
     if (type === "response_item") {
+      if (payload.type === "function_call" && typeof payload.name === "string") {
+        const planSteps = extractPlanStepsFromTool(payload.name, payload.arguments);
+        if (planSteps && includeEvents) {
+          const stepEvt: UnifiedEvent = {
+            id: `evt_sync_codex_p_${eventSeq++}`,
+            taskId: "",
+            harnessId: "codex",
+            timestamp: ts,
+            type: "plan_steps",
+            steps: planSteps,
+          };
+          eventMsgList.push(stepEvt);
+          responseMsgList.push({ ...stepEvt, id: `evt_sync_codex_rp_${responseSeq++}` });
+        }
+        continue;
+      }
       if (payload.type === "reasoning") {
         const summary = Array.isArray(payload.summary)
           ? payload.summary
@@ -317,6 +398,36 @@ function parseCodexSessionFile(
           pendingResponseReasoning = "";
         }
       }
+    }
+  }
+
+  // Flush any in-progress trailing reasoning (so mid-turn thinking shows up immediately)
+  if (includeEvents) {
+    if (pendingEventReasoning) {
+      eventMsgList.push({
+        id: `evt_sync_codex_e_${eventSeq++}`,
+        taskId: "",
+        harnessId: "codex",
+        timestamp: updatedAt,
+        type: "assistant_message",
+        content: "",
+        thinking: pendingEventReasoning,
+        model,
+        streaming: false,
+      });
+    }
+    if (pendingResponseReasoning) {
+      responseMsgList.push({
+        id: `evt_sync_codex_r_${responseSeq++}`,
+        taskId: "",
+        harnessId: "codex",
+        timestamp: updatedAt,
+        type: "assistant_message",
+        content: "",
+        thinking: pendingResponseReasoning,
+        model,
+        streaming: false,
+      });
     }
   }
 
@@ -449,20 +560,48 @@ function parseClaudeSessionFile(
             });
           }
         }
-        if (thinking) {
-          pendingThinking = appendThinking(pendingThinking, thinking);
-        }
-        if (toolUses.length > 0 && includeEvents) {
-          for (const tu of toolUses) {
+        // Emit thinking immediately (even before tools or final text) so live sync shows thinking in real time!
+        if (thinking.trim() && !text.trim()) {
+          if (includeEvents) {
             events.push({
               id: `evt_sync_claude_${seq++}`,
               taskId: "",
               harnessId: "claude-code",
               timestamp: ts,
-              type: "tool_call",
-              toolName: tu.name,
-              inputSummary: summarizeToolArgs(tu.input),
+              type: "assistant_message",
+              content: "",
+              thinking: thinking.trim(),
+              model,
+              streaming: false,
             });
+          }
+          if (toolUses.length === 0) {
+            messageCount++;
+          }
+        }
+        if (toolUses.length > 0 && includeEvents) {
+          for (const tu of toolUses) {
+            const planSteps = extractPlanStepsFromTool(tu.name, tu.input);
+            if (planSteps) {
+              events.push({
+                id: `evt_sync_claude_${seq++}`,
+                taskId: "",
+                harnessId: "claude-code",
+                timestamp: ts,
+                type: "plan_steps",
+                steps: planSteps,
+              });
+            } else {
+              events.push({
+                id: `evt_sync_claude_${seq++}`,
+                taskId: "",
+                harnessId: "claude-code",
+                timestamp: ts,
+                type: "tool_call",
+                toolName: tu.name,
+                inputSummary: summarizeToolArgs(tu.input),
+              });
+            }
           }
         }
         if (text.trim()) {
@@ -475,29 +614,13 @@ function parseClaudeSessionFile(
               timestamp: ts,
               type: "assistant_message",
               content: text.trim(),
-              thinking: pendingThinking || undefined,
+              thinking: thinking.trim() || undefined,
               model,
               streaming: false,
             });
           }
-          pendingThinking = "";
-        } else if (thinking.trim() && toolUses.length === 0) {
-          messageCount++;
-          if (includeEvents) {
-            events.push({
-              id: `evt_sync_claude_${seq++}`,
-              taskId: "",
-              harnessId: "claude-code",
-              timestamp: ts,
-              type: "assistant_message",
-              content: "",
-              thinking: pendingThinking || undefined,
-              model,
-              streaming: false,
-            });
-          }
-          pendingThinking = "";
         }
+        pendingThinking = "";
       }
     }
   }
@@ -606,8 +729,25 @@ function parseAgyTranscriptFile(
             : "";
       const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
 
-      if (thinking) {
-        pendingThinking = appendThinking(pendingThinking, thinking);
+      // Emit thinking immediately (in exact chronological order BEFORE tool calls)
+      // so mid-turn live sync shows thinking in real time instead of waiting until final reply!
+      if (thinking && !responseText) {
+        if (includeEvents) {
+          events.push({
+            id: `evt_sync_agy_${seq++}`,
+            taskId: "",
+            harnessId: "agy",
+            timestamp: ts,
+            type: "assistant_message",
+            content: "",
+            thinking,
+            model,
+            streaming: false,
+          });
+        }
+        if (toolCalls.length === 0) {
+          messageCount++;
+        }
       }
 
       if (toolCalls.length > 0 && includeEvents) {
@@ -620,15 +760,28 @@ function parseAgyTranscriptFile(
               : typeof tc.tool === "string" && tc.tool.trim()
                 ? tc.tool.trim()
                 : "Tool";
-          events.push({
-            id: `evt_sync_agy_${seq++}`,
-            taskId: "",
-            harnessId: "agy",
-            timestamp: ts,
-            type: "tool_call",
-            toolName,
-            inputSummary: summarizeToolArgs(tc.args ?? tc.arguments ?? tc.input),
-          });
+          const rawArgs = tc.args ?? tc.arguments ?? tc.input;
+          const planSteps = extractPlanStepsFromTool(toolName, rawArgs);
+          if (planSteps) {
+            events.push({
+              id: `evt_sync_agy_${seq++}`,
+              taskId: "",
+              harnessId: "agy",
+              timestamp: ts,
+              type: "plan_steps",
+              steps: planSteps,
+            });
+          } else {
+            events.push({
+              id: `evt_sync_agy_${seq++}`,
+              taskId: "",
+              harnessId: "agy",
+              timestamp: ts,
+              type: "tool_call",
+              toolName,
+              inputSummary: summarizeToolArgs(rawArgs),
+            });
+          }
         }
       }
 
@@ -642,29 +795,13 @@ function parseAgyTranscriptFile(
             timestamp: ts,
             type: "assistant_message",
             content: responseText,
-            thinking: pendingThinking || undefined,
+            thinking: thinking || undefined,
             model,
             streaming: false,
           });
         }
-        pendingThinking = "";
-      } else if (thinking && toolCalls.length === 0) {
-        messageCount++;
-        if (includeEvents) {
-          events.push({
-            id: `evt_sync_agy_${seq++}`,
-            taskId: "",
-            harnessId: "agy",
-            timestamp: ts,
-            type: "assistant_message",
-            content: "",
-            thinking: pendingThinking || undefined,
-            model,
-            streaming: false,
-          });
-        }
-        pendingThinking = "";
       }
+      pendingThinking = "";
     }
   }
 

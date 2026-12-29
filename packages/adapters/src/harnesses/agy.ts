@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type {
   HarnessDescriptor,
   HarnessLaunchPlan,
@@ -96,7 +96,19 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
     const env = request.model?.trim() ? { AGY_MODEL: request.model.trim() } : undefined;
 
     if (request.prompt && transport !== "pty") {
-      const agyArgs = ["-p", request.prompt, "--output-format", "stream-json"];
+      const images = request.images?.filter(Boolean) ?? [];
+      const effectivePrompt =
+        images.length > 0
+          ? `${request.prompt}\n\n[用户附带了本地图片，请使用 read_file 读取以下图片文件查看内容：\n${images.map((p) => `- ${p}`).join("\n")}\n]`
+          : request.prompt;
+      const imageDirs = Array.from(new Set(images.map((p) => dirname(p))));
+      const agyArgs = [
+        "-p",
+        effectivePrompt,
+        "--output-format",
+        "stream-json",
+        ...imageDirs.flatMap((dir) => ["--add-dir", dir]),
+      ];
       if (request.model?.trim()) {
         agyArgs.push("--model", request.model.trim());
       }

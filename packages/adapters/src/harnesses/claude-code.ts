@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type {
   HarnessDescriptor,
   HarnessLaunchPlan,
@@ -121,14 +121,21 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
     const modelArgs = request.model?.trim() ? ["--model", request.model.trim()] : [];
 
     if (transport === "stream-json" && request.prompt) {
+      const images = request.images?.filter(Boolean) ?? [];
+      const effectivePrompt =
+        images.length > 0
+          ? `${request.prompt}\n\n[用户附带了本地图片，请直接读取以下图片文件查看内容：\n${images.map((p) => `- ${p}`).join("\n")}\n]`
+          : request.prompt;
+      const imageDirs = Array.from(new Set(images.map((p) => dirname(p))));
       const args = [
         "-p",
-        request.prompt,
+        effectivePrompt,
         "--output-format",
         "stream-json",
         "--verbose",
         "--include-partial-messages",
         ...modelArgs,
+        ...imageDirs.flatMap((dir) => ["--add-dir", dir]),
       ];
       if (request.mcpConfigPath) {
         args.push("--mcp-config", request.mcpConfigPath);

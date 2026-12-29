@@ -52,6 +52,7 @@ import SyncRoundedIcon from "@mui/icons-material/SyncRounded";
 import { motion } from "framer-motion";
 import type {
   BrowserStageState,
+  ChatAttachment,
   ForkCompareGroup,
   HandoffLocale,
   HarnessDetectionResult,
@@ -194,7 +195,8 @@ export function App() {
           e.type === "user_message" ||
           e.type === "assistant_message" ||
           e.type === "handoff_created" ||
-          e.type === "tool_call",
+          e.type === "tool_call" ||
+          e.type === "plan_steps",
       ),
     [currentEvents],
   );
@@ -483,8 +485,10 @@ export function App() {
       last.type === "assistant_message"
         ? `${last.content.length}:${last.thinking?.length ?? 0}`
         : last.type === "user_message"
-          ? `${last.content.length}`
-          : "";
+          ? `${last.content.length}:${last.attachments?.length ?? 0}`
+          : last.type === "plan_steps"
+            ? last.steps.map((s) => `${s.status}:${s.title}`).join("|")
+            : "";
     return `${currentEvents.length}:${last.id}:${bodyLen}`;
   }, [currentEvents]);
 
@@ -599,13 +603,14 @@ export function App() {
   }
 
   const dispatchPrompt = useCallback(
-    async (promptText: string) => {
-      if (!selectedTask || !promptText.trim()) return;
+    async (promptText: string, attachments?: ChatAttachment[]) => {
+      if (!selectedTask || (!promptText.trim() && !attachments?.length)) return;
       const res = await fetch(`/api/tasks/${encodeURIComponent(selectedTask.id)}/run`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           prompt: promptText.trim(),
+          attachments: attachments?.length ? attachments : undefined,
           harnessId: selectedTask.activeHarnessId,
         }),
       });
@@ -620,11 +625,11 @@ export function App() {
   );
 
   const handleComposerSubmit = useCallback(
-    async (mode: ComposerMode, text: string) => {
-      if (!selectedTask || !text.trim()) return;
+    async (mode: ComposerMode, text: string, attachments?: ChatAttachment[]) => {
+      if (!selectedTask || (!text.trim() && !attachments?.length)) return;
       const trimmed = text.trim();
 
-      if (mode === "decision" || mode === "deadEnd") {
+      if ((mode === "decision" || mode === "deadEnd") && trimmed) {
         const patch =
           mode === "decision"
             ? { decisions: [...selectedTask.decisions, trimmed] }
@@ -651,7 +656,7 @@ export function App() {
         return;
       }
 
-      await dispatchPrompt(trimmed);
+      await dispatchPrompt(trimmed, attachments);
     },
     [selectedTask, dispatchPrompt],
   );
@@ -1565,7 +1570,7 @@ export function App() {
                 )}
               </Box>
 
-              {/* Isolated Gemini-inspired composer (zero lag on typing) */}
+              {/* Isolated Gemini-inspired composer (zero lag on typing, supports image paste/drop) */}
               <ChatComposer
                 disabled={!selectedTask}
                 isTaskRunning={isTaskRunning}
@@ -1576,6 +1581,7 @@ export function App() {
                 onSubmit={handleComposerSubmit}
                 onStopRun={handleStopRun}
                 onOpenTerminal={handleOpenTerminalFromComposer}
+                onNotify={setToast}
               />
             </Paper>
           )}

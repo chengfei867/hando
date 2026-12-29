@@ -1,8 +1,20 @@
-import { memo, useState } from "react";
-import { Box, Button, IconButton, InputBase, Paper, Stack, Tooltip } from "@mui/material";
+import { memo, useCallback, useRef, useState } from "react";
+import {
+  Box,
+  Button,
+  CircularProgress,
+  IconButton,
+  InputBase,
+  Paper,
+  Stack,
+  Tooltip,
+} from "@mui/material";
 import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import StopRoundedIcon from "@mui/icons-material/StopRounded";
 import TerminalRoundedIcon from "@mui/icons-material/TerminalRounded";
+import AddPhotoAlternateOutlinedIcon from "@mui/icons-material/AddPhotoAlternateOutlined";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import type { ChatAttachment } from "@hando/protocol";
 
 export type ComposerMode = "run" | "decision" | "deadEnd";
 
@@ -11,14 +23,29 @@ interface ChatComposerProps {
   isTaskRunning: boolean;
   harnessLabel: string;
   isZh: boolean;
-  onSubmit: (mode: ComposerMode, text: string) => void | Promise<void>;
+  onSubmit: (
+    mode: ComposerMode,
+    text: string,
+    attachments?: ChatAttachment[],
+  ) => void | Promise<void>;
   onStopRun: () => void | Promise<void>;
   onOpenTerminal: () => void;
+  onNotify?: (message: string) => void;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Failed to read image file"));
+    reader.readAsDataURL(file);
+  });
 }
 
 /**
  * Isolated composer component so typing keystrokes ONLY re-render this small
  * input box and NEVER re-render the chat timeline, Markdown trees, sidebar, or stage.
+ * Supports Cmd+V clipboard image pasting, drag-and-drop, and file-picker image uploads.
  */
 export const ChatComposer = memo(function ChatComposer({
   disabled,
@@ -28,26 +55,135 @@ export const ChatComposer = memo(function ChatComposer({
   onSubmit,
   onStopRun,
   onOpenTerminal,
+  onNotify,
 }: ChatComposerProps) {
   const [mode, setMode] = useState<ComposerMode>("run");
   const [text, setText] = useState("");
   const [focused, setFocused] = useState(false);
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const canSend = Boolean(text.trim()) && !disabled;
+  const canSend =
+    (Boolean(text.trim()) || (mode === "run" && attachments.length > 0)) &&
+    uploadingCount === 0 &&
+    !disabled;
+
+  const uploadImageFiles = useCallback(
+    async (files: File[]) => {
+      const imageFiles = files.filter((f) => f.type.startsWith("image/"));
+      if (imageFiles.length === 0) return;
+
+      // Auto-switch to run mode so pasting an image while on decision/deadEnd works seamlessly
+      setMode("run");
+      setUploadingCount((c) => c + imageFiles.length);
+
+      for (const file of imageFiles) {
+        try {
+          if (file.size > 15 * 1024 * 1024) {
+            onNotify?.(isZh ? "单张图片不能超过 15MB" : "Image exceeds 15MB limit");
+            continue;
+          }
+          const dataBase64 = await readFileAsDataUrl(file);
+          const res = await fetch("/api/attachments", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              name: file.name || `image-${Date.now()}.png`,
+              mimeType: file.type || "image/png",
+              dataBase64,
+            }),
+          });
+          if (!res.ok) {
+            const err = (await res.json().catch(() => ({}))) as { error?: string };
+            onNotify?.(err.error || (isZh ? "图片上传失败" : "Image upload failed"));
+            continue;
+          }
+          const data = (await res.json()) as { attachment: ChatAttachment };
+          setAttachments((prev) => [...prev, data.attachment]);
+        } catch {
+          onNotify?.(isZh ? "读取或上传图片失败" : "Failed to upload image");
+        } finally {
+          setUploadingCount((c) => Math.max(0, c - 1));
+        }
+      }
+    },
+    [isZh, onNotify],
+  );
+
+  function handlePaste(e: React.ClipboardEvent) {
+    const dt = e.clipboardData;
+    if (!dt) return;
+
+    const pastedImages: File[] = [];
+    if (dt.items) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) pastedImages.push(f);
+        }
+      }
+    }
+    if (pastedImages.length === 0 && dt.files) {
+      for (const f of Array.from(dt.files)) {
+        if (f.type.startsWith("image/")) pastedImages.push(f);
+      }
+    }
+
+    if (pastedImages.length > 0) {
+      const hasPlainText = Boolean(dt.getData("text/plain")?.trim());
+      if (!hasPlainText) {
+        e.preventDefault();
+      }
+      void uploadImageFiles(pastedImages);
+    }
+  }
+
+  function handleDrop(e: React.DragEvent) {
+    e.preventDefault();
+    setIsDragOver(false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length > 0) {
+      void uploadImageFiles(files);
+    }
+  }
 
   function submitCurrent(e?: React.FormEvent) {
     e?.preventDefault();
+    if (!canSend) return;
     const trimmed = text.trim();
-    if (!trimmed || disabled) return;
+    const outgoingAttachments = mode === "run" && attachments.length > 0 ? attachments : undefined;
     setText("");
-    void onSubmit(mode, trimmed);
+    if (outgoingAttachments) setAttachments([]);
+    void onSubmit(mode, trimmed, outgoingAttachments);
   }
 
   return (
     <Box sx={{ px: { xs: 2, md: 4 }, pb: 2.5, pt: 1 }}>
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        multiple
+        hidden
+        onChange={(e) => {
+          const files = Array.from(e.target.files ?? []);
+          if (files.length > 0) void uploadImageFiles(files);
+          e.target.value = "";
+        }}
+      />
+
       <Paper
         component="form"
         onSubmit={submitCurrent}
+        onPaste={handlePaste}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!isDragOver) setIsDragOver(true);
+        }}
+        onDragLeave={() => setIsDragOver(false)}
+        onDrop={handleDrop}
         elevation={0}
         sx={{
           maxWidth: 800,
@@ -55,9 +191,16 @@ export const ChatComposer = memo(function ChatComposer({
           borderRadius: "18px",
           p: 1.25,
           pl: 2,
-          bgcolor: (t) => (t.palette.mode === "dark" ? "#20232A" : "#F8FAFD"),
-          border: "1px solid",
-          borderColor: focused ? "primary.main" : "divider",
+          bgcolor: (t) =>
+            isDragOver
+              ? t.palette.mode === "dark"
+                ? "rgba(138,180,248,0.12)"
+                : "#EDF4FF"
+              : t.palette.mode === "dark"
+                ? "#20232A"
+                : "#F8FAFD",
+          border: isDragOver ? "1.5px dashed" : "1px solid",
+          borderColor: isDragOver || focused ? "primary.main" : "divider",
           boxShadow: focused
             ? (t) =>
                 t.palette.mode === "dark"
@@ -67,9 +210,79 @@ export const ChatComposer = memo(function ChatComposer({
                 t.palette.mode === "dark"
                   ? "0 4px 16px rgba(0,0,0,0.22)"
                   : "0 2px 12px rgba(15,23,42,0.04)",
-          transition: "border-color 180ms ease, box-shadow 180ms ease",
+          transition: "border-color 180ms ease, box-shadow 180ms ease, background-color 160ms ease",
         }}
       >
+        {(attachments.length > 0 || uploadingCount > 0) && (
+          <Stack
+            direction="row"
+            spacing={1}
+            flexWrap="wrap"
+            useFlexGap
+            sx={{ pb: 1, pt: 0.25 }}
+          >
+            {attachments.map((att) => (
+              <Box
+                key={att.id}
+                sx={{
+                  position: "relative",
+                  width: 62,
+                  height: 62,
+                  borderRadius: "10px",
+                  overflow: "hidden",
+                  border: "1px solid",
+                  borderColor: "divider",
+                  bgcolor: "background.paper",
+                  flexShrink: 0,
+                  "& .att-rm": { opacity: 0.85 },
+                  "&:hover .att-rm": { opacity: 1 },
+                }}
+              >
+                <Box
+                  component="img"
+                  src={att.url}
+                  alt={att.name}
+                  sx={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                />
+                <IconButton
+                  className="att-rm"
+                  size="small"
+                  onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                  sx={{
+                    position: "absolute",
+                    top: 3,
+                    right: 3,
+                    width: 18,
+                    height: 18,
+                    p: 0,
+                    bgcolor: "rgba(15,23,42,0.72)",
+                    color: "#fff",
+                    "&:hover": { bgcolor: "rgba(15,23,42,0.92)" },
+                  }}
+                >
+                  <CloseRoundedIcon sx={{ fontSize: 12 }} />
+                </IconButton>
+              </Box>
+            ))}
+            {uploadingCount > 0 && (
+              <Box
+                sx={{
+                  width: 62,
+                  height: 62,
+                  borderRadius: "10px",
+                  border: "1px dashed",
+                  borderColor: "divider",
+                  display: "grid",
+                  placeItems: "center",
+                  bgcolor: "action.hover",
+                }}
+              >
+                <CircularProgress size={18} />
+              </Box>
+            )}
+          </Stack>
+        )}
+
         <InputBase
           fullWidth
           multiline
@@ -94,8 +307,8 @@ export const ChatComposer = memo(function ChatComposer({
                   ? "记录一条已排除的踩坑路线，避免下一棒重复试错…"
                   : "Record a dead end to avoid…"
                 : isZh
-                  ? `给 ${harnessLabel} 发指令（Enter 发送，Shift+Enter 换行）…`
-                  : `Message ${harnessLabel}…`
+                  ? `给 ${harnessLabel} 发指令（支持粘贴/拖拽图片，Enter 发送，Shift+Enter 换行）…`
+                  : `Message ${harnessLabel} (paste or drop images, Enter to send)…`
           }
           sx={{ fontSize: 14, py: 0.75 }}
         />
@@ -110,6 +323,19 @@ export const ChatComposer = memo(function ChatComposer({
           sx={{ mt: 0.75 }}
         >
           <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" useFlexGap>
+            <Tooltip title={isZh ? "上传图片（也可直接 Cmd+V 粘贴截图或拖拽）" : "Attach image (or paste / drop)"}>
+              <IconButton
+                size="small"
+                onClick={() => fileInputRef.current?.click()}
+                sx={{
+                  color: attachments.length > 0 ? "primary.main" : "text.secondary",
+                  "&:hover": { color: "primary.main", bgcolor: "action.hover" },
+                }}
+              >
+                <AddPhotoAlternateOutlinedIcon sx={{ fontSize: 18 }} />
+              </IconButton>
+            </Tooltip>
+
             {(
               [
                 { id: "run", label: isZh ? "执行指令" : "Run" },

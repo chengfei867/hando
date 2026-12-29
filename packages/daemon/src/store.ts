@@ -1,13 +1,31 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
+  ChatAttachment,
   ForkCompareGroup,
   HarnessId,
   HarnessModelConfig,
   TaskWorkspace,
   UnifiedEvent,
 } from "@hando/protocol";
+
+const IMAGE_MIME_TO_EXT: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+};
+
+const EXT_TO_IMAGE_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
 
 export interface PersistedState {
   version: 1;
@@ -21,6 +39,7 @@ export class StateStore {
   readonly dataDir: string;
   readonly stateFile: string;
   readonly handoffsDir: string;
+  readonly attachmentsDir: string;
   readonly worktreesDir: string;
   readonly browserProfileDir: string;
   readonly mcpConfigFile: string;
@@ -32,12 +51,14 @@ export class StateStore {
     this.dataDir = customDataDir ?? join(workspaceRoot, ".hando");
     this.stateFile = join(this.dataDir, "state.json");
     this.handoffsDir = join(this.dataDir, "handoffs");
+    this.attachmentsDir = join(this.dataDir, "attachments");
     this.worktreesDir = join(this.dataDir, "worktrees");
     this.browserProfileDir = join(this.dataDir, "browser-profile");
     this.mcpConfigFile = join(this.dataDir, "browser-mcp.json");
 
     mkdirSync(this.dataDir, { recursive: true });
     mkdirSync(this.handoffsDir, { recursive: true });
+    mkdirSync(this.attachmentsDir, { recursive: true });
 
     this.state = this.load(workspaceRoot);
   }
@@ -185,8 +206,23 @@ export class StateStore {
 
     // Preserve Hando-native events (e.g. handoff_created, system_notice, or messages created inside Hando)
     // while replacing disk-imported turns (evt_sync_* and legacy evt_imp_*).
+    const nativeAttachmentsByContent = new Map<string, ChatAttachment[]>();
+    for (const evt of prevEvents) {
+      if (evt.type === "user_message" && evt.attachments?.length) {
+        nativeAttachmentsByContent.set(evt.content.trim(), evt.attachments);
+      }
+    }
+
+    const normalizedSyncedEvents = syncedEvents.map((evt) => {
+      if (evt.type === "user_message" && !evt.attachments?.length) {
+        const matched = nativeAttachmentsByContent.get(evt.content.trim());
+        if (matched) return { ...evt, attachments: matched };
+      }
+      return evt;
+    });
+
     const syncedContentKeys = new Set<string>();
-    for (const evt of syncedEvents) {
+    for (const evt of normalizedSyncedEvents) {
       if (evt.type === "user_message" || evt.type === "assistant_message") {
         syncedContentKeys.add(`${evt.type}::${evt.content.trim()}`);
       }
@@ -206,9 +242,9 @@ export class StateStore {
 
     let merged: UnifiedEvent[];
     if (preservedNative.length === 0) {
-      merged = syncedEvents;
+      merged = normalizedSyncedEvents;
     } else {
-      merged = [...syncedEvents, ...preservedNative]
+      merged = [...normalizedSyncedEvents, ...preservedNative]
         .map((evt, idx) => ({
           evt,
           idx,
@@ -261,6 +297,50 @@ export class StateStore {
     const filePath = join(this.handoffsDir, `${packetId}.md`);
     writeFileSync(filePath, markdown, "utf-8");
     return filePath;
+  }
+
+  saveImageAttachment(input: {
+    name?: string;
+    mimeType: string;
+    dataBase64: string;
+  }): ChatAttachment {
+    const normalizedMime = input.mimeType.toLowerCase().trim();
+    const ext = IMAGE_MIME_TO_EXT[normalizedMime];
+    if (!ext) {
+      throw new Error(`Unsupported image type: ${input.mimeType}`);
+    }
+    const cleanBase64 = input.dataBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, "");
+    const buffer = Buffer.from(cleanBase64, "base64");
+    if (buffer.length === 0) {
+      throw new Error("Empty image payload");
+    }
+    if (buffer.length > 15 * 1024 * 1024) {
+      throw new Error("Image exceeds 15MB limit");
+    }
+
+    mkdirSync(this.attachmentsDir, { recursive: true });
+    const id = `img_${randomUUID().slice(0, 12)}`;
+    const filename = `${id}${ext}`;
+    const filePath = join(this.attachmentsDir, filename);
+    writeFileSync(filePath, buffer);
+
+    return {
+      id,
+      kind: "image",
+      name: input.name?.trim() || `screenshot${ext}`,
+      mimeType: normalizedMime === "image/jpg" ? "image/jpeg" : normalizedMime,
+      filePath,
+      url: `/api/attachments/${filename}`,
+      size: buffer.length,
+    };
+  }
+
+  getAttachmentFile(filename: string): { filePath: string; mimeType: string } | null {
+    if (!/^[a-zA-Z0-9._-]+$/.test(filename)) return null;
+    const filePath = join(this.attachmentsDir, filename);
+    if (!existsSync(filePath)) return null;
+    const mimeType = EXT_TO_IMAGE_MIME[extname(filename).toLowerCase()] ?? "application/octet-stream";
+    return { filePath, mimeType };
   }
 
   writeBrowserMcpConfig(daemonUrl: string): string {
@@ -337,6 +417,13 @@ function areEventListsEqual(a: UnifiedEvent[], b: UnifiedEvent[]): boolean {
       if (ea.message !== eb.message) return false;
     } else if (ea.type === "handoff_created" && eb.type === "handoff_created") {
       if (ea.packetId !== eb.packetId) return false;
+    } else if (ea.type === "plan_steps" && eb.type === "plan_steps") {
+      if (ea.steps.length !== eb.steps.length) return false;
+      for (let j = 0; j < ea.steps.length; j++) {
+        if (ea.steps[j].title !== eb.steps[j].title || ea.steps[j].status !== eb.steps[j].status) {
+          return false;
+        }
+      }
     }
   }
   return true;

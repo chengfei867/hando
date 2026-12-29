@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -6,6 +6,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createDefaultHarnessRegistry, type HarnessRegistry } from "@hando/adapters";
 import type {
   BrowserTakeoverMode,
+  ChatAttachment,
   ForkCompareGroup,
   HandoffTransferMode,
   HarnessDetectionResult,
@@ -329,16 +330,20 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         if (req.method === "POST" && subAction === "run") {
           const body = await readJsonBody<{
             prompt?: string;
+            attachments?: ChatAttachment[];
             harnessId?: HarnessId;
             model?: string;
           }>(req);
-          if (!body.prompt?.trim()) {
-            sendJson(res, 400, { error: "prompt is required" });
+          const attachments = Array.isArray(body.attachments) ? body.attachments : [];
+          const trimmedPrompt = body.prompt?.trim() ?? "";
+          if (!trimmedPrompt && attachments.length === 0) {
+            sendJson(res, 400, { error: "prompt or attachments is required" });
             return;
           }
           const result = await runner.runPrompt({
             task,
-            prompt: body.prompt.trim(),
+            prompt: trimmedPrompt,
+            attachments,
             harnessId: body.harnessId ?? task.activeHarnessId,
             model: body.model,
             mcpConfigPath,
@@ -358,6 +363,43 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           sendJson(res, 200, result);
           return;
         }
+      }
+
+      if (req.method === "POST" && pathname === "/api/attachments") {
+        const body = await readJsonBody<{
+          name?: string;
+          mimeType?: string;
+          dataBase64?: string;
+        }>(req);
+        if (!body.mimeType || !body.dataBase64) {
+          sendJson(res, 400, { error: "mimeType and dataBase64 are required" });
+          return;
+        }
+        const attachment = store.saveImageAttachment({
+          name: body.name,
+          mimeType: body.mimeType,
+          dataBase64: body.dataBase64,
+        });
+        sendJson(res, 201, { attachment });
+        return;
+      }
+
+      const attachmentMatch = pathname.match(/^\/api\/attachments\/([^/]+)$/);
+      if (req.method === "GET" && attachmentMatch) {
+        const filename = decodeURIComponent(attachmentMatch[1]);
+        const found = store.getAttachmentFile(filename);
+        if (!found) {
+          sendJson(res, 404, { error: "Attachment not found" });
+          return;
+        }
+        const bytes = readFileSync(found.filePath);
+        res.writeHead(200, {
+          "content-type": found.mimeType,
+          "content-length": String(bytes.length),
+          "cache-control": "public, max-age=86400",
+        });
+        res.end(bytes);
+        return;
       }
 
       if (req.method === "POST" && pathname === "/api/events") {
