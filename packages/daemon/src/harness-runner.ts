@@ -435,6 +435,7 @@ export class HarnessRunner {
     let usedPartialThinkingDeltas = false;
     let stdoutRemainder = "";
     let stderrBuffer = "";
+    let emittedStreamError = false;
 
     const agyBaselineStepIndex =
       harnessId === "agy" && existingSessionId ? getAgyMaxStepIndex(existingSessionId) : -1;
@@ -474,7 +475,14 @@ export class HarnessRunner {
     ensureAssistantMessage(true);
 
     const pollAgyThinking = () => {
-      if (harnessId !== "agy" || !this.activeRuns.has(task.id)) return;
+      if (
+        harnessId !== "agy" ||
+        !this.activeRuns.has(task.id) ||
+        run.cancelled ||
+        run.interruptedForSteer
+      ) {
+        return;
+      }
       const cid = task.harnessSessions?.agy ?? existingSessionId ?? "";
       if (!cid) return;
       const newThinkings = readNewAgyThinkingsFromDisk(
@@ -602,6 +610,10 @@ export class HarnessRunner {
               if (assistantEventId) ensureAssistantMessage(true);
             }
           },
+          isAborting: () => run.cancelled || run.interruptedForSteer,
+          onStreamError: () => {
+            emittedStreamError = true;
+          },
         });
       } else {
         appendText(`${assistantContent ? "\n" : ""}${line}`);
@@ -609,6 +621,7 @@ export class HarnessRunner {
     };
 
     proc.stdout?.on("data", (buf: Buffer) => {
+      if (run.cancelled || run.interruptedForSteer) return;
       const text = buf.toString("utf-8");
       if (plan.transport === "stream-json") {
         stdoutRemainder += text;
@@ -616,7 +629,7 @@ export class HarnessRunner {
         while (nl !== -1) {
           const line = stdoutRemainder.slice(0, nl).trim();
           stdoutRemainder = stdoutRemainder.slice(nl + 1);
-          if (line) handleJsonLine(line);
+          if (line && !run.cancelled && !run.interruptedForSteer) handleJsonLine(line);
           nl = stdoutRemainder.indexOf("\n");
         }
       } else {
@@ -634,10 +647,17 @@ export class HarnessRunner {
         agyThinkingTimer = undefined;
       }
       if (!this.activeRuns.has(task.id)) return;
-      pollAgyThinking();
+      if (!run.cancelled && !run.interruptedForSteer) {
+        pollAgyThinking();
+      }
       this.activeRuns.delete(task.id);
 
-      if (stdoutRemainder.trim() && plan.transport === "stream-json") {
+      if (
+        !run.cancelled &&
+        !run.interruptedForSteer &&
+        stdoutRemainder.trim() &&
+        plan.transport === "stream-json"
+      ) {
         handleJsonLine(stdoutRemainder.trim());
       }
 
@@ -670,16 +690,18 @@ export class HarnessRunner {
         });
       } else if (errMessage || (exitCode !== null && exitCode !== 0)) {
         task.status = "failed";
-        const errDetail = errMessage || stderrBuffer.trim().slice(-600) || `退出码 ${exitCode}`;
-        this.emitEvent(task.id, {
-          id: `evt_${randomUUID().slice(0, 8)}`,
-          taskId: task.id,
-          harnessId,
-          timestamp: new Date().toISOString(),
-          type: "system_notice",
-          level: "error",
-          message: `${adapter.descriptor.displayName} 执行结束（异常）：${errDetail}`,
-        });
+        if (!emittedStreamError) {
+          const errDetail = errMessage || stderrBuffer.trim().slice(-600) || `退出码 ${exitCode}`;
+          this.emitEvent(task.id, {
+            id: `evt_${randomUUID().slice(0, 8)}`,
+            taskId: task.id,
+            harnessId,
+            timestamp: new Date().toISOString(),
+            type: "system_notice",
+            level: "error",
+            message: `${adapter.descriptor.displayName} 执行结束（异常）：${errDetail}`,
+          });
+        }
       } else {
         task.status = "completed";
       }
@@ -951,6 +973,8 @@ export class HarnessRunner {
       markPartialText: () => void;
       hasPartialText: () => boolean;
       stopThinking: () => void;
+      isAborting: () => boolean;
+      onStreamError: () => void;
     },
   ): void {
     const event = obj.event;
@@ -1072,7 +1096,13 @@ export class HarnessRunner {
       if (typeof res.response === "string" && res.response.trim() && !hooks.hasPartialText()) {
         hooks.appendText(res.response.trim(), true);
       }
-      if (res.status === "ERROR" && typeof res.error === "string" && res.error.trim()) {
+      if (
+        res.status === "ERROR" &&
+        typeof res.error === "string" &&
+        res.error.trim() &&
+        !hooks.isAborting()
+      ) {
+        hooks.onStreamError();
         this.emitEvent(task.id, {
           id: `evt_${randomUUID().slice(0, 8)}`,
           taskId: task.id,
