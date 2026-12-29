@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Avatar,
   Box,
@@ -73,20 +73,32 @@ export function HandoffDialog({
   const [previewMarkdown, setPreviewMarkdown] = useState("");
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const initializedForRef = useRef<string>("");
 
+  const taskId = task?.id ?? "";
+  const sourceHarnessId = task?.activeHarnessId;
+
+  // Initialize form defaults ONLY when the dialog opens (or switches to a different task),
+  // NEVER reset targetHarness/handoffMode/handoffNote when `task` updates in the background!
   useEffect(() => {
-    if (!open || !task) return;
+    if (!open || !taskId || !sourceHarnessId) {
+      initializedForRef.current = "";
+      return;
+    }
+    if (initializedForRef.current === taskId) return;
+    initializedForRef.current = taskId;
+
     const alt =
-      harnesses.find((h) => h.id !== task.activeHarnessId && h.installed)?.id ??
-      (task.activeHarnessId === "codex" ? "claude-code" : "codex");
+      harnesses.find((h) => h.id !== sourceHarnessId && h.installed)?.id ??
+      (sourceHarnessId === "codex" ? "claude-code" : "codex");
     setTargetHarness(alt);
     setHandoffMode("fork");
     setUseWorktree(false);
     setHandoffNote("");
-  }, [open, task, harnesses]);
+  }, [open, taskId, sourceHarnessId, harnesses]);
 
   useEffect(() => {
-    if (!open || !task) return;
+    if (!open || !taskId || !sourceHarnessId) return;
     let active = true;
     const timer = window.setTimeout(async () => {
       setLoadingPreview(true);
@@ -95,8 +107,8 @@ export function HandoffDialog({
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            taskId: task.id,
-            fromHarnessId: task.activeHarnessId,
+            taskId,
+            fromHarnessId: sourceHarnessId,
             toHarnessId: targetHarness,
             handoffMode,
             handoffNote: handoffNote.trim() || undefined,
@@ -117,7 +129,7 @@ export function HandoffDialog({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [open, task, targetHarness, handoffMode, handoffNote, locale]);
+  }, [open, taskId, sourceHarnessId, targetHarness, handoffMode, handoffNote, locale]);
 
   async function commitHandoff(autoRun: boolean) {
     if (!task) return;
@@ -166,7 +178,7 @@ export function HandoffDialog({
   return (
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="md">
       <DialogTitle sx={{ fontWeight: 600 }}>
-        {isZh ? "跨 Agent 交接（handoff/v0.1）" : "Cross-Agent Handoff (handoff/v0.1)"}
+        {isZh ? "跨 Agent 交接" : "Cross-Agent Handoff"}
       </DialogTitle>
       <DialogContent>
         <Stack spacing={2.25} sx={{ mt: 1 }}>
@@ -384,12 +396,24 @@ export function HandoffDialog({
                 <Typography variant="subtitle2">
                   {isZh ? "自动打包的交接上下文（可直接微调）" : "Editable Handoff Packet"}
                 </Typography>
-                {loadingPreview && <CircularProgress size={14} />}
                 <Chip
                   size="small"
                   variant="outlined"
                   label={isZh ? "含实时 Git 快照与共享浏览器句柄" : "Live Git + Browser"}
                 />
+                <Box
+                  sx={{
+                    width: 16,
+                    height: 16,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: loadingPreview ? 1 : 0,
+                    transition: "opacity 150ms ease",
+                  }}
+                >
+                  {loadingPreview && <CircularProgress size={13} />}
+                </Box>
               </Stack>
               <Button
                 size="small"
