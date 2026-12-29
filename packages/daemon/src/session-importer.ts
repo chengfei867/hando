@@ -1,17 +1,90 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type {
   DiscoveredExternalSession,
   HarnessId,
+  ImportedSessionOrigin,
   TaskWorkspace,
   UnifiedEvent,
 } from "@hando/protocol";
 
+export const MAX_SYNCED_EVENTS = 160;
+const MAX_TRANSCRIPT_BYTES = 35 * 1024 * 1024;
+
 export interface ParsedExternalSession {
   meta: DiscoveredExternalSession;
   events: UnifiedEvent[];
+}
+
+function unquoteJsonishString(val: unknown): string {
+  if (typeof val !== "string") {
+    try {
+      return JSON.stringify(val);
+    } catch {
+      return String(val);
+    }
+  }
+  const trimmed = val.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // keep raw
+    }
+  }
+  return trimmed;
+}
+
+function summarizeToolArgs(raw: unknown): string {
+  if (raw == null) return "";
+  if (typeof raw === "string") {
+    const clean = unquoteJsonishString(raw).replace(/\s+/g, " ").trim();
+    return clean.length > 220 ? `${clean.slice(0, 220)}…` : clean;
+  }
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const preferredKeys = [
+      "toolSummary",
+      "CommandLine",
+      "command",
+      "Path",
+      "path",
+      "file_path",
+      "Query",
+      "query",
+      "url",
+      "Description",
+    ];
+    const parts: string[] = [];
+    for (const key of preferredKeys) {
+      if (obj[key] !== undefined && obj[key] !== null) {
+        const val = unquoteJsonishString(obj[key]).replace(/\s+/g, " ").trim();
+        if (val) {
+          parts.push(`${key}: ${val.length > 140 ? `${val.slice(0, 140)}…` : val}`);
+        }
+      }
+      if (parts.length >= 2) break;
+    }
+    if (parts.length > 0) return parts.join(" · ");
+    try {
+      const json = JSON.stringify(obj);
+      return json.length > 220 ? `${json.slice(0, 220)}…` : json;
+    } catch {
+      return "";
+    }
+  }
+  return String(raw).slice(0, 220);
+}
+
+function appendThinking(prev: string, next: string): string {
+  const clean = next.trim();
+  if (!clean) return prev;
+  const combined = prev ? `${prev}\n\n${clean}` : clean;
+  // Keep tail within reasonable size if many tool steps accumulated
+  return combined.length > 8000 ? `…\n${combined.slice(-8000)}` : combined;
 }
 
 function stripPromptXmlWrappers(raw: string): string {
@@ -93,7 +166,7 @@ function parseCodexSessionFile(
   let raw: string;
   try {
     const st = statSync(filePath);
-    if (st.size > 35 * 1024 * 1024) return null; // skip extreme binary/raw dumps
+    if (st.size > MAX_TRANSCRIPT_BYTES) return null; // skip extreme binary/raw dumps
     raw = readFileSync(filePath, "utf-8");
   } catch {
     return null;
@@ -109,9 +182,12 @@ function parseCodexSessionFile(
   let firstResponseUserText = "";
   let eventMsgCount = 0;
   let responseMsgCount = 0;
+  let eventSeq = 0;
+  let responseSeq = 0;
   const eventMsgList: UnifiedEvent[] = [];
   const responseMsgList: UnifiedEvent[] = [];
-  let pendingReasoning = "";
+  let pendingEventReasoning = "";
+  let pendingResponseReasoning = "";
 
   try {
     updatedAt = statSync(filePath).mtime.toISOString();
@@ -156,9 +232,10 @@ function parseCodexSessionFile(
         const text = payload.message.trim();
         if (!firstEventUserText) firstEventUserText = text;
         eventMsgCount++;
+        pendingEventReasoning = "";
         if (includeEvents) {
           eventMsgList.push({
-            id: `evt_imp_${randomUUID().slice(0, 8)}`,
+            id: `evt_sync_codex_e_${eventSeq++}`,
             taskId: "",
             harnessId: "codex",
             timestamp: ts,
@@ -167,9 +244,7 @@ function parseCodexSessionFile(
           });
         }
       } else if (pt === "agent_reasoning" && typeof payload.text === "string" && payload.text.trim()) {
-        pendingReasoning = pendingReasoning
-          ? `${pendingReasoning}\n${payload.text.trim()}`
-          : payload.text.trim();
+        pendingEventReasoning = appendThinking(pendingEventReasoning, payload.text);
       } else if (
         pt === "agent_message" &&
         typeof payload.message === "string" &&
@@ -179,18 +254,18 @@ function parseCodexSessionFile(
         eventMsgCount++;
         if (includeEvents) {
           eventMsgList.push({
-            id: `evt_imp_${randomUUID().slice(0, 8)}`,
+            id: `evt_sync_codex_e_${eventSeq++}`,
             taskId: "",
             harnessId: "codex",
             timestamp: ts,
             type: "assistant_message",
             content: text,
-            thinking: pendingReasoning || undefined,
+            thinking: pendingEventReasoning || undefined,
             model,
             streaming: false,
           });
         }
-        pendingReasoning = "";
+        pendingEventReasoning = "";
       }
       continue;
     }
@@ -204,7 +279,7 @@ function parseCodexSessionFile(
               .join("\n")
           : "";
         if (summary) {
-          pendingReasoning = pendingReasoning ? `${pendingReasoning}\n${summary}` : summary;
+          pendingResponseReasoning = appendThinking(pendingResponseReasoning, summary);
         }
       } else if (payload.type === "message") {
         const role = payload.role;
@@ -213,9 +288,10 @@ function parseCodexSessionFile(
         if (role === "user" && !isBoilerplateUserPrompt(text)) {
           if (!firstResponseUserText) firstResponseUserText = text;
           responseMsgCount++;
+          pendingResponseReasoning = "";
           if (includeEvents) {
             responseMsgList.push({
-              id: `evt_imp_${randomUUID().slice(0, 8)}`,
+              id: `evt_sync_codex_r_${responseSeq++}`,
               taskId: "",
               harnessId: "codex",
               timestamp: ts,
@@ -227,18 +303,18 @@ function parseCodexSessionFile(
           responseMsgCount++;
           if (includeEvents) {
             responseMsgList.push({
-              id: `evt_imp_${randomUUID().slice(0, 8)}`,
+              id: `evt_sync_codex_r_${responseSeq++}`,
               taskId: "",
               harnessId: "codex",
               timestamp: ts,
               type: "assistant_message",
               content: text,
-              thinking: pendingReasoning || undefined,
+              thinking: pendingResponseReasoning || undefined,
               model,
               streaming: false,
             });
           }
-          pendingReasoning = "";
+          pendingResponseReasoning = "";
         }
       }
     }
@@ -277,7 +353,7 @@ function parseClaudeSessionFile(
   let raw: string;
   try {
     const st = statSync(filePath);
-    if (st.size > 15 * 1024 * 1024) return null;
+    if (st.size > MAX_TRANSCRIPT_BYTES) return null;
     raw = readFileSync(filePath, "utf-8");
   } catch {
     return null;
@@ -291,6 +367,8 @@ function parseClaudeSessionFile(
   let updatedAt = new Date().toISOString();
   let firstUserText = "";
   let messageCount = 0;
+  let seq = 0;
+  let pendingThinking = "";
   const events: UnifiedEvent[] = [];
 
   try {
@@ -332,9 +410,10 @@ function parseClaudeSessionFile(
       if (text && !text.startsWith("<command-name>") && !text.startsWith("<local-command-")) {
         if (!firstUserText) firstUserText = text;
         messageCount++;
+        pendingThinking = "";
         if (includeEvents) {
           events.push({
-            id: `evt_imp_${randomUUID().slice(0, 8)}`,
+            id: `evt_sync_claude_${seq++}`,
             taskId: "",
             harnessId: "claude-code",
             timestamp: ts,
@@ -345,34 +424,79 @@ function parseClaudeSessionFile(
       }
     } else if (type === "assistant" && obj.message && typeof obj.message === "object") {
       const msg = obj.message as { model?: unknown; content?: unknown };
-      if (typeof msg.model === "string" && msg.model.trim()) model = msg.model.trim();
+      if (
+        typeof msg.model === "string" &&
+        msg.model.trim() &&
+        !msg.model.includes("<synthetic>")
+      ) {
+        model = msg.model.trim();
+      }
       if (Array.isArray(msg.content)) {
         let thinking = "";
         let text = "";
+        const toolUses: Array<{ name: string; input: unknown }> = [];
         for (const block of msg.content) {
           if (!block || typeof block !== "object") continue;
           const b = block as Record<string, unknown>;
           if (b.type === "thinking" && typeof b.thinking === "string") {
-            thinking = thinking ? `${thinking}\n${b.thinking}` : b.thinking;
+            thinking = appendThinking(thinking, b.thinking);
           } else if (b.type === "text" && typeof b.text === "string") {
             text = text ? `${text}\n${b.text}` : b.text;
+          } else if (b.type === "tool_use") {
+            toolUses.push({
+              name: typeof b.name === "string" && b.name.trim() ? b.name.trim() : "Tool",
+              input: b.input,
+            });
           }
         }
-        if (text.trim() || thinking.trim()) {
+        if (thinking) {
+          pendingThinking = appendThinking(pendingThinking, thinking);
+        }
+        if (toolUses.length > 0 && includeEvents) {
+          for (const tu of toolUses) {
+            events.push({
+              id: `evt_sync_claude_${seq++}`,
+              taskId: "",
+              harnessId: "claude-code",
+              timestamp: ts,
+              type: "tool_call",
+              toolName: tu.name,
+              inputSummary: summarizeToolArgs(tu.input),
+            });
+          }
+        }
+        if (text.trim()) {
           messageCount++;
           if (includeEvents) {
             events.push({
-              id: `evt_imp_${randomUUID().slice(0, 8)}`,
+              id: `evt_sync_claude_${seq++}`,
               taskId: "",
               harnessId: "claude-code",
               timestamp: ts,
               type: "assistant_message",
               content: text.trim(),
-              thinking: thinking.trim() || undefined,
+              thinking: pendingThinking || undefined,
               model,
               streaming: false,
             });
           }
+          pendingThinking = "";
+        } else if (thinking.trim() && toolUses.length === 0) {
+          messageCount++;
+          if (includeEvents) {
+            events.push({
+              id: `evt_sync_claude_${seq++}`,
+              taskId: "",
+              harnessId: "claude-code",
+              timestamp: ts,
+              type: "assistant_message",
+              content: "",
+              thinking: pendingThinking || undefined,
+              model,
+              streaming: false,
+            });
+          }
+          pendingThinking = "";
         }
       }
     }
@@ -408,31 +532,32 @@ function inferWorkspaceFromText(text: string): string | undefined {
   return undefined;
 }
 
-function parseAgyBrainDir(
-  convDir: string,
+function parseAgyTranscriptFile(
+  transcriptPath: string,
+  externalId: string,
   importedKeys: Set<string>,
   includeEvents: boolean,
 ): ParsedExternalSession | null {
-  const transcriptPath = join(convDir, ".system_generated", "logs", "transcript.jsonl");
   if (!existsSync(transcriptPath)) return null;
 
   let raw: string;
   let updatedAt = new Date().toISOString();
   try {
     const st = statSync(transcriptPath);
-    if (st.size > 15 * 1024 * 1024) return null;
+    if (st.size > MAX_TRANSCRIPT_BYTES) return null;
     updatedAt = st.mtime.toISOString();
     raw = readFileSync(transcriptPath, "utf-8");
   } catch {
     return null;
   }
 
-  const externalId = basename(convDir);
   const lines = raw.split(/\r?\n/);
   let repoPath: string | undefined;
   let model: string | undefined;
   let firstUserText = "";
   let messageCount = 0;
+  let seq = 0;
+  let pendingThinking = "";
   const events: UnifiedEvent[] = [];
 
   for (const line of lines) {
@@ -458,9 +583,10 @@ function parseAgyBrainDir(
       if (text) {
         if (!firstUserText) firstUserText = text;
         messageCount++;
+        pendingThinking = "";
         if (includeEvents) {
           events.push({
-            id: `evt_imp_${randomUUID().slice(0, 8)}`,
+            id: `evt_sync_agy_${seq++}`,
             taskId: "",
             harnessId: "agy",
             timestamp: ts,
@@ -478,22 +604,66 @@ function parseAgyBrainDir(
           : typeof obj.content === "string"
             ? obj.content.trim()
             : "";
+      const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
 
-      if (responseText || thinking) {
+      if (thinking) {
+        pendingThinking = appendThinking(pendingThinking, thinking);
+      }
+
+      if (toolCalls.length > 0 && includeEvents) {
+        for (const rawTc of toolCalls) {
+          if (!rawTc || typeof rawTc !== "object") continue;
+          const tc = rawTc as Record<string, unknown>;
+          const toolName =
+            typeof tc.name === "string" && tc.name.trim()
+              ? tc.name.trim()
+              : typeof tc.tool === "string" && tc.tool.trim()
+                ? tc.tool.trim()
+                : "Tool";
+          events.push({
+            id: `evt_sync_agy_${seq++}`,
+            taskId: "",
+            harnessId: "agy",
+            timestamp: ts,
+            type: "tool_call",
+            toolName,
+            inputSummary: summarizeToolArgs(tc.args ?? tc.arguments ?? tc.input),
+          });
+        }
+      }
+
+      if (responseText) {
         messageCount++;
         if (includeEvents) {
           events.push({
-            id: `evt_imp_${randomUUID().slice(0, 8)}`,
+            id: `evt_sync_agy_${seq++}`,
             taskId: "",
             harnessId: "agy",
             timestamp: ts,
             type: "assistant_message",
-            content: responseText || "（本轮为工具调用规划步骤）",
-            thinking: thinking || undefined,
+            content: responseText,
+            thinking: pendingThinking || undefined,
             model,
             streaming: false,
           });
         }
+        pendingThinking = "";
+      } else if (thinking && toolCalls.length === 0) {
+        messageCount++;
+        if (includeEvents) {
+          events.push({
+            id: `evt_sync_agy_${seq++}`,
+            taskId: "",
+            harnessId: "agy",
+            timestamp: ts,
+            type: "assistant_message",
+            content: "",
+            thinking: pendingThinking || undefined,
+            model,
+            streaming: false,
+          });
+        }
+        pendingThinking = "";
       }
     }
   }
@@ -513,6 +683,61 @@ function parseAgyBrainDir(
       alreadyImported: importedKeys.has(`agy:${externalId}`),
     },
     events,
+  };
+}
+
+function parseAgyBrainDir(
+  convDir: string,
+  importedKeys: Set<string>,
+  includeEvents: boolean,
+): ParsedExternalSession | null {
+  const transcriptPath = join(convDir, ".system_generated", "logs", "transcript.jsonl");
+  return parseAgyTranscriptFile(transcriptPath, basename(convDir), importedKeys, includeEvents);
+}
+
+export function reparseExternalSession(
+  origin: ImportedSessionOrigin,
+  taskId: string,
+): {
+  events: UnifiedEvent[];
+  title?: string;
+  branch?: string;
+  model?: string;
+  updatedAt?: string;
+} | null {
+  if (!origin.sourcePath || !existsSync(origin.sourcePath)) {
+    return null;
+  }
+
+  const emptyImported = new Set<string>();
+  let parsed: ParsedExternalSession | null = null;
+
+  if (origin.harnessId === "codex") {
+    parsed = parseCodexSessionFile(origin.sourcePath, emptyImported, true);
+  } else if (origin.harnessId === "claude-code") {
+    parsed = parseClaudeSessionFile(
+      origin.sourcePath,
+      basename(dirname(origin.sourcePath)),
+      emptyImported,
+      true,
+    );
+  } else if (origin.harnessId === "agy") {
+    parsed = parseAgyTranscriptFile(origin.sourcePath, origin.externalId, emptyImported, true);
+  }
+
+  if (!parsed) return null;
+
+  const events: UnifiedEvent[] = parsed.events.slice(-MAX_SYNCED_EVENTS).map((evt) => ({
+    ...evt,
+    taskId,
+  }));
+
+  return {
+    events,
+    title: parsed.meta.title,
+    branch: parsed.meta.branch,
+    model: parsed.meta.model,
+    updatedAt: parsed.meta.updatedAt,
   };
 }
 
@@ -669,8 +894,8 @@ export function materializeImportedTask(parsed: ParsedExternalSession): {
     updatedAt: meta.updatedAt,
   };
 
-  // Cap imported events to last 60 turns for crisp UI performance
-  const events: UnifiedEvent[] = parsed.events.slice(-60).map((evt) => ({
+  // Cap imported events to last MAX_SYNCED_EVENTS turns for crisp UI performance
+  const events: UnifiedEvent[] = parsed.events.slice(-MAX_SYNCED_EVENTS).map((evt) => ({
     ...evt,
     taskId,
   }));

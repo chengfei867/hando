@@ -27,6 +27,7 @@ import {
 import { HarnessRunner } from "./harness-runner.js";
 import { PtyManager } from "./pty-manager.js";
 import { materializeImportedTask, scanExternalSessions } from "./session-importer.js";
+import { SessionWatcher } from "./session-watcher.js";
 import { StateStore } from "./store.js";
 import { createTaskWorktree, removeTaskWorktree } from "./worktree-manager.js";
 
@@ -124,6 +125,10 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
     onExit: (sessionId, exitCode) => broadcast({ type: "pty_exit", sessionId, exitCode }),
   });
 
+  const sessionWatcher = new SessionWatcher(store, {
+    onTaskUpdated: (task) => broadcast({ type: "task_updated", task }),
+  });
+
   const server = createServer(async (req, res) => {
     applyLocalCors(req, res);
 
@@ -144,6 +149,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           version: "0.3.0",
           workspaceRoot,
           mcpConfigPath,
+          activeSessionWatchers: sessionWatcher.getActiveWatchCount(),
         });
         return;
       }
@@ -277,7 +283,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         return;
       }
 
-      const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(run|stop))?$/);
+      const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(run|stop|sync))?$/);
       if (taskMatch) {
         const taskId = decodeURIComponent(taskMatch[1]);
         const subAction = taskMatch[2];
@@ -311,6 +317,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
 
         if (req.method === "DELETE" && !subAction) {
           runner.stop(taskId);
+          sessionWatcher.stopTask(taskId);
           const removed = store.deleteTask(taskId);
           if (removed?.worktreePath) {
             await removeTaskWorktree(removed.repoPath, removed.worktreePath);
@@ -343,6 +350,12 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         if (req.method === "POST" && subAction === "stop") {
           const stopped = runner.stop(taskId);
           sendJson(res, 200, { stopped });
+          return;
+        }
+
+        if (req.method === "POST" && subAction === "sync") {
+          const result = sessionWatcher.syncOnce(taskId);
+          sendJson(res, 200, result);
           return;
         }
       }
@@ -1004,16 +1017,28 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
 
       if (msg.type === "browser_resize") {
         await browserManager.resizeViewport(msg.width, msg.height);
+        return;
+      }
+
+      if (msg.type === "session_watch") {
+        sessionWatcher.watch(ws, msg.taskId);
+        return;
+      }
+
+      if (msg.type === "session_unwatch") {
+        sessionWatcher.unwatchClient(ws);
       }
     });
 
     ws.on("close", () => {
+      sessionWatcher.unwatchClient(ws);
       wsClients.delete(ws);
     });
   });
 
   const shutdown = async () => {
     runner.stopAll();
+    sessionWatcher.closeAll();
     ptyManager.closeAll();
     await browserManager.stop();
     store.flushSync();

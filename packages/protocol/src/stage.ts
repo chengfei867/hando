@@ -32,6 +32,13 @@ export type WsServerMessage =
   | { type: "models_updated"; harnessModels: HarnessModelConfig }
   | { type: "task_event"; taskId: string; event: UnifiedEvent }
   | {
+      type: "task_events_synced";
+      taskId: string;
+      events: UnifiedEvent[];
+      syncedAt: string;
+      watching: boolean;
+    }
+  | {
       type: "task_event_patch";
       taskId: string;
       eventId: string;
@@ -83,4 +90,12 @@ export type WsClientMessage =
       type: "browser_resize";
       width: number;
       height: number;
+    }
+  | {
+      type: "session_watch";
+      taskId: string;
+    }
+  | {
+      type: "session_unwatch";
+      taskId?: string;
     };

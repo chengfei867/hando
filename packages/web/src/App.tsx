@@ -58,6 +58,7 @@ import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import PsychologyOutlinedIcon from "@mui/icons-material/PsychologyOutlined";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import CloudDownloadOutlinedIcon from "@mui/icons-material/CloudDownloadOutlined";
+import SyncRoundedIcon from "@mui/icons-material/SyncRounded";
 import { AnimatePresence, motion } from "framer-motion";
 import type {
   BrowserStageState,
@@ -367,6 +368,11 @@ export function App() {
   } | null>(null);
   const [gitSnapshot, setGitSnapshot] = useState<GitSnapshotData | null>(null);
   const [daemonError, setDaemonError] = useState<string | null>(null);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [syncStateByTask, setSyncStateByTask] = useState<
+    Record<string, { watching: boolean; syncedAt?: string }>
+  >({});
+  const [manualSyncing, setManualSyncing] = useState(false);
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
 
   const [composerMode, setComposerMode] = useState<ComposerMode>("run");
@@ -391,7 +397,9 @@ export function App() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const ptyListenersRef = useRef<Map<string, PtyHandlers>>(new Map());
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef(true);
   const isZhRef = useRef(isZh);
   isZhRef.current = isZh;
 
@@ -553,6 +561,7 @@ export function App() {
 
       ws.onopen = () => {
         setDaemonError(null);
+        setWsConnected(true);
       };
 
       ws.onmessage = (evt) => {
@@ -587,6 +596,15 @@ export function App() {
             if (list.some((e) => e.id === msg.event.id)) return prev;
             return { ...prev, [msg.taskId]: [...list, msg.event] };
           });
+          return;
+        }
+
+        if (msg.type === "task_events_synced") {
+          setEventsByTask((prev) => ({ ...prev, [msg.taskId]: msg.events }));
+          setSyncStateByTask((prev) => ({
+            ...prev,
+            [msg.taskId]: { watching: msg.watching, syncedAt: msg.syncedAt },
+          }));
           return;
         }
 
@@ -642,6 +660,7 @@ export function App() {
       };
 
       ws.onclose = () => {
+        setWsConnected(false);
         if (!closed) {
           reconnectTimer = window.setTimeout(connect, 1800);
         }
@@ -651,14 +670,51 @@ export function App() {
     connect();
     return () => {
       closed = true;
+      setWsConnected(false);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
   }, [loadGitSnapshot]);
 
+  // On-demand live sync: ONLY watch the currently open imported session; never watch unopened sessions
   useEffect(() => {
-    chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [currentEvents.length]);
+    if (!wsConnected) return;
+    const taskId = selectedTask?.id;
+    const sourcePath = selectedTask?.importedFrom?.sourcePath;
+
+    if (taskId && sourcePath) {
+      sendWs({ type: "session_watch", taskId });
+      return () => {
+        sendWs({ type: "session_unwatch", taskId });
+      };
+    }
+
+    sendWs({ type: "session_unwatch" });
+    return undefined;
+  }, [selectedTask?.id, selectedTask?.importedFrom?.sourcePath, wsConnected, sendWs]);
+
+  const lastEventSig = useMemo(() => {
+    const last = currentEvents[currentEvents.length - 1];
+    if (!last) return "empty";
+    const bodyLen =
+      last.type === "assistant_message"
+        ? `${last.content.length}:${last.thinking?.length ?? 0}`
+        : last.type === "user_message"
+          ? `${last.content.length}`
+          : "";
+    return `${currentEvents.length}:${last.id}:${bodyLen}`;
+  }, [currentEvents]);
+
+  useEffect(() => {
+    shouldAutoScrollRef.current = true;
+    chatBottomRef.current?.scrollIntoView({ behavior: "auto" });
+  }, [selectedTask?.id]);
+
+  useEffect(() => {
+    if (shouldAutoScrollRef.current) {
+      chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [lastEventSig]);
 
   useEffect(() => {
     document.documentElement.lang = isZh ? "zh-CN" : "en";
@@ -774,6 +830,46 @@ export function App() {
   async function handleStopRun() {
     if (!selectedTask) return;
     await fetch(`/api/tasks/${encodeURIComponent(selectedTask.id)}/stop`, { method: "POST" });
+  }
+
+  async function handleManualSync(taskId: string) {
+    if (manualSyncing) return;
+    setManualSyncing(true);
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/sync`, { method: "POST" });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          events: UnifiedEvent[];
+          syncedAt: string;
+          watching: boolean;
+          changed: boolean;
+          sourceAvailable: boolean;
+        };
+        setEventsByTask((prev) => ({ ...prev, [taskId]: data.events }));
+        setSyncStateByTask((prev) => ({
+          ...prev,
+          [taskId]: {
+            watching: data.sourceAvailable && (data.watching || wsConnected),
+            syncedAt: data.syncedAt,
+          },
+        }));
+        setToast(
+          !data.sourceAvailable
+            ? isZh
+              ? "原 CLI 会话文件已不存在"
+              : "Source transcript file no longer exists"
+            : data.changed
+              ? isZh
+                ? "已同步最新 CLI 对话进展"
+                : "Synced latest CLI progress"
+              : isZh
+                ? "当前已是最新进展"
+                : "Already up to date",
+        );
+      }
+    } finally {
+      setManualSyncing(false);
+    }
   }
 
   async function handleSaveModels(nextModels: HarnessModelConfig) {
@@ -976,6 +1072,102 @@ export function App() {
                     }}
                   />
                 </Tooltip>
+
+                {selectedTask.importedFrom && (() => {
+                  const syncInfo = syncStateByTask[selectedTask.id];
+                  const isWatching = syncInfo?.watching;
+                  const lastSyncLabel = syncInfo?.syncedAt
+                    ? new Date(syncInfo.syncedAt).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        second: "2-digit",
+                      })
+                    : "";
+                  const tooltipText = isZh
+                    ? `${
+                        isWatching === false
+                          ? "未找到源会话文件（停止监听）"
+                          : "按需实时同步中（仅打开此会话时监听 CLI 进展），点击立即刷新"
+                      }${lastSyncLabel ? ` · 上次同步 ${lastSyncLabel}` : ""}\n${selectedTask.importedFrom.sourcePath}`
+                    : `${
+                        isWatching === false
+                          ? "Source transcript missing"
+                          : "Live-syncing CLI progress while open (click to refresh)"
+                      }${lastSyncLabel ? ` · ${lastSyncLabel}` : ""}\n${selectedTask.importedFrom.sourcePath}`;
+
+                  return (
+                    <Tooltip
+                      title={
+                        <Box sx={{ whiteSpace: "pre-line", fontSize: 11.5 }}>{tooltipText}</Box>
+                      }
+                    >
+                      <Chip
+                        size="small"
+                        clickable
+                        onClick={() => void handleManualSync(selectedTask.id)}
+                        icon={
+                          manualSyncing ? (
+                            <CircularProgress size={11} sx={{ ml: "6px !important" }} />
+                          ) : isWatching === false ? (
+                            <SyncRoundedIcon sx={{ fontSize: "14px !important" }} />
+                          ) : (
+                            <Box
+                              sx={{
+                                width: 7,
+                                height: 7,
+                                ml: "8px !important",
+                                borderRadius: "50%",
+                                bgcolor: isWatching ? "#1E8E3E" : "warning.main",
+                                boxShadow: isWatching
+                                  ? "0 0 0 3px rgba(30, 142, 62, 0.2)"
+                                  : "none",
+                                "@keyframes handoLivePulse": {
+                                  "0%, 100%": { opacity: 1, transform: "scale(1)" },
+                                  "50%": { opacity: 0.45, transform: "scale(0.85)" },
+                                },
+                                animation: isWatching
+                                  ? "handoLivePulse 2s ease-in-out infinite"
+                                  : "none",
+                              }}
+                            />
+                          )
+                        }
+                        label={
+                          isWatching === false
+                            ? isZh
+                              ? "源文件离线"
+                              : "Source offline"
+                            : isWatching
+                              ? isZh
+                                ? "实时同步"
+                                : "Live sync"
+                              : isZh
+                                ? "同步中…"
+                                : "Syncing…"
+                        }
+                        variant="outlined"
+                        sx={{
+                          height: 26,
+                          fontSize: 11.5,
+                          fontWeight: 500,
+                          borderColor: isWatching
+                            ? (t) =>
+                                t.palette.mode === "dark"
+                                  ? "rgba(52, 168, 83, 0.35)"
+                                  : "rgba(30, 142, 62, 0.28)"
+                            : "divider",
+                          bgcolor: isWatching
+                            ? (t) =>
+                                t.palette.mode === "dark"
+                                  ? "rgba(52, 168, 83, 0.12)"
+                                  : "rgba(30, 142, 62, 0.06)"
+                            : "background.paper",
+                          color: isWatching ? "success.main" : "text.secondary",
+                        }}
+                      />
+                    </Tooltip>
+                  );
+                })()}
               </Stack>
             )}
 
@@ -1319,6 +1511,13 @@ export function App() {
 
               {/* Scrollable conversation OR elegant animated Hero Empty State */}
               <Box
+                ref={chatScrollRef}
+                onScroll={() => {
+                  const el = chatScrollRef.current;
+                  if (!el) return;
+                  shouldAutoScrollRef.current =
+                    el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+                }}
                 sx={{
                   flex: 1,
                   minHeight: 0,

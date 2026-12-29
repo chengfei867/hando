@@ -175,6 +175,78 @@ export class StateStore {
     }
   }
 
+  syncTaskEvents(
+    taskId: string,
+    syncedEvents: UnifiedEvent[],
+    meta?: { updatedAt?: string; branch?: string },
+  ): { events: UnifiedEvent[]; changed: boolean; taskUpdated: boolean; task?: TaskWorkspace } {
+    const task = this.getTask(taskId);
+    const prevEvents = this.state.eventsByTask[taskId] ?? [];
+
+    // Preserve Hando-native events (e.g. handoff_created, system_notice, or messages created inside Hando)
+    // while replacing disk-imported turns (evt_sync_* and legacy evt_imp_*).
+    const syncedContentKeys = new Set<string>();
+    for (const evt of syncedEvents) {
+      if (evt.type === "user_message" || evt.type === "assistant_message") {
+        syncedContentKeys.add(`${evt.type}::${evt.content.trim()}`);
+      }
+    }
+
+    const preservedNative = prevEvents.filter((evt) => {
+      if (evt.id.startsWith("evt_sync_") || evt.id.startsWith("evt_imp_")) {
+        return false;
+      }
+      if (evt.type === "user_message" || evt.type === "assistant_message") {
+        if (syncedContentKeys.has(`${evt.type}::${evt.content.trim()}`)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    let merged: UnifiedEvent[];
+    if (preservedNative.length === 0) {
+      merged = syncedEvents;
+    } else {
+      merged = [...syncedEvents, ...preservedNative]
+        .map((evt, idx) => ({
+          evt,
+          idx,
+          ts: Number.isFinite(Date.parse(evt.timestamp)) ? Date.parse(evt.timestamp) : 0,
+        }))
+        .sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.idx - b.idx))
+        .map((item) => item.evt);
+    }
+
+    const changed = !areEventListsEqual(prevEvents, merged);
+    if (changed) {
+      this.state.eventsByTask[taskId] = merged;
+    }
+
+    let taskUpdated = false;
+    if (task && meta) {
+      if (meta.updatedAt && meta.updatedAt > task.updatedAt) {
+        task.updatedAt = meta.updatedAt;
+        taskUpdated = true;
+      }
+      if (meta.branch && meta.branch !== task.branch) {
+        task.branch = meta.branch;
+        taskUpdated = true;
+      }
+    }
+
+    if (changed || taskUpdated) {
+      this.scheduleSave();
+    }
+
+    return {
+      events: changed ? merged : prevEvents,
+      changed,
+      taskUpdated,
+      task,
+    };
+  }
+
   addForkGroup(group: ForkCompareGroup): void {
     this.state.forkGroups.unshift(group);
     this.scheduleSave();
@@ -239,4 +311,33 @@ export class StateStore {
       // ignore disk write issues in ephemeral test dirs
     }
   }
+}
+
+function areEventListsEqual(a: UnifiedEvent[], b: UnifiedEvent[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ea = a[i];
+    const eb = b[i];
+    if (ea.id !== eb.id || ea.type !== eb.type || ea.timestamp !== eb.timestamp) {
+      return false;
+    }
+    if (ea.type === "user_message" && eb.type === "user_message") {
+      if (ea.content !== eb.content) return false;
+    } else if (ea.type === "assistant_message" && eb.type === "assistant_message") {
+      if (ea.content !== eb.content || ea.thinking !== eb.thinking || ea.model !== eb.model) {
+        return false;
+      }
+    } else if (ea.type === "tool_call" && eb.type === "tool_call") {
+      if (ea.toolName !== eb.toolName || ea.inputSummary !== eb.inputSummary) return false;
+    } else if (ea.type === "tool_result" && eb.type === "tool_result") {
+      if (ea.toolName !== eb.toolName || ea.outputSummary !== eb.outputSummary || ea.ok !== eb.ok) {
+        return false;
+      }
+    } else if (ea.type === "system_notice" && eb.type === "system_notice") {
+      if (ea.message !== eb.message) return false;
+    } else if (ea.type === "handoff_created" && eb.type === "handoff_created") {
+      if (ea.packetId !== eb.packetId) return false;
+    }
+  }
+  return true;
 }

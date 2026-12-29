@@ -1,9 +1,11 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
+import { WebSocket } from "ws";
+import type { UnifiedEvent, WsServerMessage } from "@hando/protocol";
 import { createDaemonServer } from "./server.js";
 
 test("daemon supports health, persistence, handoff, fork-compare, and browser MCP metadata", async () => {
@@ -102,6 +104,243 @@ test("daemon supports health, persistence, handoff, fork-compare, and browser MC
     assert.ok(forkData.group.leftTaskId);
     assert.ok(forkData.group.rightTaskId);
   } finally {
+    await shutdown();
+    rmSync(tempDataDir, { recursive: true, force: true });
+  }
+});
+
+test("imported session supports lazy on-demand live sync via WebSocket and stops watching on unwatch", async () => {
+  const tempDataDir = mkdtempSync(join(tmpdir(), "hando-live-sync-"));
+  const transcriptPath = join(tempDataDir, "transcript.jsonl");
+
+  const initialLines = [
+    JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      created_at: "2026-12-29T10:00:00Z",
+      content: "<USER_REQUEST>初始 CLI 问题</USER_REQUEST>",
+    }),
+    JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-29T10:00:02Z",
+      model: "gemini-4-neon-xhigh",
+      thinking: "先读取代码结构",
+      content: "这是初始回复内容",
+    }),
+  ];
+  writeFileSync(transcriptPath, `${initialLines.join("\n")}\n`, "utf-8");
+
+  const taskId = "task_imp_live_01";
+  const seededState = {
+    version: 1,
+    tasks: [
+      {
+        id: taskId,
+        title: "初始 CLI 问题",
+        repoPath: process.cwd(),
+        branch: "main",
+        activeHarnessId: "agy",
+        decisions: [],
+        deadEnds: [],
+        importedFrom: {
+          harnessId: "agy",
+          externalId: "conv-live-01",
+          sourcePath: transcriptPath,
+          importedAt: "2026-12-29T10:00:05Z",
+        },
+        status: "idle",
+        createdAt: "2026-12-29T10:00:00Z",
+        updatedAt: "2026-12-29T10:00:02Z",
+      },
+    ],
+    eventsByTask: {
+      [taskId]: [
+        {
+          id: "evt_imp_legacy_1",
+          taskId,
+          harnessId: "agy",
+          timestamp: "2026-12-29T10:00:00Z",
+          type: "user_message",
+          content: "初始 CLI 问题",
+        },
+        {
+          id: "evt_native_handoff_1",
+          taskId,
+          harnessId: "agy",
+          timestamp: "2026-12-29T10:00:04Z",
+          type: "handoff_created",
+          packetId: "ho_keep_me",
+          mode: "fork",
+          fromHarnessId: "agy",
+          toHarnessId: "codex",
+        },
+      ],
+    },
+    forkGroups: [],
+    harnessModels: {},
+  };
+  writeFileSync(join(tempDataDir, "state.json"), JSON.stringify(seededState), "utf-8");
+
+  const { server, shutdown } = createDaemonServer({
+    workspaceRoot: process.cwd(),
+    dataDir: tempDataDir,
+    cdpPort: 9334,
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+
+  let ws: WebSocket | undefined;
+  try {
+    // 1. Before any client opens/watches the session, watcher count MUST be 0
+    const healthBefore = (await (await fetch(`${baseUrl}/api/health`)).json()) as {
+      activeSessionWatchers: number;
+    };
+    assert.equal(healthBefore.activeSessionWatchers, 0);
+
+    // 2. Connect WS and subscribe to the imported session
+    ws = new WebSocket(wsUrl);
+    const syncQueue: Array<Extract<WsServerMessage, { type: "task_events_synced" }>> = [];
+    const waitForNextSync = (
+      predicate: (m: Extract<WsServerMessage, { type: "task_events_synced" }>) => boolean,
+      timeoutMs = 5000,
+    ) =>
+      new Promise<Extract<WsServerMessage, { type: "task_events_synced" }>>((resolve, reject) => {
+        const idx = syncQueue.findIndex(predicate);
+        if (idx >= 0) {
+          resolve(syncQueue.splice(idx, 1)[0]);
+          return;
+        }
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for task_events_synced")), timeoutMs);
+        const onMessage = (raw: Buffer) => {
+          const parsed = JSON.parse(raw.toString("utf-8")) as WsServerMessage;
+          if (parsed.type === "task_events_synced" && predicate(parsed)) {
+            clearTimeout(timer);
+            ws?.off("message", onMessage);
+            resolve(parsed);
+          }
+        };
+        ws?.on("message", onMessage);
+      });
+
+    ws.on("message", (raw) => {
+      const parsed = JSON.parse(raw.toString("utf-8")) as WsServerMessage;
+      if (parsed.type === "task_events_synced") {
+        syncQueue.push(parsed);
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      ws!.once("open", () => resolve());
+      ws!.once("error", reject);
+    });
+
+    ws.send(JSON.stringify({ type: "session_watch", taskId }));
+    const initialSync = await waitForNextSync((m) => m.taskId === taskId && m.watching === true);
+
+    // Legacy evt_imp_legacy_1 was replaced cleanly; Hando-native handoff_created is preserved!
+    assert.ok(initialSync.events.some((e) => e.id === "evt_native_handoff_1"));
+    assert.ok(!initialSync.events.some((e) => e.id === "evt_imp_legacy_1"));
+    assert.ok(
+      initialSync.events.some(
+        (e) => e.type === "assistant_message" && e.content === "这是初始回复内容",
+      ),
+    );
+
+    const healthWatching = (await (await fetch(`${baseUrl}/api/health`)).json()) as {
+      activeSessionWatchers: number;
+    };
+    assert.equal(healthWatching.activeSessionWatchers, 1);
+
+    // 3. Simulate live CLI progress: append new user prompt, tool call, and final assistant reply
+    const liveAppendPromise = waitForNextSync(
+      (m) =>
+        m.taskId === taskId &&
+        m.events.some(
+          (e) => e.type === "assistant_message" && e.content.includes("实时同步的新回复"),
+        ),
+    );
+
+    const appendedLines = [
+      JSON.stringify({
+        step_index: 2,
+        type: "USER_INPUT",
+        created_at: "2026-12-29T10:01:00Z",
+        content: "<USER_REQUEST>我在 CLI 里发了一条新消息</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-29T10:01:01Z",
+        model: "gemini-4-neon-xhigh",
+        thinking: "调用工具检查本地文件",
+        tool_calls: [{ name: "read_file", args: { Path: '"/tmp/demo.ts"' } }],
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-29T10:01:03Z",
+        model: "gemini-4-neon-xhigh",
+        thinking: "整理结论回复用户",
+        content: "这是实时同步的新回复！",
+      }),
+    ];
+    appendFileSync(transcriptPath, `${appendedLines.join("\n")}\n`, "utf-8");
+
+    const liveSynced = await liveAppendPromise;
+    assert.ok(
+      liveSynced.events.some(
+        (e) => e.type === "user_message" && e.content === "我在 CLI 里发了一条新消息",
+      ),
+    );
+    assert.ok(liveSynced.events.some((e) => e.type === "tool_call" && e.toolName === "read_file"));
+    const latestAssistant = liveSynced.events.find(
+      (e): e is Extract<UnifiedEvent, { type: "assistant_message" }> =>
+        e.type === "assistant_message" && e.content === "这是实时同步的新回复！",
+    );
+    assert.ok(latestAssistant);
+    assert.match(latestAssistant.thinking ?? "", /调用工具检查本地文件/);
+    assert.match(latestAssistant.thinking ?? "", /整理结论回复用户/);
+
+    // 4. Unwatch immediately releases the file watcher
+    ws.send(JSON.stringify({ type: "session_unwatch", taskId }));
+    await new Promise((r) => setTimeout(r, 120));
+
+    const healthAfterUnwatch = (await (await fetch(`${baseUrl}/api/health`)).json()) as {
+      activeSessionWatchers: number;
+    };
+    assert.equal(healthAfterUnwatch.activeSessionWatchers, 0);
+
+    // 5. Manual one-shot POST /api/tasks/:id/sync still works without leaving watchers active
+    appendFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        step_index: 5,
+        type: "USER_INPUT",
+        created_at: "2026-12-29T10:02:00Z",
+        content: "手动同步验证消息",
+      })}\n`,
+      "utf-8",
+    );
+    const manualRes = await fetch(`${baseUrl}/api/tasks/${taskId}/sync`, { method: "POST" });
+    assert.equal(manualRes.status, 200);
+    const manualData = (await manualRes.json()) as {
+      changed: boolean;
+      watching: boolean;
+      events: UnifiedEvent[];
+    };
+    assert.equal(manualData.changed, true);
+    assert.equal(manualData.watching, false);
+    assert.ok(
+      manualData.events.some(
+        (e) => e.type === "user_message" && e.content === "手动同步验证消息",
+      ),
+    );
+  } finally {
+    ws?.close();
     await shutdown();
     rmSync(tempDataDir, { recursive: true, force: true });
   }
