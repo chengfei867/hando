@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   HarnessId,
@@ -286,12 +286,36 @@ let codexCachedDirKey = "";
 let codexCachedAt = 0;
 let codexCachedList: CodexRolloutEntry[] = [];
 
+function isSameOrSubpath(rootPath: string, candidatePath: string): boolean {
+  const rel = relative(rootPath, candidatePath);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
 function isSubdirWithinDepth(parentDir: string, candidateDir: string, maxDepth = 4): boolean {
+  if (!isSameOrSubpath(parentDir, candidateDir)) return false;
   const rel = relative(parentDir, candidateDir);
   if (rel === "") return true;
-  if (rel.startsWith("..") || isAbsolute(rel)) return false;
   const depth = rel.split(/[\\/]/).filter(Boolean).length;
   return depth <= maxDepth;
+}
+
+function getTodayCodexDateDirsForRoot(sessionsRoot: string): string[] {
+  const now = new Date();
+  const candidates = [
+    join(
+      sessionsRoot,
+      String(now.getFullYear()).padStart(4, "0"),
+      String(now.getMonth() + 1).padStart(2, "0"),
+      String(now.getDate()).padStart(2, "0"),
+    ),
+    join(
+      sessionsRoot,
+      String(now.getUTCFullYear()).padStart(4, "0"),
+      String(now.getUTCMonth() + 1).padStart(2, "0"),
+      String(now.getUTCDate()).padStart(2, "0"),
+    ),
+  ];
+  return Array.from(new Set(candidates)).filter((d) => existsSync(d));
 }
 
 function expandCodexParentSearchDirs(extraPathOrDir?: string): string[] {
@@ -306,7 +330,7 @@ function expandCodexParentSearchDirs(extraPathOrDir?: string): string[] {
 
   const dirs: string[] = [baseDir];
   // If parent rollout lives inside a YYYY/MM/DD folder, include adjacent date folders
-  // (cross-midnight / cross-month / cross-year) as well as the sessions root ancestor.
+  // (cross-midnight / cross-month / cross-year), today's YYYY/MM/DD folder, and the sessions root ancestor.
   const dateMatch = baseDir.match(/^(.*)[\\/](\d{4})[\\/](\d{2})[\\/](\d{2})$/);
   if (dateMatch) {
     const sessionsRoot = dateMatch[1];
@@ -324,10 +348,13 @@ function expandCodexParentSearchDirs(extraPathOrDir?: string): string[] {
       }
     }
     if (sessionsRoot && existsSync(sessionsRoot)) {
+      for (const todayDir of getTodayCodexDateDirsForRoot(sessionsRoot)) {
+        dirs.push(todayDir);
+      }
       dirs.push(sessionsRoot);
     }
   }
-  return dirs;
+  return Array.from(new Set(dirs));
 }
 
 function getCodexSessionsRoots(extraPathOrDir?: string): string[] {
@@ -563,7 +590,7 @@ function supplementOlderCodexDirsIfCapped(
   entries: CodexRolloutEntry[],
   extraPathOrDir?: string,
 ): CodexRolloutEntry[] {
-  if (!extraPathOrDir || entries.length < 450) return entries;
+  if (!extraPathOrDir) return entries;
   const expanded = expandCodexParentSearchDirs(extraPathOrDir);
   if (expanded.length === 0) return entries;
   const leafDirs = expanded.filter(
@@ -599,6 +626,27 @@ function getIndexedCodexRollouts(
   const key = [...roots].sort().join(delimiter);
   const now = Date.now();
   if (!forceRefresh && key === codexCachedDirKey && now - codexCachedAt < CODEX_INDEX_TTL_MS) {
+    // Re-check cached entries still missing parentThreadId or recipient (fast O(1) statSync when unchanged)
+    let refreshedAny = false;
+    for (let i = 0; i < codexCachedList.length; i++) {
+      const item = codexCachedList[i];
+      if (!item.parentThreadId || !item.recipient) {
+        const refreshed = inspectCodexRolloutHeader(item.filePath);
+        if (
+          refreshed &&
+          (refreshed.mtimeMs !== item.mtimeMs ||
+            refreshed.size !== item.size ||
+            refreshed.parentThreadId !== item.parentThreadId ||
+            refreshed.recipient !== item.recipient)
+        ) {
+          codexCachedList[i] = refreshed;
+          refreshedAny = true;
+        }
+      }
+    }
+    if (refreshedAny) {
+      sortCodexRolloutEntries(codexCachedList);
+    }
     return supplementOlderCodexDirsIfCapped(codexCachedList, extraPathOrDir);
   }
 
@@ -1619,7 +1667,7 @@ interface CodexDiscoveryCacheEntry {
   parentSize: number;
   freshnessBucket: number;
   parentDirPath: string;
-  parentDirMtimeMs: number;
+  watchDirsSig: string;
   parentThreadIds: Set<string>;
   childFileSigs: Array<{ filePath: string; sig: string }>;
   summaries: SubagentSummary[];
@@ -1628,6 +1676,22 @@ interface CodexDiscoveryCacheEntry {
 const codexDiscoveryCache = new BoundedLruCache<string, CodexDiscoveryCacheEntry>(
   SUBAGENT_CACHE_MAX_ENTRIES,
 );
+
+function computeCodexDiscoveryDirsSig(parentDirPath: string): string {
+  const dirSet = new Set<string>([resolve(parentDirPath)]);
+  for (const expanded of expandCodexParentSearchDirs(parentDirPath)) {
+    dirSet.add(resolve(expanded));
+  }
+  for (const root of getCodexSessionsRoots(parentDirPath)) {
+    for (const todayDir of getTodayCodexDateDirsForRoot(root)) {
+      dirSet.add(resolve(todayDir));
+    }
+  }
+  return Array.from(dirSet)
+    .sort()
+    .map((dir) => `${dir}=${getQuickDirMtime(dir)}`)
+    .join("|");
+}
 
 function materializeCodexChildInspection(parsed: CodexParsedChildRollout): CodexChildInspection {
   const isFresh = Date.now() - parsed.mtimeMs < ACTIVE_WINDOW_MS;
@@ -1855,16 +1919,16 @@ function discoverCodexSubagents(
     parentUpdatedIso = st.mtime.toISOString();
 
     const cached = codexDiscoveryCache.get(cacheKey);
+    const liveWatchDirsSig = computeCodexDiscoveryDirsSig(parentDirPath);
     if (
       cached &&
       cached.parentMtimeMs === parentMtimeMs &&
       cached.parentSize === parentSize &&
       cached.freshnessBucket === freshnessBucket
     ) {
-      const liveDirMtime = getQuickDirMtime(parentDirPath);
       const allRollouts = getIndexedCodexRollouts(
         resolvedParentPath,
-        liveDirMtime !== cached.parentDirMtimeMs,
+        liveWatchDirsSig !== cached.watchDirsSig,
       );
       const currentChildren = allRollouts.filter(
         (e) =>
@@ -1884,6 +1948,9 @@ function discoverCodexSubagents(
           }
         }
         if (childrenMatch) {
+          if (liveWatchDirsSig !== cached.watchDirsSig) {
+            cached.watchDirsSig = liveWatchDirsSig;
+          }
           return cloneSubagentSummaries(cached.summaries);
         }
       }
@@ -1994,7 +2061,10 @@ function discoverCodexSubagents(
     }
   }
 
-  const allRollouts = getIndexedCodexRollouts(resolvedParentPath);
+  const prevCached = codexDiscoveryCache.get(cacheKey);
+  const currentWatchDirsSig = computeCodexDiscoveryDirsSig(parentDirPath);
+  const forceIndexRefresh = prevCached ? prevCached.watchDirsSig !== currentWatchDirsSig : false;
+  const allRollouts = getIndexedCodexRollouts(resolvedParentPath, forceIndexRefresh);
   const childRollouts = allRollouts.filter(
     (e) =>
       resolve(e.filePath) !== resolvedParentPath &&
@@ -2007,7 +2077,7 @@ function discoverCodexSubagents(
       parentSize,
       freshnessBucket,
       parentDirPath,
-      parentDirMtimeMs: getQuickDirMtime(parentDirPath),
+      watchDirsSig: currentWatchDirsSig,
       parentThreadIds: new Set(parentThreadIds),
       childFileSigs: [],
       summaries: [],
@@ -2149,7 +2219,7 @@ function discoverCodexSubagents(
     parentSize,
     freshnessBucket,
     parentDirPath,
-    parentDirMtimeMs: getQuickDirMtime(parentDirPath),
+    watchDirsSig: currentWatchDirsSig,
     parentThreadIds: new Set(parentThreadIds),
     childFileSigs: childRollouts.map((c) => ({
       filePath: c.filePath,
@@ -2189,6 +2259,9 @@ interface ClaudeDiscoveryCacheEntry {
 
 const claudeDiscoveryCache = new BoundedLruCache<string, ClaudeDiscoveryCacheEntry>(
   SUBAGENT_CACHE_MAX_ENTRIES,
+);
+const claudeAgentIdByToolUseKey = new BoundedLruCache<string, string>(
+  SUBAGENT_CACHE_MAX_ENTRIES * 4,
 );
 
 function computeClaudeSubagentDirsSig(dirs: string[]): string {
@@ -2494,8 +2567,12 @@ function discoverClaudeSubagents(
           ? truncatePreview(call.resultText || "子任务执行失败", 90)
           : child?.latestActivity ?? "正在执行子任务…";
 
+    if (call.agentId) {
+      claudeAgentIdByToolUseKey.set(`${parentTaskId}::${call.toolUseId}`, call.agentId);
+    }
+
     return {
-      id: call.agentId ?? call.toolUseId,
+      id: call.toolUseId,
       parentTaskId,
       harnessId: "claude-code" as const,
       role: call.role,
@@ -2560,8 +2637,31 @@ export function getSubagentTimeline(
   subagentId: string,
   precomputedSubagents?: SubagentSummary[],
 ): { subagent?: SubagentSummary; events: UnifiedEvent[] } {
+  const findMatchingSubagent = (list: SubagentSummary[]): SubagentSummary | undefined =>
+    list.find((s) => s.id === subagentId) ??
+    list.find((s) => {
+      if (s.harnessId !== "claude-code") return false;
+      const mappedAgentId = claudeAgentIdByToolUseKey.get(`${task.id}::${s.id}`);
+      if (
+        mappedAgentId &&
+        (mappedAgentId === subagentId || `agent-${mappedAgentId}` === subagentId)
+      ) {
+        return true;
+      }
+      if (s.sourcePath) {
+        const base = basename(s.sourcePath, ".jsonl");
+        if (base === subagentId || base === `agent-${subagentId}`) {
+          return true;
+        }
+      }
+      return false;
+    });
+
   const subagents = precomputedSubagents ?? discoverTaskSubagents(task);
-  const subagent = subagents.find((s) => s.id === subagentId);
+  let subagent = findMatchingSubagent(subagents);
+  if (!subagent && precomputedSubagents) {
+    subagent = findMatchingSubagent(discoverTaskSubagents(task));
+  }
   if (!subagent) {
     return { subagent: undefined, events: [] };
   }

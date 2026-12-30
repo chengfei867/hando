@@ -2,20 +2,17 @@ import { memo, useMemo } from "react";
 import { Box, IconButton, Tooltip, Typography } from "@mui/material";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
-import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useFileLinkContext } from "../utils/fileLinkContext.js";
-import { parseFileLinkHref } from "../utils/workspaceFileHelpers.js";
+import {
+  allowSafeAndFileUrlTransform,
+  parseFileLinkHref,
+} from "../utils/workspaceFileHelpers.js";
+
+export { allowSafeAndFileUrlTransform };
 
 const REMARK_PLUGINS = [remarkGfm];
-
-function allowSafeAndFileUrlTransform(url: string): string {
-  const trimmed = url.trim();
-  if (/^file:\/\//i.test(trimmed)) {
-    return trimmed;
-  }
-  return defaultUrlTransform(url);
-}
 
 interface ChatMarkdownProps {
   content: string;

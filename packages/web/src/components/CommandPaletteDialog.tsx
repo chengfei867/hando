@@ -468,17 +468,19 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
         });
       }
 
-      items.push({
-        id: "act:handoff",
-        group: "agent",
-        title: isZh ? "发起跨 Agent 交接" : "Cross-Agent Handoff",
-        subtitle: isZh
-          ? `将「${selectedTask.title}」的上下文与 Git 快照交接给下一位 Agent`
-          : `Hand off "${selectedTask.title}" with context & live Git snapshot`,
-        searchText: "handoff transfer fork context 跨 agent 交接 转移 接力",
-        icon: <SwapHorizRoundedIcon fontSize="small" color="primary" />,
-        onExecute: onOpenHandoff,
-      });
+      if (!activeArenaGroupId) {
+        items.push({
+          id: "act:handoff",
+          group: "agent",
+          title: isZh ? "发起跨 Agent 交接" : "Cross-Agent Handoff",
+          subtitle: isZh
+            ? `将「${selectedTask.title}」的上下文与 Git 快照交接给下一位 Agent`
+            : `Hand off "${selectedTask.title}" with context & live Git snapshot`,
+          searchText: "handoff transfer fork context 跨 agent 交接 转移 接力",
+          icon: <SwapHorizRoundedIcon fontSize="small" color="primary" />,
+          onExecute: onOpenHandoff,
+        });
+      }
     }
 
     items.push({

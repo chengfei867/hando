@@ -114,6 +114,7 @@ import {
   getTaskSessionWatchKey,
   hasActiveSubagent,
   mergeSubagentSummary,
+  rebindPromotedSubagentId,
   shouldWatchTaskSession,
   summarizeSubagents,
 } from "./utils/subagentHelpers.js";
@@ -409,6 +410,8 @@ export function App() {
   forkGroupsRef.current = forkGroups;
   const [activeArenaGroupId, setActiveArenaGroupId] = useState<string | null>(null);
   const [arenaStageSide, setArenaStageSide] = useState<"A" | "B">("A");
+  const arenaStageSideRef = useRef<"A" | "B">("A");
+  arenaStageSideRef.current = arenaStageSide;
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [composerDraftSignal, setComposerDraftSignal] = useState<
@@ -478,6 +481,9 @@ export function App() {
   const subagentsReqSeqRef = useRef(0);
   const activeArenaGroupRef = useRef<ForkCompareGroup | null>(null);
   const stageTaskIdRef = useRef<string>("");
+  const prevSubagentsByTaskRef = useRef<Record<string, SubagentSummary[]>>({});
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const stageSectionRef = useRef<HTMLElement | null>(null);
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
@@ -611,6 +617,35 @@ export function App() {
           (e.type === "system_notice" && e.id !== "evt_welcome_1"),
       ),
     [currentEvents],
+  );
+
+  const paletteTargetTask = overviewOpen
+    ? selectedTask
+    : activeArenaGroup
+      ? stageTask
+      : selectedTask;
+
+  const paletteTargetEvents = useMemo(
+    () =>
+      paletteTargetTask
+        ? (eventsByTask[paletteTargetTask.id] ?? EMPTY_EVENTS)
+        : EMPTY_EVENTS,
+    [eventsByTask, paletteTargetTask],
+  );
+
+  const paletteHasConversation = useMemo(
+    () =>
+      paletteTargetEvents.some(
+        (e) =>
+          e.type === "user_message" ||
+          e.type === "assistant_message" ||
+          e.type === "handoff_created" ||
+          e.type === "approval_request" ||
+          e.type === "tool_call" ||
+          e.type === "plan_steps" ||
+          (e.type === "system_notice" && e.id !== "evt_welcome_1"),
+      ),
+    [paletteTargetEvents],
   );
 
   const harnessLabelMap = useMemo(() => {
@@ -970,10 +1005,72 @@ export function App() {
   }, [stageOpen, stageTab, fileOpenRequest]);
 
   useEffect(() => {
-    if (activeArenaGroupId && forkGroups.length > 0 && !activeArenaGroup) {
+    if (activeArenaGroupId && !activeArenaGroup) {
       setActiveArenaGroupId(null);
     }
-  }, [activeArenaGroupId, forkGroups.length, activeArenaGroup]);
+  }, [activeArenaGroupId, activeArenaGroup]);
+
+  // Seamlessly rebind SubagentInspectorDrawer when a temporary placeholder subagent ID
+  // (e.g. `pending_4_0` or `codex_sub_1_role`) promotes to its real transcript UUID
+  useEffect(() => {
+    const prevMap = prevSubagentsByTaskRef.current;
+    if (inspectorState) {
+      const prevList = prevMap[inspectorState.taskId] ?? EMPTY_SUBAGENTS;
+      const nextList = subagentsByTask[inspectorState.taskId];
+      if (
+        nextList &&
+        nextList.length > 0 &&
+        !nextList.some((s) => s.id === inspectorState.subagentId) &&
+        (prevList !== nextList ||
+          prevList.some((s) => s.id === inspectorState.subagentId) ||
+          /^(?:pending_|codex_sub_)/.test(inspectorState.subagentId))
+      ) {
+        const reboundId = rebindPromotedSubagentId(
+          prevList,
+          nextList,
+          inspectorState.subagentId,
+        );
+        if (reboundId && reboundId !== inspectorState.subagentId) {
+          setInspectorState((curr) =>
+            curr &&
+            curr.taskId === inspectorState.taskId &&
+            curr.subagentId === inspectorState.subagentId
+              ? { ...curr, subagentId: reboundId }
+              : curr,
+          );
+        }
+      }
+    }
+    prevSubagentsByTaskRef.current = subagentsByTask;
+  }, [subagentsByTask, inspectorState]);
+
+  const showSidebar = sidebarOpen && stageSize !== "fullscreen";
+
+  useEffect(() => {
+    if (!showSidebar) {
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        sidebarRef.current &&
+        sidebarRef.current.contains(active)
+      ) {
+        active.blur?.();
+      }
+    }
+  }, [showSidebar]);
+
+  useEffect(() => {
+    if (!stageOpen) {
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        stageSectionRef.current &&
+        stageSectionRef.current.contains(active)
+      ) {
+        active.blur?.();
+      }
+    }
+  }, [stageOpen]);
 
   useEffect(() => {
     selectedTaskIdRef.current = selectedTask?.id ?? "";
@@ -1636,25 +1733,41 @@ export function App() {
 
   const handleExportSessionMarkdown = useCallback(() => {
     setExportMenuAnchor(null);
-    if (!selectedTask) return;
+    if (!paletteTargetTask) return;
+    const targetItems =
+      paletteTargetTask.id === selectedTask?.id
+        ? groupedTimeline
+        : groupTimelineEvents(paletteTargetEvents);
     const md = buildSessionMarkdown({
-      task: selectedTask,
-      items: groupedTimeline,
+      task: paletteTargetTask,
+      items: targetItems,
       harnessModels,
       getHarnessLabel,
       isZh,
     });
-    const filename = sanitizeMarkdownFilename(selectedTask.title);
+    const filename = sanitizeMarkdownFilename(paletteTargetTask.title);
     downloadSessionMarkdown(filename, md);
     setToast(isZh ? `已导出 ${filename}` : `Exported ${filename}`);
-  }, [selectedTask, groupedTimeline, harnessModels, getHarnessLabel, isZh]);
+  }, [
+    paletteTargetTask,
+    selectedTask?.id,
+    groupedTimeline,
+    paletteTargetEvents,
+    harnessModels,
+    getHarnessLabel,
+    isZh,
+  ]);
 
   const handleCopySessionMarkdown = useCallback(async () => {
     setExportMenuAnchor(null);
-    if (!selectedTask) return;
+    if (!paletteTargetTask) return;
+    const targetItems =
+      paletteTargetTask.id === selectedTask?.id
+        ? groupedTimeline
+        : groupTimelineEvents(paletteTargetEvents);
     const md = buildSessionMarkdown({
-      task: selectedTask,
-      items: groupedTimeline,
+      task: paletteTargetTask,
+      items: targetItems,
       harnessModels,
       getHarnessLabel,
       isZh,
@@ -1667,15 +1780,23 @@ export function App() {
     setToast(
       isZh ? "已复制完整对话 Markdown 到剪贴板" : "Copied conversation Markdown to clipboard",
     );
-  }, [selectedTask, groupedTimeline, harnessModels, getHarnessLabel, isZh]);
+  }, [
+    paletteTargetTask,
+    selectedTask?.id,
+    groupedTimeline,
+    paletteTargetEvents,
+    harnessModels,
+    getHarnessLabel,
+    isZh,
+  ]);
 
   const handleExportSessionJson = useCallback(async () => {
     setExportMenuAnchor(null);
-    if (!selectedTask) return;
-    const filename = `hando-${selectedTask.id}.json`;
+    if (!paletteTargetTask) return;
+    const filename = `hando-${paletteTargetTask.id}.json`;
     try {
       const res = await fetch(
-        `/api/tasks/${encodeURIComponent(selectedTask.id)}/export?format=json`,
+        `/api/tasks/${encodeURIComponent(paletteTargetTask.id)}/export?format=json`,
       );
       let jsonText: string;
       if (res.ok) {
@@ -1684,8 +1805,8 @@ export function App() {
         jsonText = JSON.stringify(
           {
             exportedAt: new Date().toISOString(),
-            task: selectedTask,
-            events: eventsByTask[selectedTask.id] ?? EMPTY_EVENTS,
+            task: paletteTargetTask,
+            events: eventsByTask[paletteTargetTask.id] ?? EMPTY_EVENTS,
           },
           null,
           2,
@@ -1705,25 +1826,29 @@ export function App() {
     } catch {
       setToast(isZh ? "导出 JSON 归档失败" : "Failed to export JSON archive");
     }
-  }, [selectedTask, eventsByTask, isZh]);
+  }, [paletteTargetTask, eventsByTask, isZh]);
 
   const handleApplyPromptTemplateFromPalette = useCallback(
     (rawContent: string) => {
+      setStageSize((curr) => (curr === "fullscreen" ? "side" : curr));
       setOverviewOpen(false);
-      setActiveArenaGroupId((currArena) => {
-        if (currArena) {
-          const grp = forkGroupsRef.current.find((g) => g.id === currArena);
-          const preferredId = grp?.winnerTaskId || grp?.leftTaskId;
-          if (preferredId) {
-            setSelectedTaskId(preferredId);
-          }
+      let targetTask = selectedTask;
+      const currArena = activeArenaGroupRef.current;
+      if (currArena) {
+        const preferredId =
+          arenaStageSideRef.current === "B"
+            ? currArena.rightTaskId || currArena.leftTaskId
+            : currArena.winnerTaskId || currArena.leftTaskId;
+        if (preferredId) {
+          setSelectedTaskId(preferredId);
+          targetTask = tasksRef.current.find((t) => t.id === preferredId) ?? selectedTask;
         }
-        return null;
-      });
+        setActiveArenaGroupId(null);
+      }
       const interpolated = interpolatePromptTemplate(rawContent, {
-        branch: gitSnapshot?.branch || selectedTask?.branch,
-        workspace: selectedTask
-          ? selectedTask.worktreePath || selectedTask.repoPath
+        branch: gitSnapshot?.branch || targetTask?.branch,
+        workspace: targetTask
+          ? targetTask.worktreePath || targetTask.repoPath
           : workspaceRoot,
         changedFiles: gitSnapshot?.changedFiles,
         isZh,
@@ -1961,6 +2086,17 @@ export function App() {
         }
       }
       setInspectorState((prev) => (prev && deletedSet.has(prev.taskId) ? null : prev));
+      setForkGroups((prev) =>
+        prev
+          .filter((g) => !deletedSet.has(g.leftTaskId) && !deletedSet.has(g.rightTaskId))
+          .map((g) => ({
+            ...g,
+            sourceTaskId:
+              g.sourceTaskId && deletedSet.has(g.sourceTaskId) ? undefined : g.sourceTaskId,
+            winnerTaskId:
+              g.winnerTaskId && deletedSet.has(g.winnerTaskId) ? undefined : g.winnerTaskId,
+          })),
+      );
     },
     [sendWs],
   );
@@ -2211,18 +2347,25 @@ export function App() {
     [],
   );
 
+  const handleConsumeExternalDraft = useCallback((seq: number) => {
+    setComposerDraftSignal((curr) => (curr?.seq === seq ? undefined : curr));
+  }, []);
+
   const handleRequestAgentReview = useCallback((promptText: string) => {
     setStageSize((curr) => (curr === "fullscreen" ? "side" : curr));
-    setActiveArenaGroupId((currArena) => {
-      if (currArena) {
-        const grp = forkGroupsRef.current.find((g) => g.id === currArena);
-        const preferredId = grp?.winnerTaskId || grp?.leftTaskId;
-        if (preferredId) {
-          setSelectedTaskId(preferredId);
-        }
+    setOverviewOpen(false);
+    const currArena = activeArenaGroupRef.current;
+    if (currArena) {
+      const grp = forkGroupsRef.current.find((g) => g.id === currArena.id) ?? currArena;
+      const preferredId =
+        arenaStageSideRef.current === "B"
+          ? grp.rightTaskId || grp.leftTaskId
+          : grp.winnerTaskId || grp.leftTaskId;
+      if (preferredId) {
+        setSelectedTaskId(preferredId);
       }
-      return null;
-    });
+      setActiveArenaGroupId(null);
+    }
     setComposerDraftSignal((prev) => ({
       seq: (prev?.seq ?? 0) + 1,
       text: promptText,
@@ -2259,16 +2402,19 @@ export function App() {
 
   const handleCiteFileInChat = useCallback((citationText: string) => {
     setStageSize((curr) => (curr === "fullscreen" ? "side" : curr));
-    setActiveArenaGroupId((currArena) => {
-      if (currArena) {
-        const grp = forkGroupsRef.current.find((g) => g.id === currArena);
-        const preferredId = grp?.winnerTaskId || grp?.leftTaskId;
-        if (preferredId) {
-          setSelectedTaskId(preferredId);
-        }
+    setOverviewOpen(false);
+    const currArena = activeArenaGroupRef.current;
+    if (currArena) {
+      const grp = forkGroupsRef.current.find((g) => g.id === currArena.id) ?? currArena;
+      const preferredId =
+        arenaStageSideRef.current === "B"
+          ? grp.rightTaskId || grp.leftTaskId
+          : grp.winnerTaskId || grp.leftTaskId;
+      if (preferredId) {
+        setSelectedTaskId(preferredId);
       }
-      return null;
-    });
+      setActiveArenaGroupId(null);
+    }
     setComposerDraftSignal((prev) => ({
       seq: (prev?.seq ?? 0) + 1,
       text: citationText,
@@ -2291,8 +2437,9 @@ export function App() {
 
   async function handleSwitchHarness(nextHarnessId: HarnessId) {
     setHarnessMenuAnchor(null);
-    if (!selectedTask || selectedTask.activeHarnessId === nextHarnessId) return;
-    const res = await fetch(`/api/tasks/${encodeURIComponent(selectedTask.id)}`, {
+    const target = paletteTargetTask;
+    if (!target || target.activeHarnessId === nextHarnessId) return;
+    const res = await fetch(`/api/tasks/${encodeURIComponent(target.id)}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ activeHarnessId: nextHarnessId }),
@@ -3580,24 +3727,23 @@ export function App() {
           }}
         >
           {/* Left Sidebar Wrapper */}
-          {(() => {
-            const showSidebar = sidebarOpen && stageSize !== "fullscreen";
-            return (
-              <Box
-                component="aside"
-                aria-hidden={!showSidebar}
-                sx={{
-                  width: showSidebar ? 268 : 0,
-                  mr: showSidebar ? 1.5 : 0,
-                  flexShrink: 0,
-                  overflow: "hidden",
-                  display: "flex",
-                  flexDirection: "column",
-                  transition:
-                    "width 280ms cubic-bezier(0.22, 1, 0.36, 1), margin-right 280ms cubic-bezier(0.22, 1, 0.36, 1)",
-                  willChange: "width, margin-right",
-                }}
-              >
+          <Box
+            component="aside"
+            ref={sidebarRef}
+            aria-hidden={!showSidebar}
+            inert={!showSidebar || undefined}
+            sx={{
+              width: showSidebar ? 268 : 0,
+              mr: showSidebar ? 1.5 : 0,
+              flexShrink: 0,
+              overflow: "hidden",
+              display: "flex",
+              flexDirection: "column",
+              transition:
+                "width 280ms cubic-bezier(0.22, 1, 0.36, 1), margin-right 280ms cubic-bezier(0.22, 1, 0.36, 1)",
+              willChange: "width, margin-right",
+            }}
+          >
                 <Box
                   sx={{
                     width: 268,
@@ -3694,8 +3840,6 @@ export function App() {
                   />
                 </Box>
               </Box>
-            );
-          })()}
 
           {/* Main Serene Conversation Canvas OR Dual-Column Fork Compare Arena */}
           {stageSize !== "fullscreen" &&
@@ -4361,6 +4505,7 @@ export function App() {
                 queuedItems={currentQueuedItems}
                 promptTemplates={promptTemplates}
                 externalDraftSignal={composerDraftSignal}
+                onConsumeExternalDraft={handleConsumeExternalDraft}
                 isZh={isZh}
                 onSubmit={handleComposerSubmit}
                 onStopRun={handleStopRun}
@@ -4379,10 +4524,13 @@ export function App() {
           {/* Collapsible & Smoothly Expandable Right Stage Card */}
           <Box
             component="section"
+            ref={stageSectionRef}
             aria-hidden={!stageOpen}
+            inert={!stageOpen || undefined}
             sx={{
               width: stageOpen ? computedStageWidth : stageSize === "side" ? "0px" : "0%",
               ml: stageOpen && stageSize !== "fullscreen" ? 1.5 : 0,
+              visibility: stageOpen ? "visible" : "hidden",
               flexShrink: 0,
               minWidth: 0,
               overflow: "hidden",
@@ -4912,7 +5060,9 @@ export function App() {
                 );
               }}
               onOpenArena={(gid) => {
-                setActiveArenaGroupId(gid);
+                handleOpenForkGroup(gid);
+                setForkOpen(false);
+                setForkFocusGroupId(undefined);
               }}
               onSelectTask={handleSelectTask}
               getHarnessLabel={getHarnessLabel}
@@ -5010,11 +5160,11 @@ export function App() {
               tasks={tasks}
               forkGroups={forkGroups}
               activeArenaGroupId={activeArenaGroup?.id ?? null}
-              selectedTask={selectedTask}
+              selectedTask={overviewOpen ? selectedTask : activeArenaGroup ? stageTask : selectedTask}
               taskStatusMap={taskStatusMap}
               latestTimestampByTask={latestTimestampByTask}
               harnesses={harnesses}
-              hasConversation={hasConversation}
+              hasConversation={paletteHasConversation}
               stageOpen={stageOpen}
               themeMode={themeMode}
               isZh={isZh}
@@ -5037,8 +5187,20 @@ export function App() {
               onOpenModelSettings={() => setModelSettingsOpen(true)}
               onRefreshQuotas={() => void fetchQuotas(true)}
               onOpenChatSearch={() => {
-                setChatSearchOpen(true);
-                setChatSearchFocusSignal((v) => v + 1);
+                const currArena = activeArenaGroupRef.current;
+                const targetId = currArena
+                  ? (stageTask?.id || currArena.winnerTaskId || currArena.leftTaskId)
+                  : selectedTask?.id;
+                setStageSize((curr) => (curr === "fullscreen" ? "side" : curr));
+                setOverviewOpen(false);
+                setActiveArenaGroupId(null);
+                if (targetId && targetId !== selectedTaskIdRef.current) {
+                  pendingSearchJumpRef.current = { taskId: targetId, query: "" };
+                  setSelectedTaskId(targetId);
+                } else {
+                  setChatSearchOpen(true);
+                  setChatSearchFocusSignal((v) => v + 1);
+                }
               }}
               onExportMarkdown={handleExportSessionMarkdown}
               onCopyMarkdown={() => void handleCopySessionMarkdown()}

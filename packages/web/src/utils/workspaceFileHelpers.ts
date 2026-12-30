@@ -1,3 +1,5 @@
+import { defaultUrlTransform } from "react-markdown";
+
 export interface ParsedFileLink {
   path: string;
   basename: string;
@@ -40,16 +42,18 @@ export function parseFileLinkHref(href: string | null | undefined): ParsedFileLi
 
   const qIdx = urlWithoutHash.indexOf("?");
   const cleanUrlPart = qIdx >= 0 ? urlWithoutHash.slice(0, qIdx) : urlWithoutHash;
+  if (!/^file:\/\/(?:localhost)?\/(?!\/)/i.test(cleanUrlPart)) {
+    return null;
+  }
 
   let rawPathname = "";
   try {
     const parsedUrl = new URL(cleanUrlPart);
     if (parsedUrl.protocol.toLowerCase() !== "file:") return null;
     if (parsedUrl.hostname && parsedUrl.hostname.toLowerCase() !== "localhost") {
-      rawPathname = `//${parsedUrl.hostname}${parsedUrl.pathname}`;
-    } else {
-      rawPathname = parsedUrl.pathname;
+      return null;
     }
+    rawPathname = parsedUrl.pathname;
   } catch {
     rawPathname = cleanUrlPart.replace(/^file:\/\/(?:localhost)?/i, "");
   }
@@ -58,7 +62,9 @@ export function parseFileLinkHref(href: string | null | undefined): ParsedFileLi
   if (/^\/[A-Za-z]:\//.test(decodedPath)) {
     decodedPath = decodedPath.slice(1);
   }
-  if (!decodedPath) return null;
+  if (!decodedPath || decodedPath.startsWith("//") || decodedPath.startsWith("\\\\")) {
+    return null;
+  }
 
   let startLine: number | undefined;
   let endLine: number | undefined;
@@ -97,6 +103,26 @@ export function parseFileLinkHref(href: string | null | undefined): ParsedFileLi
     endLine,
     lineLabel,
   };
+}
+
+/**
+ * URL sanitizer for `ReactMarkdown`: permits local `file:///...` and `file://localhost/...`
+ * ONLY on link `href` attributes (never on `<img src>` or remote UNC hosts like `file://evil-host/...`),
+ * and delegates all other protocols to `react-markdown`'s `defaultUrlTransform`.
+ */
+export function allowSafeAndFileUrlTransform(url: string, key?: string): string {
+  const trimmed = url.trim();
+  if (/^file:/i.test(trimmed)) {
+    if (
+      (key === undefined || key === "href") &&
+      /^file:\/\/(?:localhost)?\/(?!\/)/i.test(trimmed) &&
+      parseFileLinkHref(trimmed) !== null
+    ) {
+      return trimmed;
+    }
+    return "";
+  }
+  return defaultUrlTransform(url);
 }
 
 /**

@@ -70,6 +70,7 @@ interface ChatComposerProps {
   queuedItems?: QueuedPromptItem[];
   promptTemplates?: PromptTemplate[];
   externalDraftSignal?: { seq: number; text: string; append?: boolean };
+  onConsumeExternalDraft?: (seq: number) => void;
   isZh: boolean;
   onSubmit: (
     mode: ComposerMode,
@@ -116,6 +117,7 @@ export const ChatComposer = memo(function ChatComposer({
   queuedItems = EMPTY_QUEUED,
   promptTemplates = BUILTIN_PROMPT_TEMPLATES,
   externalDraftSignal,
+  onConsumeExternalDraft,
   isZh,
   onSubmit,
   onStopRun,
@@ -174,9 +176,18 @@ export const ChatComposer = memo(function ChatComposer({
     prevTaskIdRef.current = taskId;
 
     const saved = taskId ? draftsByTaskRef.current.get(taskId) : undefined;
-    setText(saved?.text ?? "");
-    setMode(saved?.mode ?? "run");
-    setAttachments(saved?.attachments ?? []);
+    const restoredText = saved?.text ?? "";
+    const restoredMode = saved?.mode ?? "run";
+    const restoredAttachments = saved?.attachments ?? [];
+    liveDraftRef.current = {
+      text: restoredText,
+      mode: restoredMode,
+      attachments: restoredAttachments,
+    };
+    setText(restoredText);
+    setCaretPos(restoredText.length);
+    setMode(restoredMode);
+    setAttachments(restoredAttachments);
     setManualSlashOpen(false);
     setDismissedSlashText(null);
     setManualAtOpen(false);
@@ -259,6 +270,9 @@ export const ChatComposer = memo(function ChatComposer({
     });
   }, []);
 
+  const onConsumeExternalDraftRef = useRef(onConsumeExternalDraft);
+  onConsumeExternalDraftRef.current = onConsumeExternalDraft;
+
   const lastHandledExternalSeqRef = useRef(0);
   useEffect(() => {
     if (!externalDraftSignal || externalDraftSignal.seq <= 0) return;
@@ -284,6 +298,7 @@ export const ChatComposer = memo(function ChatComposer({
         attachments: liveDraftRef.current.attachments,
       });
     }
+    onConsumeExternalDraftRef.current?.(externalDraftSignal.seq);
     if (!disabled) {
       focusInputAtEnd();
     }
@@ -359,17 +374,20 @@ export const ChatComposer = memo(function ChatComposer({
         if (entry.slash === "decision") {
           setMode("decision");
           setText(nextText);
+          setCaretPos(nextText.length);
           focusInputAtEnd();
           return;
         }
         if (entry.slash === "deadend") {
           setMode("deadEnd");
           setText(nextText);
+          setCaretPos(nextText.length);
           focusInputAtEnd();
           return;
         }
         if (detectedSlash) {
           setText(remainder);
+          setCaretPos(remainder.length);
         }
         if (entry.slash === "handoff") {
           onOpenHandoff?.();
@@ -392,10 +410,12 @@ export const ChatComposer = memo(function ChatComposer({
       if (detectedSlash) {
         const nextVal = remainder ? `${interpolated}\n${remainder}` : interpolated;
         setText(nextVal);
+        setCaretPos(nextVal.length);
       } else {
         const trimmedCurr = text.trim();
         const nextVal = trimmedCurr ? `${trimmedCurr}\n\n${interpolated}` : interpolated;
         setText(nextVal);
+        setCaretPos(nextVal.length);
       }
       focusInputAtEnd();
     },
@@ -535,6 +555,7 @@ export const ChatComposer = memo(function ChatComposer({
     setManualAtOpen(false);
     setDismissedAtKey(null);
     setText("");
+    setCaretPos(0);
     if (outgoingAttachments) setAttachments([]);
     void onSubmit(
       mode,
@@ -551,7 +572,10 @@ export const ChatComposer = memo(function ChatComposer({
 
   function handleEditQueued(item: QueuedPromptItem) {
     setMode("run");
-    setText((prev) => (prev.trim() ? `${prev}\n${item.prompt}` : item.prompt));
+    const curr = liveDraftRef.current.text;
+    const nextVal = curr.trim() ? `${curr}\n${item.prompt}` : item.prompt;
+    setText(nextVal);
+    setCaretPos(nextVal.length);
     if (item.attachments?.length) {
       setAttachments((prev) => {
         const ids = new Set(prev.map((a) => a.id));
@@ -559,6 +583,7 @@ export const ChatComposer = memo(function ChatComposer({
       });
     }
     void onRemoveQueued?.(item.id);
+    focusInputAtEnd();
   }
 
   return (
@@ -840,6 +865,12 @@ export const ChatComposer = memo(function ChatComposer({
             onClick={(e) => {
               const target = e.target as HTMLTextAreaElement;
               setCaretPos(target.selectionStart);
+            }}
+            onSelect={(e) => {
+              const target = e.target as HTMLTextAreaElement;
+              if (typeof target.selectionStart === "number") {
+                setCaretPos(target.selectionStart);
+              }
             }}
             onKeyUp={(e) => {
               const target = e.target as HTMLTextAreaElement;
@@ -1297,15 +1328,15 @@ export const ChatComposer = memo(function ChatComposer({
           }
         }}
         onInsertTemplateContent={(content) => {
+          const nextVal = interpolatePromptTemplate(content, {
+            branch: gitBranch,
+            workspace: workspacePath,
+            changedFiles,
+            isZh,
+          });
           setMode("run");
-          setText(
-            interpolatePromptTemplate(content, {
-              branch: gitBranch,
-              workspace: workspacePath,
-              changedFiles,
-              isZh,
-            }),
-          );
+          setText(nextVal);
+          setCaretPos(nextVal.length);
           focusInputAtEnd();
         }}
       />

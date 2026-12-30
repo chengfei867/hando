@@ -1,4 +1,4 @@
-import { memo, useEffect } from "react";
+import { memo, useEffect, useRef } from "react";
 import {
   Box,
   Button,
@@ -71,15 +71,25 @@ export const ShortcutsDialog = memo(function ShortcutsDialog({
   isZh,
 }: ShortcutsDialogProps) {
   const mod = isMacPlatform() ? "⌘" : "Ctrl";
+  const dialogRootRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (dialogRootRef.current?.getAttribute("aria-hidden") === "true") return;
+      const dialogs = document.querySelectorAll('.MuiModal-root:not([aria-hidden="true"])');
+      if (dialogs.length > 1) return;
+      if (
+        dialogs.length === 1 &&
+        dialogRootRef.current &&
+        dialogs[0] !== dialogRootRef.current
+      ) {
+        return;
       }
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -168,6 +178,7 @@ export const ShortcutsDialog = memo(function ShortcutsDialog({
 
   return (
     <Dialog
+      ref={dialogRootRef}
       open={open}
       onClose={onClose}
       fullWidth

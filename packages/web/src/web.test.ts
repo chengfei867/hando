@@ -43,9 +43,11 @@ import {
   formatSubagentActivity,
   formatSubagentDuration,
   formatSubagentStatus,
+  getDefaultInspectSubagent,
   getTaskSessionWatchKey,
   hasActiveSubagent,
   mergeSubagentSummary,
+  rebindPromotedSubagentId,
   shouldWatchTaskSession,
   summarizeSubagents,
 } from "./utils/subagentHelpers.js";
@@ -54,6 +56,7 @@ import {
   interpolatePromptTemplate,
 } from "./utils/slashHelpers.js";
 import {
+  allowSafeAndFileUrlTransform,
   applyAtFileMention,
   detectAtFileToken,
   formatFileCitation,
@@ -1361,4 +1364,138 @@ test("timelineRetryHelpers: resolves preceding user prompt and classifies error/
   );
   // While still running, do not show premature failure banner
   assert.equal(getStandaloneTurnFailureText(importedAbortedItems, 3, true, false), null);
+});
+
+test("allowSafeAndFileUrlTransform & parseFileLinkHref: enforces local-only file:// hrefs and blocks <img src>, UNC hosts, and XSS schemes", () => {
+  // Valid local file:/// and file://localhost/ on href (or undefined key)
+  assert.equal(
+    allowSafeAndFileUrlTransform("file:///Users/a/b.ts#L10", "href"),
+    "file:///Users/a/b.ts#L10",
+  );
+  assert.equal(
+    allowSafeAndFileUrlTransform("  file:///Users/a/b.ts#L10-L25  ", "href"),
+    "file:///Users/a/b.ts#L10-L25",
+  );
+  assert.equal(
+    allowSafeAndFileUrlTransform("file:///Users/a/b.ts#L10"),
+    "file:///Users/a/b.ts#L10",
+  );
+  assert.equal(
+    allowSafeAndFileUrlTransform("file://localhost/Users/a/b.ts#L3", "href"),
+    "file://localhost/Users/a/b.ts#L3",
+  );
+
+  // MUST block file:// on <img src> or any non-href attribute!
+  assert.equal(allowSafeAndFileUrlTransform("file:///Users/a/b.png", "src"), "");
+  assert.equal(allowSafeAndFileUrlTransform("file://localhost/Users/a/b.png", "src"), "");
+
+  // MUST block remote UNC authority/hostname in both allowSafeAndFileUrlTransform and parseFileLinkHref!
+  assert.equal(parseFileLinkHref("file://evil-host/share/a.ts"), null);
+  assert.equal(parseFileLinkHref("file://remote-host/share/a.ts#L10"), null);
+  assert.equal(parseFileLinkHref("file:////evil-host/share/a.ts"), null);
+  assert.equal(allowSafeAndFileUrlTransform("file://evil-host/share/a.ts", "href"), "");
+  assert.equal(allowSafeAndFileUrlTransform("file://evil-host/share/a.ts"), "");
+  assert.equal(allowSafeAndFileUrlTransform("file:////evil-host/share/a.ts", "href"), "");
+
+  // MUST block XSS schemes while preserving standard https:// links
+  assert.equal(allowSafeAndFileUrlTransform("javascript:alert(1)", "href"), "");
+  assert.equal(allowSafeAndFileUrlTransform("JAVASCRIPT:alert(1)"), "");
+  assert.equal(allowSafeAndFileUrlTransform("data:text/html,<script>alert(1)</script>", "href"), "");
+  assert.equal(
+    allowSafeAndFileUrlTransform("https://example.com/docs#intro", "href"),
+    "https://example.com/docs#intro",
+  );
+});
+
+test("rebindPromotedSubagentId: seamlessly promotes pending_* and codex_sub_* IDs to real transcript UUIDs by role/typeName", () => {
+  const existingDone: SubagentSummary = {
+    id: "11111111-1111-4111-8111-111111111111",
+    parentTaskId: "task_1",
+    harnessId: "agy",
+    role: "Protocol Architect",
+    typeName: "self",
+    status: "completed",
+    stepCount: 5,
+    updatedAt: "2026-12-30T05:30:00.000Z",
+  };
+  const pendingFrontend: SubagentSummary = {
+    id: "pending_4_0",
+    parentTaskId: "task_1",
+    harnessId: "agy",
+    role: "Frontend Perf Engineer",
+    typeName: "self",
+    prompt: "Optimize 10k-line FileExplorerStagePane",
+    status: "running",
+    stepCount: 1,
+    updatedAt: "2026-12-30T05:31:00.000Z",
+  };
+  const pendingResearcher: SubagentSummary = {
+    id: "pending_4_1",
+    parentTaskId: "task_1",
+    harnessId: "agy",
+    role: "Security Auditor",
+    typeName: "research",
+    status: "running",
+    stepCount: 1,
+    updatedAt: "2026-12-30T05:31:01.000Z",
+  };
+
+  const prevList = [existingDone, pendingFrontend, pendingResearcher];
+
+  // Unchanged ID stays untouched
+  assert.equal(
+    rebindPromotedSubagentId(prevList, prevList, "pending_4_0"),
+    "pending_4_0",
+  );
+
+  // Simultaneous promotion of two pending_* subagents -> matches the exact inspected one by role!
+  const promotedFrontend: SubagentSummary = {
+    ...pendingFrontend,
+    id: "8d0160e2-224d-4308-98d8-2896b46fb117",
+    stepCount: 4,
+  };
+  const promotedResearcher: SubagentSummary = {
+    ...pendingResearcher,
+    id: "9f998877-3344-4556-8999-aabbccddeeff",
+    stepCount: 3,
+  };
+  const nextList = [existingDone, promotedFrontend, promotedResearcher];
+
+  assert.equal(
+    rebindPromotedSubagentId(prevList, nextList, "pending_4_0"),
+    "8d0160e2-224d-4308-98d8-2896b46fb117",
+  );
+  assert.equal(
+    rebindPromotedSubagentId(prevList, nextList, "pending_4_1"),
+    "9f998877-3344-4556-8999-aabbccddeeff",
+  );
+
+  // Match by typeName when role is empty on placeholder
+  const codexPlaceholder: SubagentSummary = {
+    id: "codex_sub_1_explorer",
+    parentTaskId: "task_2",
+    harnessId: "codex",
+    role: "",
+    typeName: "explorer",
+    status: "running",
+    stepCount: 1,
+    updatedAt: "2026-12-30T05:32:00.000Z",
+  };
+  const codexPromoted: SubagentSummary = {
+    ...codexPlaceholder,
+    id: "019415a0-1234-7000-8000-abcdef012345",
+    role: "Codebase Explorer",
+  };
+  assert.equal(
+    rebindPromotedSubagentId([codexPlaceholder], [codexPromoted], "codex_sub_1_explorer"),
+    "019415a0-1234-7000-8000-abcdef012345",
+  );
+
+  // Fallback to getDefaultInspectSubagent (running first, else first item) when unknown ID disappears
+  assert.equal(getDefaultInspectSubagent(nextList)?.id, "8d0160e2-224d-4308-98d8-2896b46fb117");
+  assert.equal(
+    rebindPromotedSubagentId([existingDone], nextList, "vanished_unknown_id"),
+    "8d0160e2-224d-4308-98d8-2896b46fb117",
+  );
+  assert.equal(rebindPromotedSubagentId(prevList, [], "pending_4_0"), null);
 });

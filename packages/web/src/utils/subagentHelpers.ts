@@ -47,6 +47,97 @@ export function hasActiveSubagent(subagents: SubagentSummary[] | undefined): boo
   return subagents.some((s) => s.status === "running");
 }
 
+export function getDefaultInspectSubagent(
+  subagents: readonly SubagentSummary[] | undefined,
+): SubagentSummary | undefined {
+  if (!subagents || subagents.length === 0) return undefined;
+  return subagents.find((s) => s.status === "running") ?? subagents[0];
+}
+
+/**
+ * Rebinds an open subagent inspector target ID when a temporary placeholder ID
+ * (such as `pending_4_0` or `codex_sub_1_role`) is promoted to its real transcript UUID.
+ */
+export function rebindPromotedSubagentId(
+  prevList: readonly SubagentSummary[],
+  nextList: readonly SubagentSummary[],
+  currentSubagentId: string,
+): string | null {
+  if (!currentSubagentId) {
+    return getDefaultInspectSubagent(nextList)?.id ?? null;
+  }
+  if (nextList.length === 0) {
+    return null;
+  }
+  if (nextList.some((s) => s.id === currentSubagentId)) {
+    return currentSubagentId;
+  }
+
+  const prevIds = new Set(prevList.map((s) => s.id));
+  const newlyAppeared = nextList.filter((s) => !prevIds.has(s.id));
+  const prev = prevList.find((s) => s.id === currentSubagentId);
+
+  if (prev && newlyAppeared.length > 0) {
+    const prevRole = prev.role?.trim().toLowerCase() || "";
+    const prevType = prev.typeName?.trim().toLowerCase() || "";
+    const prevPrompt = prev.prompt?.trim() || "";
+
+    if (prevRole) {
+      const roleMatches = newlyAppeared.filter(
+        (s) => (s.role?.trim().toLowerCase() || "") === prevRole,
+      );
+      if (roleMatches.length === 1) {
+        return roleMatches[0].id;
+      }
+      if (roleMatches.length > 1) {
+        if (prevPrompt) {
+          const promptMatch = roleMatches.find((s) => (s.prompt?.trim() || "") === prevPrompt);
+          if (promptMatch) return promptMatch.id;
+        }
+        if (prevType) {
+          const typeMatch = roleMatches.find(
+            (s) => (s.typeName?.trim().toLowerCase() || "") === prevType,
+          );
+          if (typeMatch) return typeMatch.id;
+        }
+        return roleMatches[0].id;
+      }
+    }
+
+    if (prevType) {
+      const typeMatch = newlyAppeared.find(
+        (s) => (s.typeName?.trim().toLowerCase() || "") === prevType,
+      );
+      if (typeMatch) {
+        return typeMatch.id;
+      }
+    }
+
+    if (prevPrompt) {
+      const promptMatch = newlyAppeared.find((s) => (s.prompt?.trim() || "") === prevPrompt);
+      if (promptMatch) {
+        return promptMatch.id;
+      }
+    }
+
+    if (newlyAppeared.length === 1 && prevList.length === nextList.length) {
+      return newlyAppeared[0].id;
+    }
+  }
+
+  if (prev?.role) {
+    const prevRole = prev.role.trim().toLowerCase();
+    const sameRoleInNext = nextList.find(
+      (s) => (s.role?.trim().toLowerCase() || "") === prevRole,
+    );
+    if (sameRoleInNext) {
+      return sameRoleInNext.id;
+    }
+  }
+
+  return getDefaultInspectSubagent(nextList)?.id ?? null;
+}
+
 export function summarizeSubagents(
   subagents: SubagentSummary[] | undefined,
 ): SubagentGroupSummary {

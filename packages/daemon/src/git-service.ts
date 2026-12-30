@@ -1,6 +1,15 @@
 import { execFile } from "node:child_process";
-import { closeSync, existsSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readlinkSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type {
   GitChangedFile,
@@ -27,7 +36,7 @@ export class GitServiceError extends Error {
 
 function isSameOrSubpath(rootPath: string, candidatePath: string): boolean {
   const rel = relative(rootPath, candidatePath);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 export function isTrustedWorkspacePath(
@@ -36,7 +45,11 @@ export function isTrustedWorkspacePath(
   tasks: TaskWorkspace[],
 ): boolean {
   if (!targetPath || !targetPath.trim()) return false;
-  const resolvedTarget = resolve(targetPath.trim());
+  const candidateRaw =
+    targetPath !== targetPath.trim() && existsSync(resolve(targetPath))
+      ? targetPath
+      : targetPath.trim();
+  const resolvedTarget = resolve(candidateRaw);
   const targetExists = existsSync(resolvedTarget);
   let realTarget: string | undefined;
   if (targetExists) {
@@ -65,7 +78,9 @@ export function isTrustedWorkspacePath(
       }
     }
 
-    const lexicalMatch = isSameOrSubpath(resolvedRoot, resolvedTarget);
+    const lexicalMatch =
+      isSameOrSubpath(resolvedRoot, resolvedTarget) ||
+      Boolean(realRoot && isSameOrSubpath(realRoot, resolvedTarget));
     const realMatch = Boolean(realRoot && realTarget && isSameOrSubpath(realRoot, realTarget));
 
     if (!lexicalMatch && !realMatch) {
@@ -92,55 +107,66 @@ function validateSafeRelativeFilePath(cwd: string, rawRelPath: string): {
   if (typeof rawRelPath !== "string") {
     throw new GitServiceError(400, "file parameter is required");
   }
-  const relPath = rawRelPath.trim();
-  if (!relPath || relPath.includes("\0")) {
+  const trimmedRelPath = rawRelPath.trim();
+  if (!trimmedRelPath || rawRelPath.includes("\0")) {
     throw new GitServiceError(400, "file parameter must be a non-empty relative path");
   }
-  if (relPath.startsWith("-")) {
+  if (trimmedRelPath.startsWith("-")) {
     throw new GitServiceError(400, "file path must not start with '-'");
   }
-  if (isAbsolute(relPath)) {
+  if (isAbsolute(trimmedRelPath) || isAbsolute(rawRelPath)) {
     throw new GitServiceError(400, "file path must be relative to workspace");
   }
 
   const resolvedCwd = resolve(cwd);
+  const relPath =
+    rawRelPath !== trimmedRelPath &&
+    isSameOrSubpath(resolvedCwd, resolve(resolvedCwd, trimmedRelPath)) &&
+    existsSync(resolve(resolvedCwd, rawRelPath))
+      ? rawRelPath
+      : trimmedRelPath;
   const resolvedFile = resolve(resolvedCwd, relPath);
   const prefixWithSep = resolvedCwd.endsWith(sep) ? resolvedCwd : `${resolvedCwd}${sep}`;
   const relCheck = relative(resolvedCwd, resolvedFile);
   if (
     !resolvedFile.startsWith(prefixWithSep) ||
     !relCheck ||
-    relCheck.startsWith("..") ||
+    relCheck === ".." ||
+    relCheck.startsWith(`..${sep}`) ||
     isAbsolute(relCheck)
   ) {
     throw new GitServiceError(400, "Invalid file path outside workspace boundary");
   }
 
-  // Prevent symlink escape when reading file directly from disk
+  // Prevent symlink escape (including dangling symlinks) when reading file directly from disk
   try {
-    if (existsSync(resolvedFile)) {
-      const lst = lstatSync(resolvedFile);
-      if (lst.isSymbolicLink()) {
-        const realCwd = existsSync(resolvedCwd) ? realpathSync(resolvedCwd) : resolvedCwd;
-        const realCwdPrefix = realCwd.endsWith(sep) ? realCwd : `${realCwd}${sep}`;
-        const realFile = realpathSync(resolvedFile);
-        if (!realFile.startsWith(realCwdPrefix)) {
-          throw new GitServiceError(400, "Symlink target points outside workspace boundary");
-        }
-      } else {
-        const realCwd = existsSync(resolvedCwd) ? realpathSync(resolvedCwd) : resolvedCwd;
-        const realCwdPrefix = realCwd.endsWith(sep) ? realCwd : `${realCwd}${sep}`;
-        const realFile = realpathSync(resolvedFile);
-        if (!realFile.startsWith(realCwdPrefix)) {
-          throw new GitServiceError(400, "Resolved file path escapes workspace boundary");
-        }
+    const lst = lstatSync(resolvedFile);
+    const realCwd = existsSync(resolvedCwd) ? realpathSync(resolvedCwd) : resolvedCwd;
+    if (lst.isSymbolicLink()) {
+      const rawLink = readlinkSync(resolvedFile);
+      const linkTarget = isAbsolute(rawLink)
+        ? resolve(rawLink)
+        : resolve(dirname(resolvedFile), rawLink);
+      let realFile = linkTarget;
+      try {
+        realFile = realpathSync(resolvedFile);
+      } catch {
+        // dangling symlink: fall back to checking resolved linkTarget
+      }
+      if (!isSameOrSubpath(realCwd, realFile) && !isSameOrSubpath(resolvedCwd, realFile)) {
+        throw new GitServiceError(400, "Symlink target points outside workspace boundary");
+      }
+    } else {
+      const realFile = realpathSync(resolvedFile);
+      if (!isSameOrSubpath(realCwd, realFile) || realFile === realCwd) {
+        throw new GitServiceError(400, "Resolved file path escapes workspace boundary");
       }
     }
   } catch (err) {
     if (err instanceof GitServiceError) throw err;
   }
 
-  const gitRelPath = relCheck.split("\\").join("/");
+  const gitRelPath = process.platform === "win32" ? relCheck.split("\\").join("/") : relCheck;
   if (gitRelPath.startsWith("-")) {
     throw new GitServiceError(400, "Normalized file path must not start with '-'");
   }

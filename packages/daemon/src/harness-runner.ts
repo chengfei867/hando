@@ -1187,6 +1187,21 @@ export class HarnessRunner {
     return { started: true };
   }
 
+  private recordHarnessSessionId(
+    task: TaskWorkspace,
+    harnessId: HarnessId,
+    rawSessionId: unknown,
+  ): void {
+    if (typeof rawSessionId !== "string") return;
+    const sid = rawSessionId.trim();
+    if (!sid) return;
+    if (task.harnessSessions?.[harnessId] === sid) return;
+    task.harnessSessions = { ...task.harnessSessions, [harnessId]: sid };
+    task.updatedAt = new Date().toISOString();
+    this.store.markDirty();
+    this.callbacks.onTaskUpdated(task);
+  }
+
   private handleClaudeStreamEvent(
     task: TaskWorkspace,
     obj: Record<string, unknown>,
@@ -1206,12 +1221,11 @@ export class HarnessRunner {
     },
   ): void {
     const type = obj.type;
+    if (typeof obj.session_id === "string") {
+      this.recordHarnessSessionId(task, "claude-code", obj.session_id);
+    }
 
     if (type === "system") {
-      if (typeof obj.session_id === "string" && obj.session_id.trim()) {
-        task.harnessSessions = { ...task.harnessSessions, "claude-code": obj.session_id.trim() };
-        this.store.markDirty();
-      }
       if (typeof obj.model === "string") {
         hooks.setModel(obj.model);
       }
@@ -1322,9 +1336,8 @@ export class HarnessRunner {
 
     if (type === "result") {
       hooks.stopThinking();
-      if (typeof obj.session_id === "string" && obj.session_id.trim()) {
-        task.harnessSessions = { ...task.harnessSessions, "claude-code": obj.session_id.trim() };
-        this.store.markDirty();
+      if (typeof obj.session_id === "string") {
+        this.recordHarnessSessionId(task, "claude-code", obj.session_id);
       }
       if (obj.is_error === true) {
         if (!hooks.isAborting()) {
@@ -1379,9 +1392,11 @@ export class HarnessRunner {
   ): void {
     const type = obj.type;
     if (type === "thread.started" && typeof obj.thread_id === "string") {
-      task.harnessSessions = { ...task.harnessSessions, codex: obj.thread_id };
-      this.store.markDirty();
+      this.recordHarnessSessionId(task, "codex", obj.thread_id);
       return;
+    }
+    if (typeof obj.thread_id === "string") {
+      this.recordHarnessSessionId(task, "codex", obj.thread_id);
     }
 
     if (typeof obj.model === "string") {
@@ -1587,9 +1602,8 @@ export class HarnessRunner {
         : typeof obj.session_id === "string"
           ? obj.session_id.trim()
           : "";
-    if (sid && task.harnessSessions?.opencode !== sid) {
-      task.harnessSessions = { ...task.harnessSessions, opencode: sid };
-      this.store.markDirty();
+    if (sid) {
+      this.recordHarnessSessionId(task, "opencode", sid);
     }
 
     if (typeof obj.model === "string") {
@@ -1601,11 +1615,7 @@ export class HarnessRunner {
       obj.part && typeof obj.part === "object" ? (obj.part as Record<string, unknown>) : undefined;
 
     if (part && typeof part.sessionID === "string" && part.sessionID.trim()) {
-      const partSid = part.sessionID.trim();
-      if (task.harnessSessions?.opencode !== partSid) {
-        task.harnessSessions = { ...task.harnessSessions, opencode: partSid };
-        this.store.markDirty();
-      }
+      this.recordHarnessSessionId(task, "opencode", part.sessionID);
     }
     if (part && typeof part.model === "string") {
       hooks.setModel(part.model);
@@ -1744,12 +1754,7 @@ export class HarnessRunner {
   ): void {
     const event = obj.event;
     const saveConversationId = (cid: unknown) => {
-      if (typeof cid === "string" && cid.trim()) {
-        if (task.harnessSessions?.agy !== cid.trim()) {
-          task.harnessSessions = { ...task.harnessSessions, agy: cid.trim() };
-          this.store.markDirty();
-        }
-      }
+      this.recordHarnessSessionId(task, "agy", cid);
     };
 
     saveConversationId(obj.conversation_id);

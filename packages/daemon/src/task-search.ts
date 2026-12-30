@@ -823,6 +823,10 @@ function collectTaskCandidates(
   return candidates;
 }
 
+function normalizeSnippetForDedup(snippet: string): string {
+  return snippet.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
 function selectTopPerTaskCandidates(
   scored: ScoredTaskCandidate[],
   maxPerTask: number,
@@ -837,17 +841,13 @@ function selectTopPerTaskCandidates(
   });
 
   const first = scored[0];
+  const emittedSnippets = new Set<string>([normalizeSnippetForDedup(first.item.snippet)]);
   let bestSecond: ScoredTaskCandidate | undefined;
   let bestSecondSelectionScore = -Infinity;
 
   for (let i = 1; i < scored.length; i++) {
     const cand = scored[i];
-    if (
-      cand.item.matchKind === first.item.matchKind &&
-      cand.item.eventId === first.item.eventId &&
-      cand.item.subagentId === first.item.subagentId &&
-      cand.item.snippet === first.item.snippet
-    ) {
+    if (emittedSnippets.has(normalizeSnippetForDedup(cand.item.snippet))) {
       continue;
     }
 

@@ -346,7 +346,18 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
     registry,
     store,
     {
-      onTaskUpdated: (task) => broadcast({ type: "task_updated", task }),
+      onTaskUpdated: (task) => {
+        if (isShuttingDown) return;
+        broadcast({ type: "task_updated", task });
+        if (
+          task.status === "running" &&
+          task.harnessSessions &&
+          Object.keys(task.harnessSessions).length > 0 &&
+          sessionWatcher?.isWatching(task.id)
+        ) {
+          sessionWatcher.notifyTaskUpdated(task.id);
+        }
+      },
       onEvent: (taskId, event) => broadcast({ type: "task_event", taskId, event }),
       onEventPatch: (taskId, eventId, patch) =>
         broadcast({
@@ -1586,6 +1597,9 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
             store.markDirty();
             broadcast({ type: "task_event", taskId: task.id, event: handoffEvent });
             broadcast({ type: "task_updated", task });
+            if (sessionWatcher.isWatching(task.id)) {
+              sessionWatcher.notifyTaskUpdated(task.id);
+            }
 
             if (body.autoRun) {
               runResult = await runner.runPrompt({

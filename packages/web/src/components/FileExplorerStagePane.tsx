@@ -12,6 +12,7 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
+import { useTheme } from "@mui/material/styles";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
@@ -96,6 +97,101 @@ function tokenizeCodeLine(line: string, enableHighlight: boolean): CodeTokenSpan
   return tokens.length > 0 ? tokens : [{ text: line || " ", kind: "plain" }];
 }
 
+function getTokenColor(kind: CodeTokenSpan["kind"], isDark: boolean): string | undefined {
+  switch (kind) {
+    case "comment":
+      // WCAG AA compliant on #12141A (~5.7:1 contrast ratio)
+      return isDark ? "#8B949E" : "#64748B";
+    case "string":
+      return isDark ? "#86EFAC" : "#15803D";
+    case "keyword":
+      return isDark ? "#93C5FD" : "#1D4ED8";
+    case "number":
+      return isDark ? "#FDBA74" : "#C2410C";
+    default:
+      return undefined;
+  }
+}
+
+interface CodeLineRowProps {
+  lineNumber: number;
+  lineText: string;
+  language: string;
+  isHighlighted: boolean;
+  isRangeStart: boolean;
+  isRangeEnd: boolean;
+  gutterHint: string;
+  isDark: boolean;
+  onLineClick: (lineNumber: number, shiftKey: boolean) => void;
+}
+
+const CODE_ROW_INTRINSIC_STYLE: React.CSSProperties = {
+  contentVisibility: "auto",
+  containIntrinsicSize: "0 19.5px",
+};
+
+const CodeLineRow = memo(function CodeLineRow({
+  lineNumber,
+  lineText,
+  language,
+  isHighlighted,
+  isRangeStart,
+  isRangeEnd,
+  gutterHint,
+  isDark,
+  onLineClick,
+}: CodeLineRowProps) {
+  const lowerLang = language.toLowerCase();
+  const enableHighlight = Boolean(
+    lowerLang && lowerLang !== "plaintext" && lowerLang !== "text",
+  );
+  const spans = useMemo(
+    () => tokenizeCodeLine(lineText, enableHighlight),
+    [lineText, enableHighlight],
+  );
+
+  return (
+    <div
+      data-code-line={lineNumber}
+      data-highlighted={isHighlighted ? "true" : undefined}
+      data-range-start={isRangeStart ? "true" : undefined}
+      data-range-end={isRangeEnd ? "true" : undefined}
+      className="hando-code-row"
+      style={CODE_ROW_INTRINSIC_STYLE}
+    >
+      <span
+        className="hando-code-gutter"
+        title={gutterHint}
+        onClick={(e) => {
+          e.preventDefault();
+          onLineClick(lineNumber, e.shiftKey);
+        }}
+      >
+        {lineNumber}
+      </span>
+
+      <span className="hando-code-text">
+        {spans.map((sp, sIdx) => {
+          if (sp.kind === "plain") {
+            return <span key={sIdx}>{sp.text}</span>;
+          }
+          return (
+            <span
+              key={sIdx}
+              style={{
+                color: getTokenColor(sp.kind, isDark),
+                fontStyle: sp.kind === "comment" ? "italic" : undefined,
+              }}
+            >
+              {sp.text}
+            </span>
+          );
+        })}
+      </span>
+    </div>
+  );
+});
+
 export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   workspacePath,
   openFileRequest,
@@ -103,6 +199,9 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   onCopy,
   isZh,
 }: FileExplorerStagePaneProps) {
+  const theme = useTheme();
+  const isDark = theme.palette.mode === "dark";
+
   const [searchQuery, setSearchQuery] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerActiveIdx, setPickerActiveIdx] = useState(0);
@@ -132,6 +231,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   const searchBoxRootRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const pickerListRef = useRef<HTMLDivElement | null>(null);
+  const initialListRef = useRef<HTMLDivElement | null>(null);
   const codeScrollRef = useRef<HTMLDivElement | null>(null);
   const selectionAnchorRef = useRef<number | null>(null);
   const prevWorkspaceRef = useRef<string>(workspacePath);
@@ -199,14 +299,18 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   }, [searchQuery, pickerOpen]);
 
   useEffect(() => {
-    if (!pickerOpen) return;
-    const container = pickerListRef.current;
-    if (!container) return;
+    const container =
+      pickerOpen && selectedFilePath
+        ? pickerListRef.current
+        : !selectedFilePath
+          ? initialListRef.current
+          : null;
+    if (!container || container.clientWidth === 0) return;
     const el = container.querySelector<HTMLElement>(
       `[data-explorer-file-idx="${pickerActiveIdx}"]`,
     );
     el?.scrollIntoView({ block: "nearest" });
-  }, [pickerOpen, pickerActiveIdx]);
+  }, [pickerOpen, selectedFilePath, pickerActiveIdx]);
 
   // Close floating picker dropdown when clicking outside search area
   useEffect(() => {
@@ -311,12 +415,21 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
       const container = codeScrollRef.current;
       if (!container) return;
       if (clampedLine === 1 && !highlightRange) {
-        container.scrollTop = 0;
+        container.scrollTo({ top: 0, left: 0 });
       } else {
         const lineEl = container.querySelector<HTMLElement>(
           `[data-code-line="${clampedLine}"]`,
         );
-        lineEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+        if (lineEl) {
+          const containerRect = container.getBoundingClientRect();
+          const lineRect = lineEl.getBoundingClientRect();
+          const targetTop =
+            container.scrollTop +
+            (lineRect.top - containerRect.top) -
+            container.clientHeight / 2 +
+            lineRect.height / 2;
+          container.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+        }
       }
       setPendingScrollRange(null);
     });
@@ -331,28 +444,28 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     setPendingScrollRange({ seq: Date.now(), startLine: 1, endLine: 1 });
   }, []);
 
-  const handleLineNumberClick = useCallback(
-    (lineNum: number, shiftKey: boolean) => {
-      if (shiftKey) {
-        const anchor =
-          selectionAnchorRef.current ?? highlightRange?.startLine ?? lineNum;
-        setHighlightRange({
+  const handleLineNumberClick = useCallback((lineNum: number, shiftKey: boolean) => {
+    if (shiftKey) {
+      setHighlightRange((prev) => {
+        const anchor = selectionAnchorRef.current ?? prev?.startLine ?? lineNum;
+        selectionAnchorRef.current = anchor;
+        return {
           startLine: Math.min(anchor, lineNum),
           endLine: Math.max(anchor, lineNum),
-        });
-        return;
-      }
-
-      selectionAnchorRef.current = lineNum;
-      setHighlightRange((prev) => {
-        if (prev && prev.startLine === lineNum && prev.endLine === lineNum) {
-          return null;
-        }
-        return { startLine: lineNum, endLine: lineNum };
+        };
       });
-    },
-    [highlightRange],
-  );
+      return;
+    }
+
+    selectionAnchorRef.current = lineNum;
+    setHighlightRange((prev) => {
+      if (prev && prev.startLine === lineNum && prev.endLine === lineNum) {
+        selectionAnchorRef.current = null;
+        return null;
+      }
+      return { startLine: lineNum, endLine: lineNum };
+    });
+  }, []);
 
   const displayRelativePath = useMemo(() => {
     if (fileData?.path) {
@@ -384,13 +497,32 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     onCiteInChat(citation);
   }, [displayRelativePath, fileData, selectedFilePath, highlightRange, onCiteInChat]);
 
-  const enableSyntaxTint = useMemo(() => {
-    if (!fileData || codeLines.length > 2600) return false;
-    const lang = (fileData.language || "").toLowerCase();
-    return lang !== "plaintext" && lang !== "text";
+  const rowLanguage = useMemo(() => {
+    if (!fileData || codeLines.length > 15000) return "plaintext";
+    return fileData.language || "plaintext";
   }, [fileData, codeLines.length]);
 
   const gutterDigits = Math.max(3, String(codeLines.length || 1).length);
+  const gutterWidthPx = Math.max(46, gutterDigits * 9 + 20);
+  const gutterHint = isZh
+    ? "点击选择该行 · Shift+点击连选区间"
+    : "Click to select line · Shift+click for range";
+
+  const isRangeOutOfPreview = Boolean(
+    fileData &&
+      !fileData.isBinary &&
+      highlightRange &&
+      codeLines.length > 0 &&
+      highlightRange.startLine > codeLines.length,
+  );
+  const isRangePartiallyTruncated = Boolean(
+    fileData?.truncated &&
+      !fileData.isBinary &&
+      highlightRange &&
+      codeLines.length > 0 &&
+      highlightRange.startLine <= codeLines.length &&
+      highlightRange.endLine > codeLines.length,
+  );
 
   return (
     <Box
@@ -655,7 +787,10 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
             )}
           </Stack>
 
-          <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto", p: 0.75 }}>
+          <Box
+            ref={initialListRef}
+            sx={{ flex: 1, minHeight: 0, overflowY: "auto", p: 0.75 }}
+          >
             {!workspacePath ? (
               <Box sx={{ py: 6, px: 2, textAlign: "center" }}>
                 <Typography variant="body2" color="text.secondary">
@@ -690,6 +825,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                   return (
                     <Stack
                       key={entry.path}
+                      data-explorer-file-idx={idx}
                       direction="row"
                       alignItems="center"
                       spacing={1}
@@ -925,6 +1061,27 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                     }}
                   />
                 )}
+                {(isRangeOutOfPreview || isRangePartiallyTruncated) && (
+                  <Chip
+                    size="small"
+                    color="warning"
+                    variant="outlined"
+                    label={
+                      fileData?.truncated && isRangeOutOfPreview
+                        ? isZh
+                          ? `目标行超出 256KB 预览 (仅加载前 ${codeLines.length} 行)`
+                          : `Exceeds 256KB preview (loaded 1–${codeLines.length})`
+                        : isRangePartiallyTruncated
+                          ? isZh
+                            ? `区间部分超出 256KB 预览 (已截取至 L${codeLines.length})`
+                            : `Partially truncated at L${codeLines.length}`
+                          : isZh
+                            ? `目标行超出文件总行数 (${codeLines.length} 行)`
+                            : `Line out of bounds (${codeLines.length} lines)`
+                    }
+                    sx={{ height: 20, fontSize: 10.5, "& .MuiChip-label": { px: 0.7 } }}
+                  />
+                )}
               </Stack>
 
               <Stack direction="row" spacing={0.5} alignItems="center">
@@ -961,21 +1118,29 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
 
                 <Tooltip
                   title={
-                    highlightRange
+                    isRangeOutOfPreview
                       ? isZh
-                        ? `复制高亮区间代码 (L${highlightRange.startLine}${
-                            highlightRange.endLine !== highlightRange.startLine
-                              ? `-L${highlightRange.endLine}`
-                              : ""
-                          })`
-                        : `Copy highlighted lines (L${highlightRange.startLine}${
-                            highlightRange.endLine !== highlightRange.startLine
-                              ? `-L${highlightRange.endLine}`
-                              : ""
-                          })`
-                      : isZh
-                        ? "复制完整文件源码"
-                        : "Copy file code"
+                        ? `目标行超出已加载预览，点击复制当前已加载源码 (1–${codeLines.length} 行)`
+                        : `Target line exceeds loaded preview; click to copy loaded preview (L1–L${codeLines.length})`
+                      : isRangePartiallyTruncated && highlightRange
+                        ? isZh
+                          ? `复制可用高亮区间代码 (L${highlightRange.startLine}-L${codeLines.length})`
+                          : `Copy available highlighted lines (L${highlightRange.startLine}-L${codeLines.length})`
+                        : highlightRange
+                          ? isZh
+                            ? `复制高亮区间代码 (L${highlightRange.startLine}${
+                                highlightRange.endLine !== highlightRange.startLine
+                                  ? `-L${highlightRange.endLine}`
+                                  : ""
+                              })`
+                            : `Copy highlighted lines (L${highlightRange.startLine}${
+                                highlightRange.endLine !== highlightRange.startLine
+                                  ? `-L${highlightRange.endLine}`
+                                  : ""
+                              })`
+                          : isZh
+                            ? "复制完整文件源码"
+                            : "Copy file code"
                   }
                 >
                   <span>
@@ -992,14 +1157,16 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                       }
                       onClick={() => {
                         if (!fileData) return;
-                        if (highlightRange && codeLines.length > 0) {
+                        if (
+                          highlightRange &&
+                          codeLines.length > 0 &&
+                          highlightRange.startLine <= codeLines.length
+                        ) {
+                          const clampedEnd = Math.min(codeLines.length, highlightRange.endLine);
                           const snippet = codeLines
-                            .slice(
-                              Math.max(0, highlightRange.startLine - 1),
-                              highlightRange.endLine,
-                            )
+                            .slice(Math.max(0, highlightRange.startLine - 1), clampedEnd)
                             .join("\n");
-                          triggerCopyFeedback("code", snippet);
+                          triggerCopyFeedback("code", snippet || fileData.content);
                         } else {
                           triggerCopyFeedback("code", fileData.content);
                         }
@@ -1128,6 +1295,70 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                   fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
                   fontSize: 12,
                   lineHeight: 1.62,
+                  "& .hando-code-row": {
+                    display: "grid",
+                    gridTemplateColumns: `${gutterWidthPx}px minmax(0, 1fr)`,
+                    alignItems: "stretch",
+                    borderLeft: "3px solid transparent",
+                  },
+                  "& .hando-code-row:hover": {
+                    bgcolor: isDark ? "rgba(255,255,255,0.025)" : "rgba(15,23,42,0.022)",
+                  },
+                  "& .hando-code-row[data-highlighted='true']": {
+                    borderLeftColor: "#F59E0B",
+                    bgcolor: isDark
+                      ? "rgba(251, 191, 36, 0.13)"
+                      : "rgba(245, 158, 11, 0.12)",
+                  },
+                  "& .hando-code-row[data-highlighted='true'][data-range-start='true']": {
+                    boxShadow: isDark
+                      ? "inset 0 1px 0 rgba(251, 191, 36, 0.24)"
+                      : "inset 0 1px 0 rgba(245, 158, 11, 0.22)",
+                  },
+                  "& .hando-code-row[data-highlighted='true'][data-range-end='true']": {
+                    boxShadow: isDark
+                      ? "inset 0 -1px 0 rgba(251, 191, 36, 0.24)"
+                      : "inset 0 -1px 0 rgba(245, 158, 11, 0.22)",
+                  },
+                  "& .hando-code-row[data-highlighted='true'][data-range-start='true'][data-range-end='true']": {
+                    boxShadow: isDark
+                      ? "inset 0 1px 0 rgba(251, 191, 36, 0.24), inset 0 -1px 0 rgba(251, 191, 36, 0.24)"
+                      : "inset 0 1px 0 rgba(245, 158, 11, 0.22), inset 0 -1px 0 rgba(245, 158, 11, 0.22)",
+                  },
+                  "& .hando-code-row[data-highlighted='true']:hover": {
+                    bgcolor: isDark
+                      ? "rgba(251, 191, 36, 0.18)"
+                      : "rgba(245, 158, 11, 0.17)",
+                  },
+                  "& .hando-code-gutter": {
+                    px: 1,
+                    textAlign: "right",
+                    userSelect: "none",
+                    cursor: "pointer",
+                    fontSize: 11,
+                    fontWeight: 400,
+                    color: "text.disabled",
+                    borderRight: "1px solid",
+                    borderColor: "divider",
+                    bgcolor: isDark
+                      ? "rgba(255,255,255,0.014)"
+                      : "rgba(15,23,42,0.015)",
+                  },
+                  "& .hando-code-row[data-highlighted='true'] .hando-code-gutter": {
+                    fontWeight: 700,
+                    color: isDark ? "#FCD34D" : "#B45309",
+                    bgcolor: isDark
+                      ? "rgba(251, 191, 36, 0.18)"
+                      : "rgba(245, 158, 11, 0.16)",
+                  },
+                  "& .hando-code-gutter:hover": {
+                    color: "primary.main",
+                  },
+                  "& .hando-code-text": {
+                    px: 1.5,
+                    whiteSpace: "pre",
+                    color: "text.primary",
+                  },
                 }}
               >
                 {codeLines.map((lineText, idx) => {
@@ -1136,128 +1367,24 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                     highlightRange !== null &&
                     lineNum >= highlightRange.startLine &&
                     lineNum <= highlightRange.endLine;
-                  const spans = tokenizeCodeLine(lineText, enableSyntaxTint);
+                  const isRangeStart =
+                    isHighlighted && lineNum === highlightRange!.startLine;
+                  const isRangeEnd =
+                    isHighlighted && lineNum === highlightRange!.endLine;
 
                   return (
-                    <Box
+                    <CodeLineRow
                       key={lineNum}
-                      data-code-line={lineNum}
-                      sx={{
-                        display: "grid",
-                        gridTemplateColumns: `${Math.max(46, gutterDigits * 9 + 20)}px minmax(0, 1fr)`,
-                        alignItems: "stretch",
-                        borderLeft: "3px solid",
-                        borderLeftColor: isHighlighted ? "#F59E0B" : "transparent",
-                        bgcolor: (t) => {
-                          if (!isHighlighted) return "transparent";
-                          return t.palette.mode === "dark"
-                            ? "rgba(251, 191, 36, 0.13)"
-                            : "rgba(245, 158, 11, 0.12)";
-                        },
-                        "&:hover": {
-                          bgcolor: (t) => {
-                            if (isHighlighted) {
-                              return t.palette.mode === "dark"
-                                ? "rgba(251, 191, 36, 0.18)"
-                                : "rgba(245, 158, 11, 0.17)";
-                            }
-                            return t.palette.mode === "dark"
-                              ? "rgba(255,255,255,0.025)"
-                              : "rgba(15,23,42,0.022)";
-                          },
-                        },
-                      }}
-                    >
-                      {/* Clickable Line Number Gutter (Click single, Shift+Click range) */}
-                      <Tooltip
-                        title={
-                          isZh
-                            ? "点击选择该行 · Shift+点击连选区间"
-                            : "Click to select line · Shift+click for range"
-                        }
-                        placement="left"
-                        enterDelay={700}
-                      >
-                        <Box
-                          component="span"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            handleLineNumberClick(lineNum, e.shiftKey);
-                          }}
-                          sx={{
-                            px: 1,
-                            textAlign: "right",
-                            userSelect: "none",
-                            cursor: "pointer",
-                            fontSize: 11,
-                            fontWeight: isHighlighted ? 700 : 400,
-                            color: (t) =>
-                              isHighlighted
-                                ? t.palette.mode === "dark"
-                                  ? "#FCD34D"
-                                  : "#B45309"
-                                : "text.disabled",
-                            borderRight: "1px solid",
-                            borderColor: "divider",
-                            bgcolor: (t) =>
-                              isHighlighted
-                                ? t.palette.mode === "dark"
-                                  ? "rgba(251, 191, 36, 0.18)"
-                                  : "rgba(245, 158, 11, 0.16)"
-                                : t.palette.mode === "dark"
-                                  ? "rgba(255,255,255,0.014)"
-                                  : "rgba(15,23,42,0.015)",
-                            "&:hover": {
-                              color: "primary.main",
-                            },
-                          }}
-                        >
-                          {lineNum}
-                        </Box>
-                      </Tooltip>
-
-                      {/* Monospace Code Content */}
-                      <Box
-                        component="span"
-                        sx={{
-                          px: 1.5,
-                          whiteSpace: "pre",
-                          color: "text.primary",
-                        }}
-                      >
-                        {spans.map((sp, sIdx) => {
-                          if (sp.kind === "plain") {
-                            return <span key={sIdx}>{sp.text}</span>;
-                          }
-                          return (
-                            <Box
-                              key={sIdx}
-                              component="span"
-                              sx={{
-                                color: (t) => {
-                                  const dark = t.palette.mode === "dark";
-                                  switch (sp.kind) {
-                                    case "comment":
-                                      return dark ? "#6B7280" : "#64748B";
-                                    case "string":
-                                      return dark ? "#86EFAC" : "#15803D";
-                                    case "keyword":
-                                      return dark ? "#93C5FD" : "#1D4ED8";
-                                    case "number":
-                                      return dark ? "#FDBA74" : "#C2410C";
-                                    default:
-                                      return t.palette.text.primary;
-                                  }
-                                },
-                                fontStyle: sp.kind === "comment" ? "italic" : "normal",
-                              }}
-                            >
-                              {sp.text}
-                            </Box>
-                          );
-                        })}
-                      </Box>
-                    </Box>
+                      lineNumber={lineNum}
+                      lineText={lineText}
+                      language={rowLanguage}
+                      isHighlighted={isHighlighted}
+                      isRangeStart={isRangeStart}
+                      isRangeEnd={isRangeEnd}
+                      gutterHint={gutterHint}
+                      isDark={isDark}
+                      onLineClick={handleLineNumberClick}
+                    />
                   );
                 })}
               </Box>
