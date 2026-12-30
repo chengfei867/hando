@@ -53,6 +53,7 @@ interface ForkCompareDialogProps {
     leftTask: TaskWorkspace;
     rightTask: TaskWorkspace;
   }) => void;
+  onOpenArena?: (groupId: string) => void;
   onSelectTask: (taskId: string) => void;
   getHarnessLabel: (id: HarnessId) => string;
   isZh: boolean;
@@ -99,6 +100,7 @@ export function ForkCompareDialog({
   forkGroups,
   onClose,
   onForkCreated,
+  onOpenArena,
   onSelectTask,
   getHarnessLabel,
   isZh,
@@ -732,23 +734,38 @@ export function ForkCompareDialog({
               <>
                 <Divider />
                 <Stack spacing={1.5}>
-                  <Stack direction="row" alignItems="center" justifyContent="space-between">
+                  <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
                     <Typography variant="subtitle2">
-                      {isZh ? "分叉对比结果（已同步在左侧目录展示）" : "Comparison Results"}
+                      {isZh ? "已有分叉对比组（可进入主画布双栏竞技场并排审阅）" : "Existing Fork Comparisons"}
                     </Typography>
-                    {forkGroups.length > 1 && (
-                      <Select
-                        size="small"
-                        value={activeGroup.id}
-                        onChange={(e) => setActiveGroupId(e.target.value)}
-                      >
-                        {forkGroups.map((g) => (
-                          <MenuItem key={g.id} value={g.id}>
-                            {g.prompt.slice(0, 32)}
-                          </MenuItem>
-                        ))}
-                      </Select>
-                    )}
+                    <Stack direction="row" spacing={1} alignItems="center">
+                      {forkGroups.length > 1 && (
+                        <Select
+                          size="small"
+                          value={activeGroup.id}
+                          onChange={(e) => setActiveGroupId(e.target.value)}
+                        >
+                          {forkGroups.map((g) => (
+                            <MenuItem key={g.id} value={g.id}>
+                              {g.prompt.slice(0, 32)}
+                            </MenuItem>
+                          ))}
+                        </Select>
+                      )}
+                      {onOpenArena && (
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          startIcon={<CallSplitRoundedIcon />}
+                          onClick={() => {
+                            onOpenArena(activeGroup.id);
+                            onClose();
+                          }}
+                        >
+                          {isZh ? "进入双栏竞技场" : "Open Arena"}
+                        </Button>
+                      )}
+                    </Stack>
                   </Stack>
                   <Stack direction={{ xs: "column", md: "row" }} spacing={2}>
                     {renderTaskColumn(leftTask, "A")}

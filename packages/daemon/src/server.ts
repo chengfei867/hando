@@ -45,6 +45,7 @@ import { PtyManager } from "./pty-manager.js";
 import { materializeImportedTask, scanExternalSessions } from "./session-importer.js";
 import { SessionWatcher } from "./session-watcher.js";
 import { StateStore } from "./store.js";
+import { renderTaskArchiveMarkdown, type TaskArchivePayload } from "./task-exporter.js";
 import { createTaskWorktree, removeTaskWorktree } from "./worktree-manager.js";
 
 export interface DaemonOptions {
@@ -688,13 +689,68 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         return;
       }
 
-      const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(run|stop|sync))?$/);
+      const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(run|stop|sync|export))?$/);
       if (taskMatch) {
         const taskId = decodeURIComponent(taskMatch[1]);
         const subAction = taskMatch[2];
         const task = store.getTask(taskId);
         if (!task) {
           sendJson(res, 404, { error: "Task not found" });
+          return;
+        }
+
+        if (req.method === "GET" && subAction === "export") {
+          const rawFormat = url.searchParams.get("format")?.trim().toLowerCase();
+          if (
+            rawFormat &&
+            rawFormat !== "markdown" &&
+            rawFormat !== "md" &&
+            rawFormat !== "json"
+          ) {
+            sendJson(res, 400, { error: "Unsupported format; expected 'markdown' or 'json'" });
+            return;
+          }
+          const format = rawFormat === "json" ? "json" : "markdown";
+          const locale: HandoffLocale =
+            url.searchParams.get("locale")?.trim().toLowerCase() === "en" ? "en" : "zh";
+          const safeId = task.id.replace(/[^a-zA-Z0-9_-]/g, "_") || "session";
+          const forkGroup =
+            (task.forkGroupId ? store.getForkGroup(task.forkGroupId) : undefined) ??
+            store
+              .getForkGroups()
+              .find((g) => g.leftTaskId === task.id || g.rightTaskId === task.id) ??
+            null;
+
+          const archivePayload: TaskArchivePayload = {
+            exportedAt: new Date().toISOString(),
+            task,
+            events: store.getEvents(task.id),
+            forkGroup,
+          };
+
+          if (format === "json") {
+            const jsonBytes = Buffer.from(JSON.stringify(archivePayload, null, 2), "utf-8");
+            res.writeHead(200, {
+              "content-type": "application/json; charset=utf-8",
+              "content-length": String(jsonBytes.length),
+              "content-disposition": `attachment; filename="hando-${safeId}.json"`,
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+            });
+            res.end(jsonBytes);
+            return;
+          }
+
+          const markdown = renderTaskArchiveMarkdown(archivePayload, locale);
+          const mdBytes = Buffer.from(markdown, "utf-8");
+          res.writeHead(200, {
+            "content-type": "text/markdown; charset=utf-8",
+            "content-length": String(mdBytes.length),
+            "content-disposition": `attachment; filename="hando-${safeId}.md"`,
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          });
+          res.end(mdBytes);
           return;
         }
 

@@ -32,7 +32,9 @@ import TranslateRoundedIcon from "@mui/icons-material/TranslateRounded";
 import HelpOutlineRoundedIcon from "@mui/icons-material/HelpOutlineRounded";
 import KeyboardReturnRoundedIcon from "@mui/icons-material/KeyboardReturnRounded";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
+import EmojiEventsRoundedIcon from "@mui/icons-material/EmojiEventsRounded";
 import type {
+  ForkCompareGroup,
   HarnessDetectionResult,
   HarnessId,
   StageTab,
@@ -59,6 +61,8 @@ interface CommandPaletteDialogProps {
   open: boolean;
   onClose: () => void;
   tasks: TaskWorkspace[];
+  forkGroups?: ForkCompareGroup[];
+  activeArenaGroupId?: string | null;
   selectedTask: TaskWorkspace | null;
   taskStatusMap: Record<string, EffectiveTaskStatus>;
   latestTimestampByTask: Record<string, string>;
@@ -73,6 +77,8 @@ interface CommandPaletteDialogProps {
   onImportSessions: () => void;
   onOpenHandoff: () => void;
   onOpenFork: () => void;
+  onOpenForkGroup?: (groupId: string) => void;
+  onExitArena?: () => void;
   onSwitchHarness: (harnessId: HarnessId) => void;
   onOpenModelSettings: () => void;
   onRefreshQuotas: () => void;
@@ -124,6 +130,8 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
   open,
   onClose,
   tasks,
+  forkGroups = [],
+  activeArenaGroupId = null,
   selectedTask,
   taskStatusMap,
   latestTimestampByTask,
@@ -138,6 +146,8 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
   onImportSessions,
   onOpenHandoff,
   onOpenFork,
+  onOpenForkGroup,
+  onExitArena,
   onSwitchHarness,
   onOpenModelSettings,
   onRefreshQuotas,
@@ -307,10 +317,58 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       subtitle: isZh
         ? "让两个 Agent 在独立 Git Worktree 并行解题对比"
         : "Run two agents side-by-side in isolated Git worktrees",
-      searchText: "fork compare ab parallel worktree 分叉 对比 并行 双分支",
+      searchText: "fork compare ab parallel worktree arena 分叉 对比 并行 双分支 竞技场",
       icon: <CallSplitRoundedIcon fontSize="small" color="primary" />,
       onExecute: onOpenFork,
     });
+
+    if (activeArenaGroupId && onExitArena) {
+      items.push({
+        id: "act:exit-fork-arena",
+        group: "agent",
+        title: isZh ? "退出并排分叉对比竞技场" : "Exit Fork Compare Arena",
+        subtitle: isZh ? "返回单栏 Agent 会话视图" : "Return to single-column session view",
+        searchText: "exit close fork arena single view 退出 关闭 并排 分叉 对比 竞技场 单栏",
+        icon: <CloseRoundedIcon fontSize="small" />,
+        onExecute: onExitArena,
+      });
+    }
+
+    if (onOpenForkGroup && forkGroups.length > 0) {
+      for (const group of forkGroups) {
+        const leftT = tasks.find((t) => t.id === group.leftTaskId);
+        const rightT = tasks.find((t) => t.id === group.rightTaskId);
+        const leftLabel = leftT ? getHarnessLabel(leftT.activeHarnessId) : "Branch A";
+        const rightLabel = rightT ? getHarnessLabel(rightT.activeHarnessId) : "Branch B";
+        const isCurrentArena = activeArenaGroupId === group.id;
+
+        items.push({
+          id: `arena:${group.id}`,
+          group: "sessions",
+          title: isZh
+            ? `分叉对比竞技场：${group.prompt}`
+            : `Fork Arena: ${group.prompt}`,
+          subtitle: `${leftLabel} vs ${rightLabel}`,
+          searchText: `fork arena compare ab 分叉 对比 竞技场 并排 ${group.prompt} ${leftLabel} ${rightLabel}`.toLowerCase(),
+          icon: <CallSplitRoundedIcon fontSize="small" color="primary" />,
+          badge: (
+            <Stack direction="row" spacing={0.5} alignItems="center">
+              {group.winnerTaskId && (
+                <EmojiEventsRoundedIcon sx={{ fontSize: 15, color: "#F59E0B" }} />
+              )}
+              <Chip
+                size="small"
+                variant={isCurrentArena ? "filled" : "outlined"}
+                color={isCurrentArena ? "primary" : "default"}
+                label={isCurrentArena ? (isZh ? "当前竞技场" : "Active Arena") : "A vs B"}
+                sx={{ height: 19, fontSize: 10, "& .MuiChip-label": { px: 0.65 } }}
+              />
+            </Stack>
+          ),
+          onExecute: () => onOpenForkGroup(group.id),
+        });
+      }
+    }
 
     if (selectedTask) {
       for (const h of installedHarnesses) {
@@ -505,6 +563,9 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
   }, [
     tokens.length,
     sortedTasks,
+    tasks,
+    forkGroups,
+    activeArenaGroupId,
     taskStatusMap,
     selectedTask,
     installedHarnesses,
@@ -518,6 +579,8 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     onImportSessions,
     onOpenHandoff,
     onOpenFork,
+    onOpenForkGroup,
+    onExitArena,
     onSwitchHarness,
     onOpenModelSettings,
     onRefreshQuotas,

@@ -50,6 +50,7 @@ interface ChatComposerProps {
   harnessLabel: string;
   queuedItems?: QueuedPromptItem[];
   promptTemplates?: PromptTemplate[];
+  externalDraftSignal?: { seq: number; text: string };
   isZh: boolean;
   onSubmit: (
     mode: ComposerMode,
@@ -115,6 +116,7 @@ export const ChatComposer = memo(function ChatComposer({
   harnessLabel,
   queuedItems = EMPTY_QUEUED,
   promptTemplates = BUILTIN_PROMPT_TEMPLATES,
+  externalDraftSignal,
   isZh,
   onSubmit,
   onStopRun,
@@ -222,6 +224,28 @@ export const ChatComposer = memo(function ChatComposer({
       }
     });
   }, []);
+
+  const lastHandledExternalSeqRef = useRef(0);
+  useEffect(() => {
+    if (!externalDraftSignal || externalDraftSignal.seq <= 0) return;
+    if (externalDraftSignal.seq === lastHandledExternalSeqRef.current) return;
+    lastHandledExternalSeqRef.current = externalDraftSignal.seq;
+
+    setMode("run");
+    setManualSlashOpen(false);
+    setDismissedSlashText(null);
+    setText(externalDraftSignal.text);
+    if (taskId) {
+      draftsByTaskRef.current.set(taskId, {
+        text: externalDraftSignal.text,
+        mode: "run",
+        attachments: liveDraftRef.current.attachments,
+      });
+    }
+    if (!disabled) {
+      focusInputAtEnd();
+    }
+  }, [externalDraftSignal, disabled, taskId, focusInputAtEnd]);
 
   const handleApplySlashEntry = useCallback(
     (entry: SlashMenuEntry) => {

@@ -14,6 +14,8 @@
     "dev:daemon": "pnpm --filter @hando/daemon dev",
     "dev:web": "pnpm --filter @hando/web dev",
     "build": "pnpm -r --workspace-concurrency=1 build",
+    "start": "pnpm --filter @hando/daemon start",
+    "start:prod": "pnpm build && pnpm --filter @hando/daemon start",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test"
   },

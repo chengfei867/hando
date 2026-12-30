@@ -1,0 +1,448 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import type {
+  HarnessQuotaSnapshot,
+  TaskWorkspace,
+  UnifiedEvent,
+} from "@hando/protocol";
+import {
+  FALLBACK_HARNESS_LABELS,
+  formatTaskStatus,
+  localizeQuickRootLabel,
+  localizeQuotaSnapshot,
+} from "./i18n.js";
+import { parseUnifiedDiff } from "./utils/parseUnifiedDiff.js";
+import { groupTimelineEvents } from "./utils/groupTimelineEvents.js";
+import {
+  buildSessionMarkdown,
+  matchTimelineItems,
+  sanitizeMarkdownFilename,
+} from "./utils/exportSessionMarkdown.js";
+
+test("i18n: localizeQuotaSnapshot translates buckets, metrics, summaries, and notes accurately", () => {
+  assert.equal(localizeQuotaSnapshot(undefined, false), undefined);
+
+  const rawSnap: HarnessQuotaSnapshot = {
+    harnessId: "agy",
+    status: "ok",
+    summary: "周 72% · 每日 85% · 今日 128k tok",
+    primaryPercent: 72,
+    planLabel: "API / 代理模式",
+    buckets: [
+      { id: "b_5h", label: "5 小时剩余", remainingPercent: 84 },
+      { id: "b_wk", label: "每周剩余", remainingPercent: 72 },
+    ],
+    metrics: [
+      { label: "今日用量", value: "128k", sublabel: "输出 24.5k · 缓存 92k" },
+      { label: "近 7 日", value: "1.4M", sublabel: "3 个活跃会话" },
+      { label: "最近上下文", value: "64k", sublabel: "1 次模型回复" },
+      { label: "主窗口剩余", value: "84%", sublabel: "占比 16%" },
+    ],
+    note: "未检测到 agy / duagy 可执行文件",
+    checkedAt: "2026-12-30T03:00:00.000Z",
+  };
+
+  // Chinese mode scrubs internal binary shorthand while preserving Chinese labels
+  const zhSnap = localizeQuotaSnapshot(rawSnap, true);
+  assert.ok(zhSnap);
+  assert.equal(zhSnap.buckets[0].label, "5 小时剩余");
+  assert.equal(zhSnap.note, "未检测到 Antigravity CLI 可执行文件");
+
+  // English mode translates all quota fields cleanly
+  const enSnap = localizeQuotaSnapshot(rawSnap, false);
+  assert.ok(enSnap);
+  assert.equal(enSnap.planLabel, "API / Proxy");
+  assert.equal(enSnap.summary, "Wk 72% · Daily 85% · Today 128k tok");
+  assert.equal(enSnap.buckets[0].label, "5h Remaining");
+  assert.equal(enSnap.buckets[1].label, "Weekly Remaining");
+  assert.equal(enSnap.metrics[0].label, "Today");
+  assert.equal(enSnap.metrics[0].sublabel, "Out 24.5k · Cache 92k");
+  assert.equal(enSnap.metrics[1].label, "Last 7 Days");
+  assert.equal(enSnap.metrics[1].sublabel, "3 active sessions");
+  assert.equal(enSnap.metrics[2].label, "Latest Context");
+  assert.equal(enSnap.metrics[2].sublabel, "1 model turn");
+  assert.equal(enSnap.metrics[3].sublabel, "16% used");
+  assert.equal(enSnap.note, "Antigravity CLI binary was not detected on PATH.");
+});
+
+test("i18n: formatTaskStatus and localizeQuickRootLabel support zh and en", () => {
+  assert.equal(formatTaskStatus("idle", true), "空闲");
+  assert.equal(formatTaskStatus("idle", false), "Idle");
+  assert.equal(formatTaskStatus("running", true), "运行中");
+  assert.equal(formatTaskStatus("running", false), "Running");
+  assert.equal(formatTaskStatus("waiting_approval", true), "待审批");
+  assert.equal(formatTaskStatus("waiting_approval", false), "Awaiting Approval");
+  assert.equal(formatTaskStatus("blocked", true), "已阻塞");
+  assert.equal(formatTaskStatus("blocked", false), "Blocked");
+  assert.equal(formatTaskStatus("completed", true), "已完成");
+  assert.equal(formatTaskStatus("completed", false), "Completed");
+  assert.equal(formatTaskStatus("failed", true), "执行失败");
+  assert.equal(formatTaskStatus("failed", false), "Failed");
+
+  assert.equal(localizeQuickRootLabel("当前工作区", false), "Current Workspace");
+  assert.equal(localizeQuickRootLabel("主目录 (~)", false), "Home (~)");
+  assert.equal(localizeQuickRootLabel("当前工作区", true), "当前工作区");
+  assert.equal(localizeQuickRootLabel("hando", false), "hando");
+});
+
+test("parseUnifiedDiff: computes dual line numbers and +/- stats across multiple hunks", () => {
+  const multiHunkDiff = [
+    "diff --git a/src/server.ts b/src/server.ts",
+    "index 1234567..89abcde 100644",
+    "--- a/src/server.ts",
+    "+++ b/src/server.ts",
+    "@@ -10,4 +10,5 @@ function bootstrap() {",
+    " const host = '127.0.0.1';",
+    "-const port = 3000;",
+    "+const port = 4310;",
+    "+const strictOrigin = true;",
+    " return { host, port };",
+    " }",
+    "@@ -40,3 +41,2 @@ export function shutdown() {",
+    " closeSockets();",
+    "-console.log('debug shutdown');",
+    " return true;",
+    "\\ No newline at end of file",
+  ].join("\n");
+
+  const parsed = parseUnifiedDiff(multiHunkDiff);
+  assert.equal(parsed.oldPath, "src/server.ts");
+  assert.equal(parsed.newPath, "src/server.ts");
+  assert.equal(parsed.isRenamed, false);
+  assert.equal(parsed.isNewFile, false);
+  assert.equal(parsed.isBinary, false);
+  assert.equal(parsed.additions, 2);
+  assert.equal(parsed.deletions, 2);
+  assert.equal(parsed.hunks.length, 2);
+
+  const [h1, h2] = parsed.hunks;
+  assert.equal(h1.oldStart, 10);
+  assert.equal(h1.oldCount, 4);
+  assert.equal(h1.newStart, 10);
+  assert.equal(h1.newCount, 5);
+  assert.equal(h1.sectionHint, "function bootstrap() {");
+
+  assert.deepEqual(
+    h1.lines.map((l) => [l.type, l.oldLine ?? null, l.newLine ?? null, l.content]),
+    [
+      ["ctx", 10, 10, "const host = '127.0.0.1';"],
+      ["del", 11, null, "const port = 3000;"],
+      ["add", null, 11, "const port = 4310;"],
+      ["add", null, 12, "const strictOrigin = true;"],
+      ["ctx", 12, 13, "return { host, port };"],
+      ["ctx", 13, 14, "}"],
+    ],
+  );
+
+  assert.equal(h2.oldStart, 40);
+  assert.equal(h2.newStart, 41);
+  assert.deepEqual(
+    h2.lines.map((l) => [l.type, l.oldLine ?? null, l.newLine ?? null, l.content]),
+    [
+      ["ctx", 40, 41, "closeSockets();"],
+      ["del", 41, null, "console.log('debug shutdown');"],
+      ["ctx", 42, 42, "return true;"],
+      ["meta", null, null, "\\ No newline at end of file"],
+    ],
+  );
+});
+
+test("parseUnifiedDiff: parses untracked/new files, renames, and binary notices", () => {
+  const untrackedDiff = [
+    "diff --git a/src/utils/newHelper.ts b/src/utils/newHelper.ts",
+    "new file mode 100644",
+    "--- /dev/null",
+    "+++ b/src/utils/newHelper.ts",
+    "@@ -0,0 +1,3 @@",
+    "+export const VERSION = 1;",
+    "+export function ping() {",
+    "+  return 'pong';",
+    ",",
+  ]
+    .slice(0, -1)
+    .join("\n");
+
+  const parsedNew = parseUnifiedDiff(untrackedDiff);
+  assert.equal(parsedNew.isNewFile, true);
+  assert.equal(parsedNew.oldPath, undefined);
+  assert.equal(parsedNew.newPath, "src/utils/newHelper.ts");
+  assert.equal(parsedNew.additions, 3);
+  assert.equal(parsedNew.deletions, 0);
+  assert.deepEqual(
+    parsedNew.hunks[0].lines.map((l) => [l.type, l.oldLine ?? null, l.newLine ?? null]),
+    [
+      ["add", null, 1],
+      ["add", null, 2],
+      ["add", null, 3],
+    ],
+  );
+
+  const renameDiff = [
+    "diff --git a/src/legacy.ts b/src/modern.ts",
+    "similarity index 91%",
+    "rename from src/legacy.ts",
+    "rename to src/modern.ts",
+    "--- a/src/legacy.ts",
+    "+++ b/src/modern.ts",
+    "@@ -1,2 +1,2 @@",
+    "-export const legacy = true;",
+    "+export const modern = true;",
+    " export const shared = 42;",
+  ].join("\n");
+
+  const parsedRename = parseUnifiedDiff(renameDiff);
+  assert.equal(parsedRename.isRenamed, true);
+  assert.equal(parsedRename.oldPath, "src/legacy.ts");
+  assert.equal(parsedRename.newPath, "src/modern.ts");
+  assert.equal(parsedRename.additions, 1);
+  assert.equal(parsedRename.deletions, 1);
+
+  const binaryDiff = [
+    "diff --git a/assets/icon.png b/assets/icon.png",
+    "Binary files a/assets/icon.png and b/assets/icon.png differ",
+  ].join("\n");
+  assert.equal(parseUnifiedDiff(binaryDiff).isBinary, true);
+  assert.deepEqual(parseUnifiedDiff("").hunks, []);
+});
+
+test("groupTimelineEvents: merges thinking/tool traces and preserves object reference identity for unchanged historical turns", () => {
+  const user1: UnifiedEvent = {
+    id: "u1",
+    taskId: "t_cache",
+    harnessId: "claude-code",
+    timestamp: "2026-12-30T01:00:00.000Z",
+    type: "user_message",
+    content: "检查鉴权中间件并修复边界条件",
+  };
+  const think1: UnifiedEvent = {
+    id: "a1_think",
+    taskId: "t_cache",
+    harnessId: "claude-code",
+    timestamp: "2026-12-30T01:00:01.000Z",
+    type: "assistant_message",
+    thinking: "先阅读 auth.ts 并运行现有测试",
+    content: "",
+    model: "claude-sonnet-4-5",
+  };
+  const toolCall1: UnifiedEvent = {
+    id: "tc1",
+    taskId: "t_cache",
+    harnessId: "claude-code",
+    timestamp: "2026-12-30T01:00:02.000Z",
+    type: "tool_call",
+    toolName: "read_file",
+    inputSummary: "src/auth.ts",
+  };
+  const toolRes1: UnifiedEvent = {
+    id: "tr1",
+    taskId: "t_cache",
+    harnessId: "claude-code",
+    timestamp: "2026-12-30T01:00:03.000Z",
+    type: "tool_result",
+    toolName: "read_file",
+    ok: true,
+    outputSummary: "Read 120 lines",
+  };
+  const plan1: UnifiedEvent = {
+    id: "ps1",
+    taskId: "t_cache",
+    harnessId: "claude-code",
+    timestamp: "2026-12-30T01:00:04.000Z",
+    type: "plan_steps",
+    steps: [
+      { title: "阅读 auth.ts", status: "done" },
+      { title: "补齐空 token 校验", status: "in_progress" },
+    ],
+  };
+  const reply1: UnifiedEvent = {
+    id: "a1_final",
+    taskId: "t_cache",
+    harnessId: "claude-code",
+    timestamp: "2026-12-30T01:00:05.000Z",
+    type: "assistant_message",
+    content: "已完成空 token 边界修复并通过验证。",
+  };
+
+  const firstPass = groupTimelineEvents([user1, think1, toolCall1, toolRes1, plan1, reply1]);
+  assert.equal(firstPass.length, 2);
+  assert.equal(firstPass[0].kind, "event");
+  assert.equal(firstPass[1].kind, "assistant_turn");
+
+  if (firstPass[1].kind === "assistant_turn") {
+    assert.equal(firstPass[1].model, "claude-sonnet-4-5");
+    assert.equal(firstPass[1].traceEntries.length, 2);
+    assert.equal(firstPass[1].traceEntries[0].kind, "thinking");
+    assert.equal(firstPass[1].traceEntries[1].kind, "tool");
+    if (firstPass[1].traceEntries[1].kind === "tool") {
+      assert.equal(firstPass[1].traceEntries[1].toolName, "read_file");
+      assert.equal(firstPass[1].traceEntries[1].outputSummary, "Read 120 lines");
+      assert.equal(firstPass[1].traceEntries[1].ok, true);
+    }
+    assert.equal(firstPass[1].latestPlanSteps?.length, 2);
+    assert.equal(firstPass[1].replies.length, 1);
+  }
+
+  // Append a second turn with streaming patches: historical turn 1 MUST preserve strict `===` identity!
+  const user2: UnifiedEvent = {
+    id: "u2",
+    taskId: "t_cache",
+    harnessId: "codex",
+    timestamp: "2026-12-30T01:01:00.000Z",
+    type: "user_message",
+    content: "接力补充并发压测用例",
+  };
+  const reply2Chunk1: UnifiedEvent = {
+    id: "a2_stream",
+    taskId: "t_cache",
+    harnessId: "codex",
+    timestamp: "2026-12-30T01:01:01.000Z",
+    type: "assistant_message",
+    content: "正在编写并发压测…",
+    streaming: true,
+  };
+
+  const secondPass = groupTimelineEvents([
+    user1,
+    think1,
+    toolCall1,
+    toolRes1,
+    plan1,
+    reply1,
+    user2,
+    reply2Chunk1,
+  ]);
+  assert.equal(secondPass.length, 4);
+  assert.equal(secondPass[0], firstPass[0], "Unchanged user wrapper should keep === identity");
+  assert.equal(secondPass[1], firstPass[1], "Unchanged historical AssistantTurnGroup should keep === identity");
+});
+
+test("exportSessionMarkdown & matchTimelineItems: exports structured Markdown and matches full-text timeline queries", () => {
+  assert.equal(sanitizeMarkdownFilename("  Fix: Web/Diff * <Arena>? "), "hando-Fix-Web-Diff-Arena.md");
+  assert.equal(sanitizeMarkdownFilename("   "), "hando-session.md");
+
+  const task: TaskWorkspace = {
+    id: "task_export_1",
+    title: "Git Diff 代码审阅工作台",
+    repoPath: "/workspace/hando",
+    worktreePath: "/workspace/hando/.hando/worktrees/task_export_1",
+    branch: "hando/diff-review",
+    activeHarnessId: "codex",
+    decisions: ["单文件 Diff 采用 AbortController 防止连点竞态"],
+    deadEnds: ["不要一次性拉取所有未跟踪大文件的完整内容"],
+    status: "completed",
+    createdAt: "2026-12-30T02:00:00.000Z",
+    updatedAt: "2026-12-30T02:10:00.000Z",
+  };
+
+  const events: UnifiedEvent[] = [
+    {
+      id: "evt_welcome_1",
+      taskId: task.id,
+      harnessId: "codex",
+      timestamp: "2026-12-30T02:00:00.000Z",
+      type: "system_notice",
+      level: "info",
+      message: "Welcome notice ignored by export and search",
+    },
+    {
+      id: "evt_ho_inject",
+      taskId: task.id,
+      harnessId: "codex",
+      timestamp: "2026-12-30T02:00:05.000Z",
+      type: "user_message",
+      isHandoffPayload: true,
+      handoffPacketId: "ho_99",
+      content: "# 跨 Agent 交接包\n\n## 4. 共享运行现场",
+    },
+    {
+      id: "evt_u1",
+      taskId: task.id,
+      harnessId: "codex",
+      timestamp: "2026-12-30T02:01:00.000Z",
+      type: "user_message",
+      content: "请实现双行号 Diff 视图并支持 Hunk 折叠",
+      attachments: [
+        {
+          id: "att_1",
+          kind: "image",
+          name: "diff-mockup.png",
+          mimeType: "image/png",
+          filePath: "/tmp/diff-mockup.png",
+          url: "/api/attachments/att_1",
+          size: 2048,
+        },
+      ],
+    },
+    {
+      id: "evt_tc_1",
+      taskId: task.id,
+      harnessId: "codex",
+      timestamp: "2026-12-30T02:01:05.000Z",
+      type: "tool_call",
+      toolName: "write_file",
+      inputSummary: "packages/web/src/utils/parseUnifiedDiff.ts",
+    },
+    {
+      id: "evt_tr_1",
+      taskId: task.id,
+      harnessId: "codex",
+      timestamp: "2026-12-30T02:01:06.000Z",
+      type: "tool_result",
+      toolName: "write_file",
+      ok: true,
+      outputSummary: "Created parseUnifiedDiff.ts",
+    },
+    {
+      id: "evt_steps_1",
+      taskId: task.id,
+      harnessId: "codex",
+      timestamp: "2026-12-30T02:01:07.000Z",
+      type: "plan_steps",
+      steps: [
+        { title: "实现 parseUnifiedDiff 纯函数", status: "done" },
+        { title: "接入 DiffStagePane 折叠交互", status: "done" },
+      ],
+    },
+    {
+      id: "evt_a1",
+      taskId: task.id,
+      harnessId: "codex",
+      timestamp: "2026-12-30T02:01:12.000Z",
+      type: "assistant_message",
+      thinking: "需要兼容未跟踪新文件与重命名状态码",
+      content: "已完成 `parseUnifiedDiff` 与三列双行号 Diff 视图。",
+    },
+  ];
+
+  const items = groupTimelineEvents(events);
+  const getLabel = (id: string) => FALLBACK_HARNESS_LABELS[id] ?? id;
+
+  const md = buildSessionMarkdown({
+    task,
+    items,
+    harnessModels: { codex: "gpt-5.3-codex" },
+    getHarnessLabel: getLabel,
+    isZh: true,
+  });
+
+  assert.match(md, /^# Git Diff 代码审阅工作台$/m);
+  assert.match(md, /Codex CLI \(`gpt-5\.3-codex`\)/);
+  assert.match(md, /## 已确认设计决策/);
+  assert.match(md, /AbortController 防止连点竞态/);
+  assert.match(md, /## 避坑清单/);
+  assert.match(md, /不要一次性拉取所有未跟踪大文件/);
+  assert.match(md, /<details><summary>展开完整交接上下文包<\/summary>/);
+  assert.match(md, /<details><summary>思考与工具轨迹 \(思考过程 · 1 次工具调用 · 2 项步骤\)<\/summary>/);
+  assert.match(md, /- ✓ `write_file` — packages\/web\/src\/utils\/parseUnifiedDiff\.ts/);
+  assert.match(md, /- \[x\] 实现 parseUnifiedDiff 纯函数 _\(done\)_/);
+  assert.match(md, /diff-mockup\.png/);
+  assert.doesNotMatch(md, /Welcome notice ignored/);
+
+  // Timeline search matcher checks
+  assert.deepEqual(matchTimelineItems(items, "   "), []);
+  assert.deepEqual(matchTimelineItems(items, "Welcome notice"), []);
+  assert.deepEqual(matchTimelineItems(items, "diff-mockup.png"), [2]);
+  assert.deepEqual(matchTimelineItems(items, "parseUnifiedDiff.ts"), [3]);
+  assert.deepEqual(matchTimelineItems(items, "未跟踪新文件"), [3]);
+  assert.deepEqual(matchTimelineItems(items, "DiffStagePane 折叠"), [3]);
+});

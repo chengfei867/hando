@@ -29,6 +29,7 @@ import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import CallSplitRoundedIcon from "@mui/icons-material/CallSplitRounded";
+import EmojiEventsRoundedIcon from "@mui/icons-material/EmojiEventsRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
 import type {
@@ -52,6 +53,7 @@ interface AgentWorkspaceTreeProps {
   taskStatusMap?: Record<string, EffectiveTaskStatus>;
   latestTimestampByTask?: Record<string, string>;
   forkGroups: ForkCompareGroup[];
+  activeArenaGroupId?: string | null;
   selectedTaskId: string;
   scanningHarnesses: boolean;
   expandAllSignal: number;
@@ -104,6 +106,7 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
   taskStatusMap,
   latestTimestampByTask,
   forkGroups,
+  activeArenaGroupId,
   selectedTaskId,
   scanningHarnesses,
   expandAllSignal,
@@ -1034,33 +1037,62 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
               {isZh ? "分叉对比组" : "Fork Comparisons"}
             </Typography>
             <Stack spacing={0.35}>
-              {forkGroups.slice(0, 6).map((group) => (
-                <Stack
-                  key={group.id}
-                  direction="row"
-                  alignItems="center"
-                  spacing={0.85}
-                  onClick={() => onOpenForkGroup(group.id)}
-                  sx={{
-                    px: 1,
-                    py: 0.6,
-                    borderRadius: "9px",
-                    cursor: "pointer",
-                    "&:hover": { bgcolor: "action.hover" },
-                  }}
-                >
-                  <CallSplitRoundedIcon sx={{ fontSize: 14, color: "primary.main", flexShrink: 0 }} />
-                  <Typography variant="body2" fontSize={12.5} noWrap sx={{ flex: 1 }}>
-                    {group.prompt}
-                  </Typography>
-                  <Chip
-                    size="small"
-                    label="A / B"
-                    variant="outlined"
-                    sx={{ height: 18, fontSize: 10, "& .MuiChip-label": { px: 0.6 } }}
-                  />
-                </Stack>
-              ))}
+              {forkGroups.slice(0, 8).map((group) => {
+                const isArenaSelected = activeArenaGroupId === group.id;
+                return (
+                  <Stack
+                    key={group.id}
+                    direction="row"
+                    alignItems="center"
+                    spacing={0.85}
+                    onClick={() => onOpenForkGroup(group.id)}
+                    sx={{
+                      px: 1,
+                      py: 0.6,
+                      borderRadius: "9px",
+                      cursor: "pointer",
+                      bgcolor: isArenaSelected
+                        ? (t) =>
+                            t.palette.mode === "dark"
+                              ? "rgba(138, 180, 248, 0.14)"
+                              : "rgba(26, 115, 232, 0.08)"
+                        : "transparent",
+                      color: isArenaSelected ? "primary.main" : "text.primary",
+                      "&:hover": {
+                        bgcolor: isArenaSelected
+                          ? (t) =>
+                              t.palette.mode === "dark"
+                                ? "rgba(138, 180, 248, 0.2)"
+                                : "rgba(26, 115, 232, 0.12)"
+                          : "action.hover",
+                      },
+                    }}
+                  >
+                    <CallSplitRoundedIcon sx={{ fontSize: 14, color: "primary.main", flexShrink: 0 }} />
+                    <Typography
+                      variant="body2"
+                      fontSize={12.5}
+                      fontWeight={isArenaSelected ? 600 : 400}
+                      noWrap
+                      sx={{ flex: 1 }}
+                    >
+                      {group.prompt}
+                    </Typography>
+                    {group.winnerTaskId && (
+                      <EmojiEventsRoundedIcon
+                        sx={{ fontSize: 13.5, color: "#F59E0B", flexShrink: 0 }}
+                      />
+                    )}
+                    <Chip
+                      size="small"
+                      color={isArenaSelected ? "primary" : "default"}
+                      label="A / B"
+                      variant={isArenaSelected ? "filled" : "outlined"}
+                      sx={{ height: 18, fontSize: 10, "& .MuiChip-label": { px: 0.6 } }}
+                    />
+                  </Stack>
+                );
+              })}
             </Stack>
           </Box>
         )}

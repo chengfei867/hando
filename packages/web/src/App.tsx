@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppBar,
   Avatar,
@@ -54,7 +54,6 @@ import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
-import { motion } from "framer-motion";
 import type {
   BrowserStageState,
   ChatAttachment,
@@ -76,24 +75,17 @@ import type {
 import { createHandoTheme, HARNESS_ACCENTS } from "./theme.js";
 import { FALLBACK_HARNESS_LABELS, localizeQuotaSnapshot } from "./i18n.js";
 import { AgentWorkspaceTree, type EffectiveTaskStatus } from "./components/AgentWorkspaceTree.js";
-import { BrowserStagePane, type BrowserFramePayload } from "./components/BrowserStagePane.js";
+import type { BrowserFramePayload } from "./components/BrowserStagePane.js";
 import { ChatComposer, type ComposerMode, type DeliveryMode } from "./components/ChatComposer.js";
 import { ChatSearchBar } from "./components/ChatSearchBar.js";
 import { ChatTimeline, groupTimelineEvents } from "./components/ChatTimeline.js";
-import { CommandPaletteDialog } from "./components/CommandPaletteDialog.js";
-import { DiffStagePane, type GitSnapshotData } from "./components/DiffStagePane.js";
-import { ForkCompareDialog } from "./components/ForkCompareDialog.js";
-import { GuideDialog } from "./components/GuideDialog.js";
-import { HandoffDialog } from "./components/HandoffDialog.js";
-import { ImportSessionsDialog } from "./components/ImportSessionsDialog.js";
-import { ModelSettingsDialog } from "./components/ModelSettingsDialog.js";
-import { NewTaskDialog } from "./components/NewTaskDialog.js";
+import type { GitSnapshotData } from "./components/DiffStagePane.js";
 import { QuotaPopover, getQuotaColor } from "./components/QuotaPopover.js";
 import {
   mergeWithBuiltinTemplates,
   normalizeSlashCommand,
 } from "./components/SlashTemplateMenu.js";
-import { TerminalPane, type StageSizeMode } from "./components/TerminalPane.js";
+import type { StageSizeMode } from "./components/TerminalPane.js";
 import {
   buildSessionMarkdown,
   downloadSessionMarkdown,
@@ -101,13 +93,50 @@ import {
   sanitizeMarkdownFilename,
 } from "./utils/exportSessionMarkdown.js";
 
+const LazyTerminalPane = lazy(() =>
+  import("./components/TerminalPane.js").then((m) => ({ default: m.TerminalPane })),
+);
+const LazyBrowserStagePane = lazy(() =>
+  import("./components/BrowserStagePane.js").then((m) => ({ default: m.BrowserStagePane })),
+);
+const LazyDiffStagePane = lazy(() =>
+  import("./components/DiffStagePane.js").then((m) => ({ default: m.DiffStagePane })),
+);
+const LazyForkArenaView = lazy(() =>
+  import("./components/ForkArenaView.js").then((m) => ({ default: m.ForkArenaView })),
+);
+const LazyHandoffDialog = lazy(() =>
+  import("./components/HandoffDialog.js").then((m) => ({ default: m.HandoffDialog })),
+);
+const LazyForkCompareDialog = lazy(() =>
+  import("./components/ForkCompareDialog.js").then((m) => ({ default: m.ForkCompareDialog })),
+);
+const LazyImportSessionsDialog = lazy(() =>
+  import("./components/ImportSessionsDialog.js").then((m) => ({
+    default: m.ImportSessionsDialog,
+  })),
+);
+const LazyNewTaskDialog = lazy(() =>
+  import("./components/NewTaskDialog.js").then((m) => ({ default: m.NewTaskDialog })),
+);
+const LazyModelSettingsDialog = lazy(() =>
+  import("./components/ModelSettingsDialog.js").then((m) => ({ default: m.ModelSettingsDialog })),
+);
+const LazyCommandPaletteDialog = lazy(() =>
+  import("./components/CommandPaletteDialog.js").then((m) => ({
+    default: m.CommandPaletteDialog,
+  })),
+);
+const LazyGuideDialog = lazy(() =>
+  import("./components/GuideDialog.js").then((m) => ({ default: m.GuideDialog })),
+);
+
 type PtyHandlers = {
   onData: (data: string) => void;
   onOpened?: (info: { command: string; cwd: string }) => void;
   onExit?: (code: number | null) => void;
 };
 
-const EASE_SILK: [number, number, number, number] = [0.22, 1, 0.36, 1];
 const LAST_SELECTED_TASK_KEY = "hando:lastSelectedTaskId";
 const UNREAD_COMPLETED_KEY = "hando:unreadCompletedTasks";
 const THEME_MODE_KEY = "hando:themeMode";
@@ -294,6 +323,7 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [stageOpen, setStageOpen] = useState(false);
   const [hasOpenedStage, setHasOpenedStage] = useState(false);
+  const [hasOpenedTerminal, setHasOpenedTerminal] = useState(false);
   const [stageSize, setStageSize] = useState<StageSizeMode>("side");
   const [stageTab, setStageTab] = useState<StageTab>("browser");
   const [terminalAutoLaunchSignal, setTerminalAutoLaunchSignal] = useState(0);
@@ -316,6 +346,12 @@ export function App() {
   const [eventsByTask, setEventsByTask] = useState<Record<string, UnifiedEvent[]>>({});
   const [queuedByTask, setQueuedByTask] = useState<Record<string, QueuedPromptItem[]>>({});
   const [forkGroups, setForkGroups] = useState<ForkCompareGroup[]>([]);
+  const forkGroupsRef = useRef<ForkCompareGroup[]>([]);
+  forkGroupsRef.current = forkGroups;
+  const [activeArenaGroupId, setActiveArenaGroupId] = useState<string | null>(null);
+  const [composerDraftSignal, setComposerDraftSignal] = useState<
+    { seq: number; text: string } | undefined
+  >(undefined);
   const [selectedTaskId, setSelectedTaskId] = useState<string>(() => readSavedTaskId());
   const [workspaceRoot, setWorkspaceRoot] = useState<string>("");
   const [browser, setBrowser] = useState<BrowserStageState | null>(null);
@@ -399,6 +435,22 @@ export function App() {
     () => tasks.find((t) => t.id === selectedTaskId) ?? tasks[0] ?? null,
     [tasks, selectedTaskId],
   );
+
+  const activeArenaGroup = useMemo(
+    () =>
+      activeArenaGroupId
+        ? (forkGroups.find((g) => g.id === activeArenaGroupId) ?? null)
+        : null,
+    [activeArenaGroupId, forkGroups],
+  );
+
+  const stageTask = useMemo(() => {
+    if (activeArenaGroup) {
+      const preferredId = activeArenaGroup.winnerTaskId || activeArenaGroup.leftTaskId;
+      return tasks.find((t) => t.id === preferredId) ?? selectedTask;
+    }
+    return selectedTask;
+  }, [activeArenaGroup, tasks, selectedTask]);
 
   const currentEvents = useMemo(
     () => (selectedTask ? (eventsByTask[selectedTask.id] ?? EMPTY_EVENTS) : EMPTY_EVENTS),
@@ -729,6 +781,18 @@ export function App() {
   }, [stageOpen]);
 
   useEffect(() => {
+    if ((stageOpen && stageTab === "terminal") || terminalAutoLaunchSignal > 0) {
+      setHasOpenedTerminal(true);
+    }
+  }, [stageOpen, stageTab, terminalAutoLaunchSignal]);
+
+  useEffect(() => {
+    if (activeArenaGroupId && forkGroups.length > 0 && !activeArenaGroup) {
+      setActiveArenaGroupId(null);
+    }
+  }, [activeArenaGroupId, forkGroups.length, activeArenaGroup]);
+
+  useEffect(() => {
     selectedTaskIdRef.current = selectedTask?.id ?? "";
     writeSavedTaskId(selectedTask?.id ?? "");
   }, [selectedTask?.id]);
@@ -767,13 +831,13 @@ export function App() {
   }, [locale, isZh]);
 
   useEffect(() => {
-    if (selectedTask) {
-      void loadGitSnapshot(selectedTask.worktreePath || selectedTask.repoPath);
+    if (stageTask) {
+      void loadGitSnapshot(stageTask.worktreePath || stageTask.repoPath);
     } else {
       gitReqSeqRef.current += 1;
       setGitSnapshot(null);
     }
-  }, [selectedTask?.id, selectedTask?.worktreePath, selectedTask?.repoPath, loadGitSnapshot]);
+  }, [stageTask?.id, stageTask?.worktreePath, stageTask?.repoPath, loadGitSnapshot]);
 
   // Esc exits fullscreen stage ONLY when no Dialog / Menu / Popover / Modal is open
   const hasOverlayOpen =
@@ -824,7 +888,7 @@ export function App() {
         ) {
           return;
         }
-        if (stageSize === "fullscreen" || !selectedTask || !hasConversation) {
+        if (stageSize === "fullscreen" || activeArenaGroup || !selectedTask || !hasConversation) {
           return;
         }
         e.preventDefault();
@@ -834,7 +898,7 @@ export function App() {
     }
     window.addEventListener("keydown", onGlobalShortcut);
     return () => window.removeEventListener("keydown", onGlobalShortcut);
-  }, [hasOverlayOpen, stageSize, selectedTask, hasConversation]);
+  }, [hasOverlayOpen, stageSize, activeArenaGroup, selectedTask, hasConversation]);
 
   // WebSocket live event stream with StrictMode-clean deferred connect, exponential backoff, and reconnect catch-up
   useEffect(() => {
@@ -1328,11 +1392,13 @@ export function App() {
     const data = (await res.json()) as { task: TaskWorkspace; events: UnifiedEvent[] };
     setTasks((prev) => [data.task, ...prev.filter((t) => t.id !== data.task.id)]);
     setEventsByTask((prev) => ({ ...prev, [data.task.id]: data.events }));
+    setActiveArenaGroupId(null);
     setSelectedTaskId(data.task.id);
     setToast(isZh ? `已创建任务「${data.task.title}」` : `Created "${data.task.title}"`);
   }
 
   const handleSelectTask = useCallback((id: string) => {
+    setActiveArenaGroupId(null);
     setSelectedTaskId(id);
     setUnreadCompleted((prev) => {
       if (!prev[id]) return prev;
@@ -1483,8 +1549,153 @@ export function App() {
   );
 
   const handleOpenForkGroup = useCallback((groupId: string) => {
-    setForkFocusGroupId(groupId);
-    setForkOpen(true);
+    setActiveArenaGroupId(groupId);
+  }, []);
+
+  const handleExitArena = useCallback(() => {
+    setActiveArenaGroupId(null);
+  }, []);
+
+  const handleStopTaskById = useCallback(async (taskId: string) => {
+    if (!taskId) return;
+    await fetch(`/api/tasks/${encodeURIComponent(taskId)}/stop`, { method: "POST" });
+  }, []);
+
+  const handlePickArenaWinner = useCallback(
+    async (
+      groupId: string,
+      winnerTaskId: string,
+      cleanupLoserWorktree: boolean,
+      enterSessionAfter: boolean,
+    ) => {
+      try {
+        const res = await fetch(
+          `/api/fork-compare/${encodeURIComponent(groupId)}/pick-winner`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ winnerTaskId, cleanupLoserWorktree }),
+          },
+        );
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(err.error || `HTTP ${res.status}`);
+        }
+        const data = (await res.json()) as {
+          group: ForkCompareGroup;
+          winnerTask?: TaskWorkspace;
+        };
+        setForkGroups((prev) =>
+          prev.map((g) => (g.id === data.group.id ? data.group : g)),
+        );
+        if (cleanupLoserWorktree) {
+          const loserId =
+            winnerTaskId === data.group.leftTaskId
+              ? data.group.rightTaskId
+              : data.group.leftTaskId;
+          setTasks((prev) =>
+            prev.map((t) =>
+              t.id === loserId ? { ...t, worktreePath: undefined } : t,
+            ),
+          );
+        }
+        if (enterSessionAfter) {
+          setActiveArenaGroupId(null);
+          setSelectedTaskId(winnerTaskId);
+          setToast(
+            isZhRef.current
+              ? "🏆 已采纳胜出方案并进入该会话"
+              : "🏆 Winner picked — opened winning session",
+          );
+        } else {
+          setToast(
+            cleanupLoserWorktree
+              ? isZhRef.current
+                ? "🏆 已采纳胜出方案，并清理另一分支临时 Worktree"
+                : "🏆 Winner picked & cleaned up other worktree"
+              : isZhRef.current
+                ? "🏆 已标记为胜出方案"
+                : "🏆 Marked as winning solution",
+          );
+        }
+      } catch (err) {
+        setToast(
+          err instanceof Error
+            ? err.message
+            : isZhRef.current
+              ? "采纳胜出方案失败"
+              : "Failed to pick winner",
+        );
+      }
+    },
+    [],
+  );
+
+  const handleArenaBroadcastPrompt = useCallback(
+    async (
+      leftTaskId: string | undefined,
+      rightTaskId: string | undefined,
+      promptText: string,
+      deliveryMode?: DeliveryMode,
+    ) => {
+      const trimmed = promptText.trim();
+      if (!trimmed) return;
+      const targetIds = [leftTaskId, rightTaskId].filter((id): id is string => Boolean(id));
+      if (targetIds.length === 0) return;
+
+      const results = await Promise.allSettled(
+        targetIds.map(async (tid) => {
+          const tObj = tasksRef.current.find((x) => x.id === tid);
+          const res = await fetch(`/api/tasks/${encodeURIComponent(tid)}/run`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              prompt: trimmed,
+              harnessId: tObj?.activeHarnessId,
+              deliveryMode,
+            }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { queue?: QueuedPromptItem[] };
+            if (Array.isArray(data.queue)) {
+              setQueuedByTask((prev) => ({ ...prev, [tid]: data.queue! }));
+            }
+          }
+          return res.ok;
+        }),
+      );
+
+      const okCount = results.filter((r) => r.status === "fulfilled" && r.value).length;
+      setToast(
+        isZhRef.current
+          ? `已向 ${okCount} 个对比分支同步广播追问指令`
+          : `Broadcasted follow-up to ${okCount} branch(es)`,
+      );
+    },
+    [],
+  );
+
+  const handleRequestAgentReview = useCallback((promptText: string) => {
+    setStageSize((curr) => (curr === "fullscreen" ? "side" : curr));
+    setActiveArenaGroupId((currArena) => {
+      if (currArena) {
+        const grp = forkGroupsRef.current.find((g) => g.id === currArena);
+        const preferredId = grp?.winnerTaskId || grp?.leftTaskId;
+        if (preferredId) {
+          setSelectedTaskId(preferredId);
+        }
+      }
+      return null;
+    });
+    setComposerDraftSignal((prev) => ({
+      seq: (prev?.seq ?? 0) + 1,
+      text: promptText,
+    }));
+    setToast(
+      isZhRef.current
+        ? "已填入审查指令，确认后按 Enter 即可发送"
+        : "Review prompt inserted into composer — press Enter to send",
+    );
   }, []);
 
   const handleOpenModelSettings = useCallback(() => {
@@ -2689,7 +2900,8 @@ export function App() {
                     taskStatusMap={taskStatusMap}
                     latestTimestampByTask={latestTimestampByTask}
                     forkGroups={forkGroups}
-                    selectedTaskId={selectedTask?.id ?? ""}
+                    activeArenaGroupId={activeArenaGroup?.id ?? null}
+                    selectedTaskId={activeArenaGroup ? "" : (selectedTask?.id ?? "")}
                     scanningHarnesses={scanningHarnesses}
                     expandAllSignal={expandAllSignal}
                     onSelectTask={handleSelectTask}
@@ -2708,8 +2920,46 @@ export function App() {
             );
           })()}
 
-          {/* Main Serene Conversation Canvas */}
-          {stageSize !== "fullscreen" && (
+          {/* Main Serene Conversation Canvas OR Dual-Column Fork Compare Arena */}
+          {stageSize !== "fullscreen" &&
+            (activeArenaGroup ? (
+              <Suspense
+                fallback={
+                  <Paper
+                    elevation={0}
+                    sx={{
+                      flex: 1,
+                      borderRadius: "18px",
+                      border: "1px solid",
+                      borderColor: "divider",
+                      display: "grid",
+                      placeItems: "center",
+                    }}
+                  >
+                    <CircularProgress size={24} />
+                  </Paper>
+                }
+              >
+                <LazyForkArenaView
+                  group={activeArenaGroup}
+                  forkGroups={forkGroups}
+                  tasks={tasks}
+                  eventsByTask={eventsByTask}
+                  runningTaskIds={runningTaskIds}
+                  harnessModels={harnessModels}
+                  getHarnessLabel={getHarnessLabel}
+                  onSwitchGroup={handleOpenForkGroup}
+                  onSelectTask={handleSelectTask}
+                  onStopTask={(id) => void handleStopTaskById(id)}
+                  onPickWinner={handlePickArenaWinner}
+                  onBroadcastPrompt={handleArenaBroadcastPrompt}
+                  onOpenNewFork={() => setForkOpen(true)}
+                  onExitArena={handleExitArena}
+                  onCopy={(text) => void copyText(text)}
+                  isZh={isZh}
+                />
+              </Suspense>
+            ) : (
             <Paper
               elevation={0}
               sx={{
@@ -2923,11 +3173,16 @@ export function App() {
                         py: 2,
                       }}
                     >
-                      <motion.div
-                        initial={{ opacity: 0, y: 12 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        transition={{ duration: 0.42, ease: EASE_SILK }}
-                        style={{ textAlign: "center", marginBottom: 28 }}
+                      <Box
+                        sx={{
+                          textAlign: "center",
+                          mb: 3.5,
+                          "@keyframes handoHeroFadeUp": {
+                            from: { opacity: 0, transform: "translate3d(0, 12px, 0)" },
+                            to: { opacity: 1, transform: "translate3d(0, 0, 0)" },
+                          },
+                          animation: "handoHeroFadeUp 420ms cubic-bezier(0.22, 1, 0.36, 1) both",
+                        }}
                       >
                         <Box
                           sx={{
@@ -2997,7 +3252,7 @@ export function App() {
                               ? "统一调度 Codex CLI、Claude Code、Antigravity 与 DeepSeek Harness，随时一键无损交接上下文与共享浏览器现场。"
                               : "Orchestrate Codex CLI, Claude Code, Antigravity, and DeepSeek Harness with lossless handoffs and a shared browser stage."}
                         </Typography>
-                      </motion.div>
+                      </Box>
 
                       {!selectedTask ? (
                         <Stack
@@ -3051,13 +3306,17 @@ export function App() {
                           }}
                         >
                           {starterCards.map((card, idx) => (
-                            <motion.div
+                            <Box
                               key={card.title}
-                              initial={{ opacity: 0, y: 14 }}
-                              animate={{ opacity: 1, y: 0 }}
-                              transition={{ duration: 0.36, delay: 0.06 * idx, ease: EASE_SILK }}
-                              whileHover={{ y: -2 }}
-                              whileTap={{ scale: 0.99 }}
+                              sx={{
+                                "@keyframes handoCardFadeUp": {
+                                  from: { opacity: 0, transform: "translate3d(0, 14px, 0)" },
+                                  to: { opacity: 1, transform: "translate3d(0, 0, 0)" },
+                                },
+                                animation: `handoCardFadeUp 360ms cubic-bezier(0.22, 1, 0.36, 1) ${
+                                  idx * 60
+                                }ms both`,
+                              }}
                             >
                               <Paper
                                 variant="outlined"
@@ -3073,14 +3332,18 @@ export function App() {
                                       ? "rgba(255,255,255,0.025)"
                                       : "#FAFBFD",
                                   transition:
-                                    "border-color 180ms ease, background-color 180ms ease, box-shadow 180ms ease",
+                                    "transform 220ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, background-color 180ms ease, box-shadow 180ms ease",
                                   "&:hover": {
+                                    transform: "translateY(-2px)",
                                     borderColor: "primary.main",
                                     bgcolor: "background.paper",
                                     boxShadow: (t) =>
                                       t.palette.mode === "dark"
                                         ? "0 8px 24px rgba(0,0,0,0.35)"
                                         : "0 8px 24px rgba(26,115,232,0.08)",
+                                  },
+                                  "&:active": {
+                                    transform: "scale(0.99)",
                                   },
                                 }}
                               >
@@ -3116,7 +3379,7 @@ export function App() {
                                   </Box>
                                 </Stack>
                               </Paper>
-                            </motion.div>
+                            </Box>
                           ))}
                         </Box>
                       )}
@@ -3229,6 +3492,7 @@ export function App() {
                 }
                 queuedItems={currentQueuedItems}
                 promptTemplates={promptTemplates}
+                externalDraftSignal={composerDraftSignal}
                 isZh={isZh}
                 onSubmit={handleComposerSubmit}
                 onStopRun={handleStopRun}
@@ -3242,7 +3506,7 @@ export function App() {
                 onNotify={setToast}
               />
             </Paper>
-          )}
+            ))}
 
           {/* Collapsible & Smoothly Expandable Right Stage Card */}
           <Box
@@ -3391,90 +3655,98 @@ export function App() {
 
                 <Box sx={{ flex: 1, minHeight: 0, p: 1.75, display: "flex", flexDirection: "column" }}>
                   {stageTab === "browser" && (
-                    <BrowserStagePane
-                      browser={
-                        browser
-                          ? {
-                              ...browser,
-                              attachedHarnessId:
-                                selectedTask?.activeHarnessId ?? browser.attachedHarnessId,
-                            }
-                          : null
+                    <Suspense
+                      fallback={
+                        <Box sx={{ flex: 1, display: "grid", placeItems: "center" }}>
+                          <CircularProgress size={22} />
+                        </Box>
                       }
-                      subscribeBrowserFrame={subscribeBrowserFrame}
-                      stageSize={stageSize}
-                      sendWs={sendWs}
-                      onStart={async (url) => {
-                        const res = await fetch("/api/stage/browser/start", {
-                          method: "POST",
-                          headers: { "content-type": "application/json" },
-                          body: JSON.stringify({ url }),
-                        });
-                        if (res.ok) {
-                          const data = (await res.json()) as { browser: BrowserStageState };
-                          setBrowser(data.browser);
+                    >
+                      <LazyBrowserStagePane
+                        browser={
+                          browser
+                            ? {
+                                ...browser,
+                                attachedHarnessId:
+                                  selectedTask?.activeHarnessId ?? browser.attachedHarnessId,
+                              }
+                            : null
                         }
-                      }}
-                      onStop={async () => {
-                        const res = await fetch("/api/stage/browser/stop", { method: "POST" });
-                        if (res.ok) {
-                          const data = (await res.json()) as { browser: BrowserStageState };
-                          setBrowser(data.browser);
-                          publishBrowserFrame(null);
-                        }
-                      }}
-                      onNavigate={async (url) => {
-                        const res = await fetch("/api/stage/browser/navigate", {
-                          method: "POST",
-                          headers: { "content-type": "application/json" },
-                          body: JSON.stringify({ url }),
-                        });
-                        if (res.ok) {
-                          const data = (await res.json()) as { browser: BrowserStageState };
-                          setBrowser(data.browser);
-                        }
-                      }}
-                      onPageAction={async (action) => {
-                        const res = await fetch("/api/stage/browser/action", {
-                          method: "POST",
-                          headers: { "content-type": "application/json" },
-                          body: JSON.stringify({ action }),
-                        });
-                        if (res.ok) {
-                          const data = (await res.json()) as { browser: BrowserStageState };
-                          setBrowser(data.browser);
-                        }
-                      }}
-                      onToggleTakeover={async () => {
-                        if (!browser) return;
-                        const nextMode = browser.takeoverMode === "human" ? "agent" : "human";
-                        const res = await fetch("/api/stage/browser/mode", {
-                          method: "POST",
-                          headers: { "content-type": "application/json" },
-                          body: JSON.stringify({ takeoverMode: nextMode }),
-                        });
-                        if (res.ok) {
-                          const data = (await res.json()) as { browser: BrowserStageState };
-                          setBrowser(data.browser);
-                          setToast(
-                            nextMode === "human"
-                              ? isZh
-                                ? "已进入人工接管模式"
-                                : "Human takeover active"
-                              : isZh
-                                ? "已将共享浏览器交还给 Agent"
-                                : "Handed back to agent",
-                          );
-                        }
-                      }}
-                      onCopy={(text) => void copyText(text)}
-                      getHarnessLabel={getHarnessLabel}
-                      isZh={isZh}
-                    />
+                        subscribeBrowserFrame={subscribeBrowserFrame}
+                        stageSize={stageSize}
+                        sendWs={sendWs}
+                        onStart={async (url) => {
+                          const res = await fetch("/api/stage/browser/start", {
+                            method: "POST",
+                            headers: { "content-type": "application/json" },
+                            body: JSON.stringify({ url }),
+                          });
+                          if (res.ok) {
+                            const data = (await res.json()) as { browser: BrowserStageState };
+                            setBrowser(data.browser);
+                          }
+                        }}
+                        onStop={async () => {
+                          const res = await fetch("/api/stage/browser/stop", { method: "POST" });
+                          if (res.ok) {
+                            const data = (await res.json()) as { browser: BrowserStageState };
+                            setBrowser(data.browser);
+                            publishBrowserFrame(null);
+                          }
+                        }}
+                        onNavigate={async (url) => {
+                          const res = await fetch("/api/stage/browser/navigate", {
+                            method: "POST",
+                            headers: { "content-type": "application/json" },
+                            body: JSON.stringify({ url }),
+                          });
+                          if (res.ok) {
+                            const data = (await res.json()) as { browser: BrowserStageState };
+                            setBrowser(data.browser);
+                          }
+                        }}
+                        onPageAction={async (action) => {
+                          const res = await fetch("/api/stage/browser/action", {
+                            method: "POST",
+                            headers: { "content-type": "application/json" },
+                            body: JSON.stringify({ action }),
+                          });
+                          if (res.ok) {
+                            const data = (await res.json()) as { browser: BrowserStageState };
+                            setBrowser(data.browser);
+                          }
+                        }}
+                        onToggleTakeover={async () => {
+                          if (!browser) return;
+                          const nextMode = browser.takeoverMode === "human" ? "agent" : "human";
+                          const res = await fetch("/api/stage/browser/mode", {
+                            method: "POST",
+                            headers: { "content-type": "application/json" },
+                            body: JSON.stringify({ takeoverMode: nextMode }),
+                          });
+                          if (res.ok) {
+                            const data = (await res.json()) as { browser: BrowserStageState };
+                            setBrowser(data.browser);
+                            setToast(
+                              nextMode === "human"
+                                ? isZh
+                                  ? "已进入人工接管模式"
+                                  : "Human takeover active"
+                                : isZh
+                                  ? "已将共享浏览器交还给 Agent"
+                                  : "Handed back to agent",
+                            );
+                          }
+                        }}
+                        onCopy={(text) => void copyText(text)}
+                        getHarnessLabel={getHarnessLabel}
+                        isZh={isZh}
+                      />
+                    </Suspense>
                   )}
 
-                  {/* Keep-alive mounted TerminalPane so switching Stage Tabs preserves live PTY & 5000-line scrollback */}
-                  {selectedTask && (
+                  {/* Lazy-loaded & keep-alive mounted TerminalPane: 0 bytes of xterm until Terminal tab is opened! */}
+                  {stageTask && (hasOpenedTerminal || stageTab === "terminal") && (
                     <Box
                       sx={{
                         display: stageTab === "terminal" ? "flex" : "none",
@@ -3483,30 +3755,48 @@ export function App() {
                         minHeight: 0,
                       }}
                     >
-                      <TerminalPane
-                        taskId={selectedTask.id}
-                        cwd={selectedTask.worktreePath || selectedTask.repoPath}
-                        activeHarnessId={selectedTask.activeHarnessId}
-                        harnesses={harnesses}
-                        stageSize={stageSize}
-                        active={stageOpen && stageTab === "terminal"}
-                        autoLaunchSignal={terminalAutoLaunchSignal}
-                        sendWs={sendWs}
-                        subscribePty={subscribePty}
-                        isZh={isZh}
-                      />
+                      <Suspense
+                        fallback={
+                          <Box sx={{ flex: 1, display: "grid", placeItems: "center" }}>
+                            <CircularProgress size={22} />
+                          </Box>
+                        }
+                      >
+                        <LazyTerminalPane
+                          taskId={stageTask.id}
+                          cwd={stageTask.worktreePath || stageTask.repoPath}
+                          activeHarnessId={stageTask.activeHarnessId}
+                          harnesses={harnesses}
+                          stageSize={stageSize}
+                          active={stageOpen && stageTab === "terminal"}
+                          autoLaunchSignal={terminalAutoLaunchSignal}
+                          sendWs={sendWs}
+                          subscribePty={subscribePty}
+                          isZh={isZh}
+                        />
+                      </Suspense>
                     </Box>
                   )}
 
                   {stageTab === "diff" && (
-                    <DiffStagePane
-                      git={gitSnapshot}
-                      worktreePath={selectedTask?.worktreePath}
-                      onRefresh={() =>
-                        void loadGitSnapshot(selectedTask?.worktreePath || selectedTask?.repoPath)
+                    <Suspense
+                      fallback={
+                        <Box sx={{ flex: 1, display: "grid", placeItems: "center" }}>
+                          <CircularProgress size={22} />
+                        </Box>
                       }
-                      isZh={isZh}
-                    />
+                    >
+                      <LazyDiffStagePane
+                        git={gitSnapshot}
+                        worktreePath={stageTask?.worktreePath}
+                        onRefresh={() =>
+                          void loadGitSnapshot(stageTask?.worktreePath || stageTask?.repoPath)
+                        }
+                        onRequestAgentReview={handleRequestAgentReview}
+                        onCopy={(text) => void copyText(text)}
+                        isZh={isZh}
+                      />
+                    </Suspense>
                   )}
                 </Box>
               </Paper>
@@ -3514,121 +3804,158 @@ export function App() {
           </Box>
         </Box>
 
-        <NewTaskDialog
-          open={newTaskOpen}
-          defaultRepoPath={newTaskPreset.repoPath || workspaceRoot}
-          defaultHarnessId={newTaskPreset.harnessId}
-          harnesses={harnesses}
-          harnessModels={harnessModels}
-          recentWorkspaces={recentWorkspaces}
-          onClose={() => setNewTaskOpen(false)}
-          onCreate={handleCreateTask}
-          isZh={isZh}
-        />
+        {newTaskOpen && (
+          <Suspense fallback={null}>
+            <LazyNewTaskDialog
+              open={newTaskOpen}
+              defaultRepoPath={newTaskPreset.repoPath || workspaceRoot}
+              defaultHarnessId={newTaskPreset.harnessId}
+              harnesses={harnesses}
+              harnessModels={harnessModels}
+              recentWorkspaces={recentWorkspaces}
+              onClose={() => setNewTaskOpen(false)}
+              onCreate={handleCreateTask}
+              isZh={isZh}
+            />
+          </Suspense>
+        )}
 
-        <ImportSessionsDialog
-          open={importOpen}
-          onClose={() => setImportOpen(false)}
-          onImported={({ importedCount, skippedCount, tasks: newTasks, eventsByTask: newEvents }) => {
-            if (newTasks.length > 0) {
-              setTasks((prev) => {
-                const existingIds = new Set(prev.map((t) => t.id));
-                const deduped = newTasks.filter((t) => !existingIds.has(t.id));
-                return [...deduped, ...prev];
-              });
-              setEventsByTask((prev) => mergeAllTaskEvents(prev, newEvents));
-              setSelectedTaskId(newTasks[0].id);
-            }
-            setExpandAllSignal((v) => v + 1);
-            void loadAll();
-            setToast(
-              isZh
-                ? `已导入 ${importedCount} 条历史 Session${skippedCount > 0 ? `（跳过 ${skippedCount} 条已存在）` : ""}`
-                : `Imported ${importedCount} sessions`,
-            );
-          }}
-          getHarnessLabel={getHarnessLabel}
-          isZh={isZh}
-        />
+        {importOpen && (
+          <Suspense fallback={null}>
+            <LazyImportSessionsDialog
+              open={importOpen}
+              onClose={() => setImportOpen(false)}
+              onImported={({
+                importedCount,
+                skippedCount,
+                tasks: newTasks,
+                eventsByTask: newEvents,
+              }) => {
+                if (newTasks.length > 0) {
+                  setTasks((prev) => {
+                    const existingIds = new Set(prev.map((t) => t.id));
+                    const deduped = newTasks.filter((t) => !existingIds.has(t.id));
+                    return [...deduped, ...prev];
+                  });
+                  setEventsByTask((prev) => mergeAllTaskEvents(prev, newEvents));
+                  setActiveArenaGroupId(null);
+                  setSelectedTaskId(newTasks[0].id);
+                }
+                setExpandAllSignal((v) => v + 1);
+                void loadAll();
+                setToast(
+                  isZh
+                    ? `已导入 ${importedCount} 条历史 Session${skippedCount > 0 ? `（跳过 ${skippedCount} 条已存在）` : ""}`
+                    : `Imported ${importedCount} sessions`,
+                );
+              }}
+              getHarnessLabel={getHarnessLabel}
+              isZh={isZh}
+            />
+          </Suspense>
+        )}
 
-        <HandoffDialog
-          open={handoffOpen}
-          task={selectedTask}
-          harnesses={harnesses}
-          locale={locale}
-          onClose={() => setHandoffOpen(false)}
-          onCommitted={({ mode, toHarnessId, targetTask, targetEvents, autoRun }) => {
-            if (mode === "fork" && targetTask) {
-              setTasks((prev) => [targetTask, ...prev.filter((t) => t.id !== targetTask.id)]);
-              if (targetEvents) {
-                setEventsByTask((prev) => ({
-                  ...prev,
-                  [targetTask.id]: mergeTaskEvents(prev[targetTask.id], targetEvents),
-                }));
-              }
-              setSelectedTaskId(targetTask.id);
-            }
-            setToast(
-              mode === "fork"
-                ? autoRun
-                  ? isZh
-                    ? `已 Fork 复制到 ${getHarnessLabel(toHarnessId)} 并启动执行`
-                    : `Forked to ${getHarnessLabel(toHarnessId)} and started`
-                  : isZh
-                    ? `已 Fork 复制到 ${getHarnessLabel(toHarnessId)} 同工作区（原会话保留）`
-                    : `Forked to ${getHarnessLabel(toHarnessId)}`
-                : autoRun
-                  ? isZh
-                    ? `已完全交接给 ${getHarnessLabel(toHarnessId)} 并启动执行`
-                    : `Transferred and started ${getHarnessLabel(toHarnessId)}`
-                  : isZh
-                    ? `已完全交接转移至 ${getHarnessLabel(toHarnessId)}`
-                    : `Transferred to ${getHarnessLabel(toHarnessId)}`,
-            );
-          }}
-          onCopy={(text) => void copyText(text)}
-          getHarnessLabel={getHarnessLabel}
-        />
+        {handoffOpen && (
+          <Suspense fallback={null}>
+            <LazyHandoffDialog
+              open={handoffOpen}
+              task={selectedTask}
+              harnesses={harnesses}
+              locale={locale}
+              onClose={() => setHandoffOpen(false)}
+              onCommitted={({ mode, toHarnessId, targetTask, targetEvents, autoRun }) => {
+                setActiveArenaGroupId(null);
+                if (mode === "fork" && targetTask) {
+                  setTasks((prev) => [targetTask, ...prev.filter((t) => t.id !== targetTask.id)]);
+                  if (targetEvents) {
+                    setEventsByTask((prev) => ({
+                      ...prev,
+                      [targetTask.id]: mergeTaskEvents(prev[targetTask.id], targetEvents),
+                    }));
+                  }
+                  setSelectedTaskId(targetTask.id);
+                }
+                setToast(
+                  mode === "fork"
+                    ? autoRun
+                      ? isZh
+                        ? `已 Fork 复制到 ${getHarnessLabel(toHarnessId)} 并启动执行`
+                        : `Forked to ${getHarnessLabel(toHarnessId)} and started`
+                      : isZh
+                        ? `已 Fork 复制到 ${getHarnessLabel(toHarnessId)} 同工作区（原会话保留）`
+                        : `Forked to ${getHarnessLabel(toHarnessId)}`
+                    : autoRun
+                      ? isZh
+                        ? `已完全交接给 ${getHarnessLabel(toHarnessId)} 并启动执行`
+                        : `Transferred and started ${getHarnessLabel(toHarnessId)}`
+                      : isZh
+                        ? `已完全交接转移至 ${getHarnessLabel(toHarnessId)}`
+                        : `Transferred to ${getHarnessLabel(toHarnessId)}`,
+                );
+              }}
+              onCopy={(text) => void copyText(text)}
+              getHarnessLabel={getHarnessLabel}
+            />
+          </Suspense>
+        )}
 
-        <ForkCompareDialog
-          open={forkOpen}
-          sourceTask={selectedTask}
-          initialGroupId={forkFocusGroupId}
-          defaultRepoPath={workspaceRoot}
-          recentWorkspaces={recentWorkspaces}
-          harnesses={harnesses}
-          tasks={tasks}
-          eventsByTask={eventsByTask}
-          forkGroups={forkGroups}
-          onClose={() => {
-            setForkOpen(false);
-            setForkFocusGroupId(undefined);
-          }}
-          onForkCreated={({ group, leftTask, rightTask }) => {
-            setForkGroups((prev) => [group, ...prev]);
-            setTasks((prev) => [
-              leftTask,
-              rightTask,
-              ...prev.filter((t) => t.id !== leftTask.id && t.id !== rightTask.id),
-            ]);
-            setExpandAllSignal((v) => v + 1);
-            setToast(isZh ? "已并行启动双分支分叉对比，并同步至左侧会话树" : "Fork & Compare started");
-          }}
-          onSelectTask={(id) => setSelectedTaskId(id)}
-          getHarnessLabel={getHarnessLabel}
-          isZh={isZh}
-        />
+        {forkOpen && (
+          <Suspense fallback={null}>
+            <LazyForkCompareDialog
+              open={forkOpen}
+              sourceTask={selectedTask}
+              initialGroupId={forkFocusGroupId}
+              defaultRepoPath={workspaceRoot}
+              recentWorkspaces={recentWorkspaces}
+              harnesses={harnesses}
+              tasks={tasks}
+              eventsByTask={eventsByTask}
+              forkGroups={forkGroups}
+              onClose={() => {
+                setForkOpen(false);
+                setForkFocusGroupId(undefined);
+              }}
+              onForkCreated={({ group, leftTask, rightTask }) => {
+                setForkGroups((prev) => [group, ...prev.filter((g) => g.id !== group.id)]);
+                setTasks((prev) => [
+                  leftTask,
+                  rightTask,
+                  ...prev.filter((t) => t.id !== leftTask.id && t.id !== rightTask.id),
+                ]);
+                setActiveArenaGroupId(group.id);
+                setForkOpen(false);
+                setForkFocusGroupId(undefined);
+                setExpandAllSignal((v) => v + 1);
+                setToast(
+                  isZh
+                    ? "已进入双栏分叉对比竞技场，A / B 分支并行执行中"
+                    : "Entered Fork Arena — Branches A & B running in parallel",
+                );
+              }}
+              onOpenArena={(gid) => {
+                setActiveArenaGroupId(gid);
+              }}
+              onSelectTask={handleSelectTask}
+              getHarnessLabel={getHarnessLabel}
+              isZh={isZh}
+            />
+          </Suspense>
+        )}
 
-        <ModelSettingsDialog
-          open={modelSettingsOpen}
-          harnesses={harnesses}
-          harnessModels={harnessModels}
-          refreshing={scanningHarnesses}
-          onRefreshModels={handleRefreshHarnesses}
-          onClose={() => setModelSettingsOpen(false)}
-          onSave={handleSaveModels}
-          isZh={isZh}
-        />
+        {modelSettingsOpen && (
+          <Suspense fallback={null}>
+            <LazyModelSettingsDialog
+              open={modelSettingsOpen}
+              harnesses={harnesses}
+              harnessModels={harnessModels}
+              refreshing={scanningHarnesses}
+              onRefreshModels={handleRefreshHarnesses}
+              onClose={() => setModelSettingsOpen(false)}
+              onSave={handleSaveModels}
+              isZh={isZh}
+            />
+          </Suspense>
+        )}
 
         <QuotaPopover
           anchorEl={quotaAnchor}
@@ -3642,7 +3969,11 @@ export function App() {
           isZh={isZh}
         />
 
-        <GuideDialog open={guideOpen} onClose={() => setGuideOpen(false)} isZh={isZh} />
+        {guideOpen && (
+          <Suspense fallback={null}>
+            <LazyGuideDialog open={guideOpen} onClose={() => setGuideOpen(false)} isZh={isZh} />
+          </Suspense>
+        )}
 
         <Menu
           anchorEl={exportMenuAnchor}
@@ -3668,57 +3999,65 @@ export function App() {
           </MenuItem>
         </Menu>
 
-        <CommandPaletteDialog
-          open={commandPaletteOpen}
-          onClose={() => setCommandPaletteOpen(false)}
-          tasks={tasks}
-          selectedTask={selectedTask}
-          taskStatusMap={taskStatusMap}
-          latestTimestampByTask={latestTimestampByTask}
-          harnesses={harnesses}
-          hasConversation={hasConversation}
-          stageOpen={stageOpen}
-          themeMode={themeMode}
-          isZh={isZh}
-          getHarnessLabel={getHarnessLabel}
-          onSelectTask={handleSelectTask}
-          onNewTask={() => {
-            setNewTaskPreset({
-              harnessId: selectedTask?.activeHarnessId,
-              repoPath: selectedTask?.repoPath || workspaceRoot,
-            });
-            setNewTaskOpen(true);
-          }}
-          onImportSessions={() => setImportOpen(true)}
-          onOpenHandoff={() => setHandoffOpen(true)}
-          onOpenFork={() => setForkOpen(true)}
-          onSwitchHarness={(id) => void handleSwitchHarness(id)}
-          onOpenModelSettings={() => setModelSettingsOpen(true)}
-          onRefreshQuotas={() => void fetchQuotas(true)}
-          onOpenChatSearch={() => {
-            setChatSearchOpen(true);
-            setChatSearchFocusSignal((v) => v + 1);
-          }}
-          onExportMarkdown={handleExportSessionMarkdown}
-          onCopyMarkdown={() => void handleCopySessionMarkdown()}
-          onToggleStage={() => {
-            if (stageOpen && stageSize === "fullscreen") {
-              setStageSize("side");
-            } else {
-              setStageOpen((v) => !v);
-            }
-          }}
-          onOpenStageTab={(tab, wide) => {
-            setStageOpen(true);
-            setStageTab(tab);
-            if (wide) {
-              handleStageSizeChange("wide");
-            }
-          }}
-          onToggleTheme={() => setThemeMode((v) => (v === "light" ? "dark" : "light"))}
-          onToggleLocale={() => setLocale((v) => (v === "zh" ? "en" : "zh"))}
-          onOpenGuide={() => setGuideOpen(true)}
-        />
+        {commandPaletteOpen && (
+          <Suspense fallback={null}>
+            <LazyCommandPaletteDialog
+              open={commandPaletteOpen}
+              onClose={() => setCommandPaletteOpen(false)}
+              tasks={tasks}
+              forkGroups={forkGroups}
+              activeArenaGroupId={activeArenaGroup?.id ?? null}
+              selectedTask={selectedTask}
+              taskStatusMap={taskStatusMap}
+              latestTimestampByTask={latestTimestampByTask}
+              harnesses={harnesses}
+              hasConversation={hasConversation}
+              stageOpen={stageOpen}
+              themeMode={themeMode}
+              isZh={isZh}
+              getHarnessLabel={getHarnessLabel}
+              onSelectTask={handleSelectTask}
+              onNewTask={() => {
+                setNewTaskPreset({
+                  harnessId: selectedTask?.activeHarnessId,
+                  repoPath: selectedTask?.repoPath || workspaceRoot,
+                });
+                setNewTaskOpen(true);
+              }}
+              onImportSessions={() => setImportOpen(true)}
+              onOpenHandoff={() => setHandoffOpen(true)}
+              onOpenFork={() => setForkOpen(true)}
+              onOpenForkGroup={handleOpenForkGroup}
+              onExitArena={handleExitArena}
+              onSwitchHarness={(id) => void handleSwitchHarness(id)}
+              onOpenModelSettings={() => setModelSettingsOpen(true)}
+              onRefreshQuotas={() => void fetchQuotas(true)}
+              onOpenChatSearch={() => {
+                setChatSearchOpen(true);
+                setChatSearchFocusSignal((v) => v + 1);
+              }}
+              onExportMarkdown={handleExportSessionMarkdown}
+              onCopyMarkdown={() => void handleCopySessionMarkdown()}
+              onToggleStage={() => {
+                if (stageOpen && stageSize === "fullscreen") {
+                  setStageSize("side");
+                } else {
+                  setStageOpen((v) => !v);
+                }
+              }}
+              onOpenStageTab={(tab, wide) => {
+                setStageOpen(true);
+                setStageTab(tab);
+                if (wide) {
+                  handleStageSizeChange("wide");
+                }
+              }}
+              onToggleTheme={() => setThemeMode((v) => (v === "light" ? "dark" : "light"))}
+              onToggleLocale={() => setLocale((v) => (v === "zh" ? "en" : "zh"))}
+              onOpenGuide={() => setGuideOpen(true)}
+            />
+          </Suspense>
+        )}
 
         <Snackbar
           open={Boolean(toast)}
