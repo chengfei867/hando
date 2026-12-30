@@ -56,6 +56,8 @@ import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
+import DataObjectRoundedIcon from "@mui/icons-material/DataObjectRounded";
+import KeyboardRoundedIcon from "@mui/icons-material/KeyboardRounded";
 import type {
   BrowserStageState,
   ChatAttachment,
@@ -85,7 +87,14 @@ import { ChatTimeline, groupTimelineEvents } from "./components/ChatTimeline.js"
 import type { GitSnapshotData } from "./components/DiffStagePane.js";
 import type { FileOpenRequest } from "./components/FileExplorerStagePane.js";
 import { QuotaPopover, getQuotaColor } from "./components/QuotaPopover.js";
+import { WorkbenchOverviewCard } from "./components/WorkbenchOverviewCard.js";
 import { FileLinkContext } from "./utils/fileLinkContext.js";
+import {
+  isEditableElement,
+  isImeComposing,
+  isMacPlatform,
+} from "./utils/keyboardHelpers.js";
+import { interpolatePromptTemplate } from "./utils/slashHelpers.js";
 import {
   mergeWithBuiltinTemplates,
   normalizeSlashCommand,
@@ -149,6 +158,11 @@ const LazyCommandPaletteDialog = lazy(() =>
 const LazyGuideDialog = lazy(() =>
   import("./components/GuideDialog.js").then((m) => ({ default: m.GuideDialog })),
 );
+const LazyShortcutsDialog = lazy(() =>
+  import("./components/ShortcutsDialog.js").then((m) => ({
+    default: m.ShortcutsDialog,
+  })),
+);
 const LazySubagentInspectorDrawer = lazy(() =>
   import("./components/SubagentInspectorDrawer.js").then((m) => ({
     default: m.SubagentInspectorDrawer,
@@ -172,6 +186,16 @@ const EMPTY_QUEUE: QueuedPromptItem[] = [];
 const EMPTY_SUBAGENTS: SubagentSummary[] = [];
 const EMPTY_MATCH_INDICES: number[] = [];
 const EMPTY_MATCH_SET: ReadonlySet<number> = new Set<number>();
+
+function isNetworkFetchError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message || "";
+  return (
+    msg.includes("Failed to fetch") ||
+    msg.includes("Load failed") ||
+    msg.includes("NetworkError")
+  );
+}
 
 function readFallbackCustomTemplates(): PromptTemplate[] {
   try {
@@ -382,6 +406,9 @@ export function App() {
   const forkGroupsRef = useRef<ForkCompareGroup[]>([]);
   forkGroupsRef.current = forkGroups;
   const [activeArenaGroupId, setActiveArenaGroupId] = useState<string | null>(null);
+  const [arenaStageSide, setArenaStageSide] = useState<"A" | "B">("A");
+  const [overviewOpen, setOverviewOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [composerDraftSignal, setComposerDraftSignal] = useState<
     { seq: number; text: string; append?: boolean } | undefined
   >(undefined);
@@ -441,6 +468,8 @@ export function App() {
   );
   const gitReqSeqRef = useRef(0);
   const subagentsReqSeqRef = useRef(0);
+  const activeArenaGroupRef = useRef<ForkCompareGroup | null>(null);
+  const stageTaskIdRef = useRef<string>("");
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
@@ -470,7 +499,17 @@ export function App() {
   );
 
   const publishSubagentSync = useCallback((payload: SubagentSyncedPayload) => {
-    subagentSyncCacheRef.current.set(`${payload.taskId}::${payload.subagentId}`, payload);
+    const cache = subagentSyncCacheRef.current;
+    const key = `${payload.taskId}::${payload.subagentId}`;
+    if (cache.has(key)) {
+      cache.delete(key);
+    } else if (cache.size >= 24) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cache.delete(oldestKey);
+      }
+    }
+    cache.set(key, payload);
     for (const listener of subagentSyncListenersRef.current) {
       listener(payload);
     }
@@ -505,11 +544,25 @@ export function App() {
 
   const stageTask = useMemo(() => {
     if (activeArenaGroup) {
-      const preferredId = activeArenaGroup.winnerTaskId || activeArenaGroup.leftTaskId;
-      return tasks.find((t) => t.id === preferredId) ?? selectedTask;
+      const preferredId =
+        arenaStageSide === "B"
+          ? activeArenaGroup.rightTaskId
+          : activeArenaGroup.leftTaskId;
+      const fallbackId =
+        activeArenaGroup.winnerTaskId ||
+        activeArenaGroup.leftTaskId ||
+        activeArenaGroup.rightTaskId;
+      return (
+        tasks.find((t) => t.id === preferredId) ??
+        tasks.find((t) => t.id === fallbackId) ??
+        selectedTask
+      );
     }
     return selectedTask;
-  }, [activeArenaGroup, tasks, selectedTask]);
+  }, [activeArenaGroup, arenaStageSide, tasks, selectedTask]);
+
+  activeArenaGroupRef.current = activeArenaGroup;
+  stageTaskIdRef.current = stageTask?.id ?? "";
 
   const currentEvents = useMemo(
     () => (selectedTask ? (eventsByTask[selectedTask.id] ?? EMPTY_EVENTS) : EMPTY_EVENTS),
@@ -801,7 +854,7 @@ export function App() {
           );
         }
       } catch (err) {
-        if (err instanceof Error && !err.message.includes("Failed to fetch")) {
+        if (err instanceof Error && !isNetworkFetchError(err)) {
           throw err;
         }
       }
@@ -852,8 +905,27 @@ export function App() {
         setToast(isZhRef.current ? "已删除自定义模板" : "Custom template deleted");
         return;
       }
-    } catch {
-      // fall through to local removal
+
+      if (res.status !== 404) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setToast(
+          err.error ||
+            (isZhRef.current ? "删除自定义模板失败" : "Failed to delete custom template"),
+        );
+        return;
+      }
+    } catch (err) {
+      if (!isNetworkFetchError(err)) {
+        setToast(
+          err instanceof Error
+            ? err.message
+            : isZhRef.current
+              ? "删除自定义模板失败"
+              : "Failed to delete custom template",
+        );
+        return;
+      }
+      // Network offline / fallback mode: fall through to local removal
     }
 
     setPromptTemplates((prev) => {
@@ -949,6 +1021,7 @@ export function App() {
     forkOpen ||
     modelSettingsOpen ||
     guideOpen ||
+    shortcutsOpen ||
     commandPaletteOpen ||
     Boolean(inspectorState) ||
     Boolean(quotaAnchor) ||
@@ -957,6 +1030,7 @@ export function App() {
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (isImeComposing(e)) return;
       if (e.key !== "Escape" || stageSize !== "fullscreen" || e.defaultPrevented) return;
       if (hasOverlayOpen) return;
       if (document.querySelector(".MuiModal-root:not([aria-hidden='true'])")) return;
@@ -966,23 +1040,29 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [stageSize, hasOverlayOpen]);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K (Command Palette) & Cmd/Ctrl+F (In-Session Search)
+  // Global keyboard shortcuts: Cmd/Ctrl+K (Command Palette), Cmd/Ctrl+F (In-Session Search), and ? (Shortcuts Cheat-Sheet)
   useEffect(() => {
     function onGlobalShortcut(e: KeyboardEvent) {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      if (e.repeat || isImeComposing(e)) return;
+
+      const targetEl =
+        e.target instanceof Element
+          ? e.target
+          : document.activeElement instanceof Element
+            ? document.activeElement
+            : null;
+      const inXterm = Boolean(targetEl?.closest(".xterm"));
+      const isMac = isMacPlatform();
       const key = e.key.toLowerCase();
 
-      if (key === "k" && !e.shiftKey) {
-        e.preventDefault();
-        setCommandPaletteOpen((prev) => !prev);
-        return;
-      }
-
-      if (key === "f" && !e.shiftKey) {
-        if (
-          document.activeElement instanceof Element &&
-          document.activeElement.closest(".xterm")
-        ) {
+      // Global `?` shortcut (no Cmd/Ctrl/Alt modifier, outside inputs / xterm / open modals)
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === "?") {
+        if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {
+          return;
+        }
+        if (shortcutsOpen) {
+          e.preventDefault();
+          setShortcutsOpen(false);
           return;
         }
         if (
@@ -991,7 +1071,47 @@ export function App() {
         ) {
           return;
         }
-        if (stageSize === "fullscreen" || activeArenaGroup || !selectedTask || !hasConversation) {
+        e.preventDefault();
+        setShortcutsOpen(true);
+        return;
+      }
+
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+
+      // Platform-safe Command Palette trigger:
+      // - Cmd+K works everywhere
+      // - Ctrl+K never hijacks `.xterm` on any OS, nor Cocoa Ctrl+K inside macOS editable inputs
+      const inEditable =
+        isEditableElement(e.target) || isEditableElement(document.activeElement);
+      const isPaletteKey =
+        key === "k" &&
+        !e.shiftKey &&
+        ((e.metaKey && !e.ctrlKey) ||
+          (e.ctrlKey && !e.metaKey && !inXterm && !(isMac && inEditable)));
+
+      if (isPaletteKey) {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (key === "f" && !e.shiftKey) {
+        if (inXterm) {
+          return;
+        }
+        if (
+          hasOverlayOpen ||
+          document.querySelector(".MuiModal-root:not([aria-hidden='true'])")
+        ) {
+          return;
+        }
+        if (
+          stageSize === "fullscreen" ||
+          activeArenaGroup ||
+          overviewOpen ||
+          !selectedTask ||
+          !hasConversation
+        ) {
           return;
         }
         e.preventDefault();
@@ -1001,7 +1121,15 @@ export function App() {
     }
     window.addEventListener("keydown", onGlobalShortcut);
     return () => window.removeEventListener("keydown", onGlobalShortcut);
-  }, [hasOverlayOpen, stageSize, activeArenaGroup, selectedTask, hasConversation]);
+  }, [
+    hasOverlayOpen,
+    shortcutsOpen,
+    stageSize,
+    activeArenaGroup,
+    overviewOpen,
+    selectedTask,
+    hasConversation,
+  ]);
 
   // WebSocket live event stream with StrictMode-clean deferred connect, exponential backoff, and reconnect catch-up
   useEffect(() => {
@@ -1114,7 +1242,24 @@ export function App() {
               ? prev.map((t) => (t.id === msg.task.id ? msg.task : t))
               : [msg.task, ...prev];
           });
-          if (msg.task.status === "completed" && msg.task.id === selectedTaskIdRef.current) {
+          const arenaGrp = activeArenaGroupRef.current;
+          if (arenaGrp) {
+            if (
+              msg.task.status !== "running" &&
+              (msg.task.id === arenaGrp.leftTaskId || msg.task.id === arenaGrp.rightTaskId)
+            ) {
+              const currStageTask =
+                msg.task.id === stageTaskIdRef.current
+                  ? msg.task
+                  : tasksRef.current.find((t) => t.id === stageTaskIdRef.current);
+              if (currStageTask) {
+                void loadGitSnapshot(currStageTask.worktreePath || currStageTask.repoPath);
+              }
+            }
+          } else if (
+            msg.task.status === "completed" &&
+            msg.task.id === selectedTaskIdRef.current
+          ) {
             void loadGitSnapshot(msg.task.worktreePath || msg.task.repoPath);
           }
           return;
@@ -1385,6 +1530,7 @@ export function App() {
         lastScrollTopRef.current = el.scrollTop;
       }
     });
+    return () => cancelAnimationFrame(scrollRafRef.current);
   }, [selectedTask?.id]);
 
   // In-session message search matching & smooth centered scrolling
@@ -1485,6 +1631,79 @@ export function App() {
     );
   }, [selectedTask, groupedTimeline, harnessModels, getHarnessLabel, isZh]);
 
+  const handleExportSessionJson = useCallback(async () => {
+    setExportMenuAnchor(null);
+    if (!selectedTask) return;
+    const filename = `hando-${selectedTask.id}.json`;
+    try {
+      const res = await fetch(
+        `/api/tasks/${encodeURIComponent(selectedTask.id)}/export?format=json`,
+      );
+      let jsonText: string;
+      if (res.ok) {
+        jsonText = await res.text();
+      } else {
+        jsonText = JSON.stringify(
+          {
+            exportedAt: new Date().toISOString(),
+            task: selectedTask,
+            events: eventsByTask[selectedTask.id] ?? EMPTY_EVENTS,
+          },
+          null,
+          2,
+        );
+      }
+      const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+      setToast(isZh ? `已下载完整归档 ${filename}` : `Downloaded ${filename}`);
+    } catch {
+      setToast(isZh ? "导出 JSON 归档失败" : "Failed to export JSON archive");
+    }
+  }, [selectedTask, eventsByTask, isZh]);
+
+  const handleApplyPromptTemplateFromPalette = useCallback(
+    (rawContent: string) => {
+      setOverviewOpen(false);
+      setActiveArenaGroupId((currArena) => {
+        if (currArena) {
+          const grp = forkGroupsRef.current.find((g) => g.id === currArena);
+          const preferredId = grp?.winnerTaskId || grp?.leftTaskId;
+          if (preferredId) {
+            setSelectedTaskId(preferredId);
+          }
+        }
+        return null;
+      });
+      const interpolated = interpolatePromptTemplate(rawContent, {
+        branch: gitSnapshot?.branch || selectedTask?.branch,
+        workspace: selectedTask
+          ? selectedTask.worktreePath || selectedTask.repoPath
+          : workspaceRoot,
+        changedFiles: gitSnapshot?.changedFiles,
+        isZh,
+      });
+      setComposerDraftSignal((prev) => ({
+        seq: (prev?.seq ?? 0) + 1,
+        text: interpolated,
+      }));
+    },
+    [gitSnapshot?.branch, gitSnapshot?.changedFiles, selectedTask, workspaceRoot, isZh],
+  );
+
+  const handleOpenOverview = useCallback(() => {
+    setInspectorState(null);
+    setActiveArenaGroupId(null);
+    setOverviewOpen(true);
+  }, []);
+
   // Jitter-free rAF auto-scroll during 60fps streaming
   useEffect(() => {
     if (!shouldAutoScrollRef.current) return;
@@ -1533,7 +1752,7 @@ export function App() {
     const res = await fetch("/api/tasks", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(input),
+      body: JSON.stringify({ ...input, locale }),
     });
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -1544,12 +1763,14 @@ export function App() {
     const data = (await res.json()) as { task: TaskWorkspace; events: UnifiedEvent[] };
     setTasks((prev) => [data.task, ...prev.filter((t) => t.id !== data.task.id)]);
     setEventsByTask((prev) => ({ ...prev, [data.task.id]: data.events }));
+    setOverviewOpen(false);
     setActiveArenaGroupId(null);
     setSelectedTaskId(data.task.id);
     setToast(isZh ? `已创建任务「${data.task.title}」` : `Created "${data.task.title}"`);
   }
 
   const handleSelectTask = useCallback((id: string) => {
+    setOverviewOpen(false);
     setActiveArenaGroupId(null);
     setSelectedTaskId(id);
     setInspectorState((prev) => (prev && prev.taskId !== id ? null : prev));
@@ -1759,7 +1980,17 @@ export function App() {
 
   const handleOpenForkGroup = useCallback((groupId: string) => {
     setInspectorState(null);
+    setOverviewOpen(false);
+    const grp = forkGroupsRef.current.find((g) => g.id === groupId);
+    setArenaStageSide(grp && grp.winnerTaskId === grp.rightTaskId ? "B" : "A");
     setActiveArenaGroupId(groupId);
+  }, []);
+
+  const handleInspectArenaBranchDiff = useCallback((side: "A" | "B") => {
+    setArenaStageSide(side);
+    setHasOpenedStage(true);
+    setStageOpen(true);
+    setStageTab("diff");
   }, []);
 
   const handleInspectSubagent = useCallback((taskId: string, subagentId: string) => {
@@ -2358,12 +2589,19 @@ export function App() {
     return set;
   }, [tasks, eventsByTask, subagentsByTask, statusTick]);
 
-  // Light up a green dot ONLY when a running session finishes (transitions running -> completed)
+  // Light up a green dot ONLY when a running session finishes (transitions running -> completed),
+  // and refresh Git snapshot if either Fork Arena branch finishes!
   useEffect(() => {
     const prevRunning = prevRunningIdsRef.current;
     const newlyFinished: string[] = [];
+    let arenaBranchFinished = false;
+    const arenaGrp = activeArenaGroupRef.current;
+
     for (const id of prevRunning) {
       if (!runningTaskIds.has(id)) {
+        if (arenaGrp && (id === arenaGrp.leftTaskId || id === arenaGrp.rightTaskId)) {
+          arenaBranchFinished = true;
+        }
         const t = tasks.find((x) => x.id === id);
         if (t && t.status !== "failed") {
           if (id !== selectedTaskIdRef.current || document.hidden) {
@@ -2374,6 +2612,13 @@ export function App() {
     }
     prevRunningIdsRef.current = new Set(runningTaskIds);
 
+    if (arenaBranchFinished) {
+      const currStage = tasks.find((x) => x.id === stageTaskIdRef.current);
+      if (currStage) {
+        void loadGitSnapshot(currStage.worktreePath || currStage.repoPath);
+      }
+    }
+
     if (newlyFinished.length > 0) {
       setUnreadCompleted((prev) => {
         const next = { ...prev };
@@ -2381,7 +2626,7 @@ export function App() {
         return next;
       });
     }
-  }, [runningTaskIds, tasks]);
+  }, [runningTaskIds, tasks, loadGitSnapshot]);
 
   useEffect(() => {
     function onVisibilityChange() {
@@ -2531,25 +2776,100 @@ export function App() {
               </IconButton>
             </Tooltip>
 
-            <Stack direction="row" spacing={0.85} alignItems="center" sx={{ mr: 0.75, flexShrink: 0 }}>
-              <Box
+            <Tooltip title={isZh ? "查看工作台总览" : "Workbench Overview"}>
+              <Stack
+                direction="row"
+                spacing={0.85}
+                alignItems="center"
+                role="button"
+                tabIndex={0}
+                onClick={handleOpenOverview}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    handleOpenOverview();
+                  }
+                }}
                 sx={{
-                  width: 22,
-                  height: 22,
-                  borderRadius: "7px",
-                  background: "linear-gradient(135deg, #1A73E8 0%, #4285F4 60%, #34A853 100%)",
-                  display: "grid",
-                  placeItems: "center",
+                  mr: 0.75,
+                  px: 0.65,
+                  py: 0.35,
+                  borderRadius: "9px",
+                  flexShrink: 0,
+                  cursor: "pointer",
+                  userSelect: "none",
+                  transition: "background-color 140ms ease",
+                  "&:hover": { bgcolor: "action.hover" },
                 }}
               >
-                <AutoAwesomeRoundedIcon sx={{ fontSize: 13, color: "#fff" }} />
-              </Box>
-              <Typography variant="subtitle1" sx={{ fontWeight: 700, letterSpacing: "-0.02em" }}>
-                Hando
-              </Typography>
-            </Stack>
+                <Box
+                  sx={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: "7px",
+                    background: "linear-gradient(135deg, #1A73E8 0%, #4285F4 60%, #34A853 100%)",
+                    display: "grid",
+                    placeItems: "center",
+                  }}
+                >
+                  <AutoAwesomeRoundedIcon sx={{ fontSize: 13, color: "#fff" }} />
+                </Box>
+                <Typography variant="subtitle1" sx={{ fontWeight: 700, letterSpacing: "-0.02em" }}>
+                  Hando
+                </Typography>
+              </Stack>
+            </Tooltip>
 
-            {selectedTask && (
+            {activeArenaGroup ? (
+              <Stack
+                direction="row"
+                spacing={0.85}
+                alignItems="center"
+                sx={{ minWidth: 0, overflow: "hidden" }}
+              >
+                <Chip
+                  size="small"
+                  color="primary"
+                  variant="outlined"
+                  icon={<CallSplitRoundedIcon sx={{ fontSize: "14px !important" }} />}
+                  label={isZh ? "分叉对比竞技场 · A vs B" : "Fork Arena · A vs B"}
+                  sx={{
+                    height: 27,
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    flexShrink: 0,
+                    bgcolor: (t) =>
+                      t.palette.mode === "dark"
+                        ? "rgba(138, 180, 248, 0.12)"
+                        : "rgba(26, 115, 232, 0.07)",
+                  }}
+                />
+                <Typography
+                  variant="body2"
+                  color="text.secondary"
+                  noWrap
+                  sx={{
+                    maxWidth: { sm: 140, md: 220, lg: 300 },
+                    display: { xs: "none", sm: "block" },
+                  }}
+                >
+                  {activeArenaGroup.prompt}
+                </Typography>
+              </Stack>
+            ) : overviewOpen || !selectedTask ? (
+              <Chip
+                size="small"
+                variant="outlined"
+                label={isZh ? "工作台总览" : "Workbench Overview"}
+                sx={{
+                  height: 26,
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  color: "text.secondary",
+                  bgcolor: "background.paper",
+                }}
+              />
+            ) : (
               <Stack
                 direction="row"
                 spacing={0.85}
@@ -2751,7 +3071,7 @@ export function App() {
                                 height: 7,
                                 ml: "8px !important",
                                 borderRadius: "50%",
-                                bgcolor: isWatching ? "#1E8E3E" : "warning.main",
+                                bgcolor: isWatching ? "success.main" : "warning.main",
                                 boxShadow: isWatching
                                   ? "0 0 0 3px rgba(30, 142, 62, 0.2)"
                                   : "none",
@@ -2969,7 +3289,7 @@ export function App() {
               size="small"
               variant="outlined"
               startIcon={<SwapHorizRoundedIcon />}
-              disabled={!selectedTask}
+              disabled={!selectedTask || Boolean(activeArenaGroup) || overviewOpen}
               onClick={() => setHandoffOpen(true)}
               sx={{
                 px: 1.65,
@@ -3045,6 +3365,16 @@ export function App() {
               >
                 {isZh ? (stageOpen ? "收起舞台" : "浏览器 / 终端") : stageOpen ? "Hide Stage" : "Stage"}
               </Button>
+            </Tooltip>
+
+            <Tooltip title={isZh ? "键盘快捷键一览 (?)" : "Keyboard Shortcuts (?)"}>
+              <IconButton
+                size="small"
+                onClick={() => setShortcutsOpen(true)}
+                sx={{ flexShrink: 0 }}
+              >
+                <KeyboardRoundedIcon fontSize="small" />
+              </IconButton>
             </Tooltip>
 
             <Tooltip title={isZh ? "使用指南" : "Quick Guide"}>
@@ -3242,7 +3572,9 @@ export function App() {
                     latestTimestampByTask={latestTimestampByTask}
                     forkGroups={forkGroups}
                     activeArenaGroupId={activeArenaGroup?.id ?? null}
-                    selectedTaskId={activeArenaGroup ? "" : (selectedTask?.id ?? "")}
+                    selectedTaskId={
+                      activeArenaGroup || overviewOpen ? "" : (selectedTask?.id ?? "")
+                    }
                     scanningHarnesses={scanningHarnesses}
                     expandAllSignal={expandAllSignal}
                     onSelectTask={handleSelectTask}
@@ -3289,10 +3621,14 @@ export function App() {
                   eventsByTask={eventsByTask}
                   runningTaskIds={runningTaskIds}
                   harnessModels={harnessModels}
+                  inspectedDiffSide={
+                    stageOpen && stageTab === "diff" ? arenaStageSide : null
+                  }
                   getHarnessLabel={getHarnessLabel}
                   onSwitchGroup={handleOpenForkGroup}
                   onSelectTask={handleSelectTask}
                   onStopTask={(id) => void handleStopTaskById(id)}
+                  onInspectBranchDiff={handleInspectArenaBranchDiff}
                   onPickWinner={handlePickArenaWinner}
                   onBroadcastPrompt={handleArenaBroadcastPrompt}
                   onOpenNewFork={() => setForkOpen(true)}
@@ -3301,6 +3637,60 @@ export function App() {
                   isZh={isZh}
                 />
               </Suspense>
+            ) : overviewOpen || !selectedTask ? (
+              <Paper
+                elevation={0}
+                sx={{
+                  flex: 1,
+                  minWidth: 0,
+                  position: "relative",
+                  borderRadius: "18px",
+                  display: "flex",
+                  flexDirection: "column",
+                  overflowY: "auto",
+                  px: { xs: 2, sm: 3.5, md: 5 },
+                  py: 3,
+                  border: "1px solid",
+                  borderColor: "divider",
+                  boxShadow: (t) =>
+                    t.palette.mode === "dark"
+                      ? "0 4px 24px rgba(0,0,0,0.28)"
+                      : "0 1px 2px rgba(15,23,42,0.03), 0 8px 28px rgba(15,23,42,0.04)",
+                }}
+              >
+                <WorkbenchOverviewCard
+                  harnesses={harnesses}
+                  harnessModels={harnessModels}
+                  quotas={quotas}
+                  tasks={tasks}
+                  runningTaskIds={runningTaskIds}
+                  subagentsByTask={subagentsByTask}
+                  forkGroups={forkGroups}
+                  recentWorkspaces={recentWorkspaces}
+                  activeTask={selectedTask}
+                  isZh={isZh}
+                  onNewSession={(preset) => {
+                    setNewTaskPreset({
+                      harnessId: preset?.harnessId ?? selectedTask?.activeHarnessId,
+                      repoPath: preset?.repoPath ?? selectedTask?.repoPath ?? workspaceRoot,
+                    });
+                    setNewTaskOpen(true);
+                  }}
+                  onImportSessions={() => setImportOpen(true)}
+                  onOpenForkArena={() => {
+                    if (forkGroups.length > 0) {
+                      handleOpenForkGroup(forkGroups[0].id);
+                    } else {
+                      setForkOpen(true);
+                    }
+                  }}
+                  onOpenShortcuts={() => setShortcutsOpen(true)}
+                  onOpenQuotas={handleOpenQuotas}
+                  onResumeActiveTask={
+                    selectedTask ? () => setOverviewOpen(false) : undefined
+                  }
+                />
+              </Paper>
             ) : (
             <Paper
               elevation={0}
@@ -3424,7 +3814,7 @@ export function App() {
                             "&:hover": { bgcolor: "action.hover", color: "text.primary" },
                           }}
                         >
-                          {isZh ? "导出 .md" : "Export .md"}
+                          {isZh ? "导出" : "Export"}
                         </Button>
                       </Stack>
                     )}
@@ -3734,6 +4124,7 @@ export function App() {
                       harnessModels={harnessModels}
                       matchedIdxSet={matchedIdxSet}
                       activeMatchIdx={activeMatchTimelineIdx}
+                      searchQuery={chatSearchOpen ? chatSearchQuery : ""}
                       getHarnessLabel={getHarnessLabel}
                       onCopy={copyText}
                       onSelectTask={handleSelectTask}
@@ -3848,6 +4239,8 @@ export function App() {
                     ? selectedTask.worktreePath || selectedTask.repoPath
                     : workspaceRoot
                 }
+                gitBranch={gitSnapshot?.branch || selectedTask?.branch}
+                changedFiles={gitSnapshot?.changedFiles}
                 disabled={!selectedTask}
                 isTaskRunning={isTaskRunning}
                 harnessLabel={
@@ -3919,52 +4312,56 @@ export function App() {
                     alignItems: "center",
                     borderBottom: "1px solid",
                     borderColor: "divider",
-                    pr: 1,
+                    pr: 0.75,
                   }}
                 >
                   <Tabs
                     value={stageTab}
                     onChange={(_, v: StageTab) => setStageTab(v)}
                     variant="scrollable"
-                    scrollButtons="auto"
-                    allowScrollButtonsMobile
+                    scrollButtons={false}
                     sx={{
                       flex: 1,
                       minWidth: 0,
-                      minHeight: 46,
+                      minHeight: 38,
+                      "& .MuiTabs-flexContainer": {
+                        gap: 0.25,
+                      },
                       "& .MuiTab-root": {
-                        minHeight: 46,
-                        minWidth: 0,
-                        fontSize: 12.5,
-                        px: 1.1,
+                        minHeight: 38,
+                        minWidth: "0 !important",
+                        px: 0.95,
+                        py: 0.5,
+                        fontSize: 12,
+                        gap: 0.45,
                         whiteSpace: "nowrap",
                       },
                       "& .MuiTab-iconWrapper": {
-                        mr: 0.55,
+                        mr: "0 !important",
                       },
                     }}
                   >
                     <Tab
                       value="browser"
-                      icon={<PublicRoundedIcon sx={{ fontSize: 15.5 }} />}
+                      icon={<PublicRoundedIcon sx={{ fontSize: 14.5 }} />}
                       iconPosition="start"
-                      label={isZh ? "共享浏览器" : "Browser"}
+                      label={isZh ? "浏览器" : "Browser"}
                     />
                     <Tab
                       value="terminal"
-                      icon={<TerminalRoundedIcon sx={{ fontSize: 15.5 }} />}
+                      icon={<TerminalRoundedIcon sx={{ fontSize: 14.5 }} />}
                       iconPosition="start"
-                      label={isZh ? "交互终端" : "Terminal"}
+                      label={isZh ? "终端" : "Terminal"}
                     />
                     <Tab
                       value="diff"
-                      icon={<DifferenceOutlinedIcon sx={{ fontSize: 15.5 }} />}
+                      icon={<DifferenceOutlinedIcon sx={{ fontSize: 14.5 }} />}
                       iconPosition="start"
                       label={isZh ? "代码变更" : "Diff"}
                     />
                     <Tab
                       value="files"
-                      icon={<CodeRoundedIcon sx={{ fontSize: 15.5 }} />}
+                      icon={<CodeRoundedIcon sx={{ fontSize: 14.5 }} />}
                       iconPosition="start"
                       label={isZh ? "代码浏览" : "Files"}
                     />
@@ -4030,6 +4427,56 @@ export function App() {
                     </Tooltip>
                   </Stack>
                 </Box>
+
+                {activeArenaGroup && stageTab !== "browser" && (
+                  <Stack
+                    direction="row"
+                    alignItems="center"
+                    justifyContent="space-between"
+                    spacing={1}
+                    sx={{
+                      px: 1.5,
+                      py: 0.6,
+                      borderBottom: "1px solid",
+                      borderColor: "divider",
+                      bgcolor: (t) =>
+                        t.palette.mode === "dark"
+                          ? "rgba(255,255,255,0.02)"
+                          : "rgba(248,250,253,0.9)",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Typography variant="caption" color="text.secondary" fontWeight={600} noWrap>
+                      {isZh ? "当前舞台聚焦分支：" : "Stage Target:"}
+                    </Typography>
+                    <Stack direction="row" spacing={0.5} alignItems="center">
+                      {(["A", "B"] as const).map((side) => {
+                        const branchTask = tasks.find(
+                          (t) =>
+                            t.id ===
+                            (side === "A"
+                              ? activeArenaGroup.leftTaskId
+                              : activeArenaGroup.rightTaskId),
+                        );
+                        const activeSide = arenaStageSide === side;
+                        return (
+                          <Chip
+                            key={side}
+                            size="small"
+                            clickable
+                            color={activeSide ? "primary" : "default"}
+                            variant={activeSide ? "filled" : "outlined"}
+                            onClick={() => setArenaStageSide(side)}
+                            label={`${isZh ? `分支 ${side}` : `Branch ${side}`}${
+                              branchTask ? ` · ${getHarnessLabel(branchTask.activeHarnessId)}` : ""
+                            }`}
+                            sx={{ height: 22, fontSize: 11, fontWeight: activeSide ? 600 : 500 }}
+                          />
+                        );
+                      })}
+                    </Stack>
+                  </Stack>
+                )}
 
                 <Box sx={{ flex: 1, minHeight: 0, p: 1.75, display: "flex", flexDirection: "column" }}>
                   {stageTab === "browser" && (
@@ -4247,6 +4694,7 @@ export function App() {
                     return [...deduped, ...prev];
                   });
                   setEventsByTask((prev) => mergeAllTaskEvents(prev, newEvents));
+                  setOverviewOpen(false);
                   setActiveArenaGroupId(null);
                   setSelectedTaskId(newTasks[0].id);
                 }
@@ -4273,6 +4721,7 @@ export function App() {
               locale={locale}
               onClose={() => setHandoffOpen(false)}
               onCommitted={({ mode, toHarnessId, targetTask, targetEvents, autoRun }) => {
+                setOverviewOpen(false);
                 setActiveArenaGroupId(null);
                 if (mode === "fork" && targetTask) {
                   setTasks((prev) => [targetTask, ...prev.filter((t) => t.id !== targetTask.id)]);
@@ -4331,6 +4780,8 @@ export function App() {
                   rightTask,
                   ...prev.filter((t) => t.id !== leftTask.id && t.id !== rightTask.id),
                 ]);
+                setOverviewOpen(false);
+                setArenaStageSide("A");
                 setActiveArenaGroupId(group.id);
                 setForkOpen(false);
                 setForkFocusGroupId(undefined);
@@ -4380,7 +4831,22 @@ export function App() {
 
         {guideOpen && (
           <Suspense fallback={null}>
-            <LazyGuideDialog open={guideOpen} onClose={() => setGuideOpen(false)} isZh={isZh} />
+            <LazyGuideDialog
+              open={guideOpen}
+              onClose={() => setGuideOpen(false)}
+              onOpenShortcuts={() => setShortcutsOpen(true)}
+              isZh={isZh}
+            />
+          </Suspense>
+        )}
+
+        {shortcutsOpen && (
+          <Suspense fallback={null}>
+            <LazyShortcutsDialog
+              open={shortcutsOpen}
+              onClose={() => setShortcutsOpen(false)}
+              isZh={isZh}
+            />
           </Suspense>
         )}
 
@@ -4388,7 +4854,7 @@ export function App() {
           anchorEl={exportMenuAnchor}
           open={Boolean(exportMenuAnchor)}
           onClose={() => setExportMenuAnchor(null)}
-          slotProps={{ paper: { sx: { borderRadius: "13px", mt: 0.5, minWidth: 210 } } }}
+          slotProps={{ paper: { sx: { borderRadius: "13px", mt: 0.5, minWidth: 230 } } }}
         >
           <MenuItem onClick={handleExportSessionMarkdown}>
             <Stack direction="row" spacing={1.25} alignItems="center">
@@ -4403,6 +4869,15 @@ export function App() {
               <ContentCopyRoundedIcon sx={{ fontSize: 16, color: "text.secondary" }} />
               <Typography variant="body2" fontSize={13}>
                 {isZh ? "复制全文 Markdown" : "Copy full Markdown"}
+              </Typography>
+            </Stack>
+          </MenuItem>
+          <Divider sx={{ my: 0.5 }} />
+          <MenuItem onClick={() => void handleExportSessionJson()}>
+            <Stack direction="row" spacing={1.25} alignItems="center">
+              <DataObjectRoundedIcon sx={{ fontSize: 17, color: "primary.main" }} />
+              <Typography variant="body2" fontSize={13}>
+                {isZh ? "下载完整 JSON 归档 (.json)" : "Download JSON Archive (.json)"}
               </Typography>
             </Stack>
           </MenuItem>
@@ -4448,6 +4923,9 @@ export function App() {
               }}
               onExportMarkdown={handleExportSessionMarkdown}
               onCopyMarkdown={() => void handleCopySessionMarkdown()}
+              onExportJson={() => void handleExportSessionJson()}
+              promptTemplates={promptTemplates}
+              onApplyPromptTemplate={handleApplyPromptTemplateFromPalette}
               onToggleStage={() => {
                 if (stageOpen && stageSize === "fullscreen") {
                   setStageSize("side");
@@ -4465,6 +4943,8 @@ export function App() {
               onToggleTheme={() => setThemeMode((v) => (v === "light" ? "dark" : "light"))}
               onToggleLocale={() => setLocale((v) => (v === "zh" ? "en" : "zh"))}
               onOpenGuide={() => setGuideOpen(true)}
+              onOpenShortcuts={() => setShortcutsOpen(true)}
+              onOpenOverview={handleOpenOverview}
             />
           </Suspense>
         )}

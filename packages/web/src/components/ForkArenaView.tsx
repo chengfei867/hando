@@ -32,6 +32,7 @@ import HistoryRoundedIcon from "@mui/icons-material/HistoryRounded";
 import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
 import CheckCircleOutlineRoundedIcon from "@mui/icons-material/CheckCircleOutlineRounded";
 import ErrorOutlineRoundedIcon from "@mui/icons-material/ErrorOutlineRounded";
+import DifferenceOutlinedIcon from "@mui/icons-material/DifferenceOutlined";
 import type {
   ForkCompareGroup,
   HarnessId,
@@ -40,6 +41,7 @@ import type {
   UnifiedEvent,
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
+import { isImeComposing } from "../utils/keyboardHelpers.js";
 import { ChatTimeline, groupTimelineEvents, type AssistantTurnGroup } from "./ChatTimeline.js";
 import type { DeliveryMode } from "./ChatComposer.js";
 
@@ -53,10 +55,12 @@ interface ArenaBranchColumnProps {
   events: UnifiedEvent[];
   isRunning: boolean;
   pickingBusy: boolean;
+  isInspectingDiff?: boolean;
   harnessModels: HarnessModelConfig;
   getHarnessLabel: (id: string) => string;
   onSelectTask: (taskId: string) => void;
   onStopTask: (taskId: string) => void;
+  onInspectDiff?: (side: "A" | "B") => void;
   onPickWinner: (
     groupId: string,
     winnerTaskId: string,
@@ -75,10 +79,12 @@ const ArenaBranchColumn = memo(function ArenaBranchColumn({
   events,
   isRunning,
   pickingBusy,
+  isInspectingDiff = false,
   harnessModels,
   getHarnessLabel,
   onSelectTask,
   onStopTask,
+  onInspectDiff,
   onPickWinner,
   onCopy,
   isZh,
@@ -130,6 +136,7 @@ const ArenaBranchColumn = memo(function ArenaBranchColumn({
         lastScrollTopRef.current = el.scrollTop;
       }
     });
+    return () => cancelAnimationFrame(rafRef.current);
   }, [task?.id]);
 
   useEffect(() => {
@@ -455,6 +462,51 @@ const ArenaBranchColumn = memo(function ArenaBranchColumn({
           </Stack>
 
           <Stack direction="row" spacing={0.65} alignItems="center" flexShrink={0}>
+            {onInspectDiff && (
+              <Tooltip
+                title={
+                  isZh
+                    ? `在右侧舞台查看分支 ${side} (${task.branch || "worktree"}) 的 Git 代码变更`
+                    : `Inspect Branch ${side} (${task.branch || "worktree"}) Git Diff in Right Stage`
+                }
+              >
+                <Button
+                  size="small"
+                  variant={isInspectingDiff ? "contained" : "outlined"}
+                  color={isInspectingDiff ? "primary" : "inherit"}
+                  disableElevation
+                  startIcon={<DifferenceOutlinedIcon sx={{ fontSize: "13px !important" }} />}
+                  onClick={() => onInspectDiff(side)}
+                  sx={{
+                    height: 27,
+                    px: 1,
+                    fontSize: 11.5,
+                    fontWeight: isInspectingDiff ? 600 : 500,
+                    borderRadius: "8px",
+                    whiteSpace: "nowrap",
+                    ...(!isInspectingDiff
+                      ? {
+                          borderColor: "divider",
+                          color: "text.primary",
+                          "&:hover": {
+                            borderColor: "primary.main",
+                            color: "primary.main",
+                          },
+                        }
+                      : undefined),
+                  }}
+                >
+                  {isInspectingDiff
+                    ? isZh
+                      ? "审阅变更中"
+                      : "Inspecting Diff"
+                    : isZh
+                      ? "查看变更"
+                      : "Inspect Diff"}
+                </Button>
+              </Tooltip>
+            )}
+
             <Button
               size="small"
               variant="outlined"
@@ -667,10 +719,12 @@ export interface ForkArenaViewProps {
   eventsByTask: Record<string, UnifiedEvent[]>;
   runningTaskIds: Set<string>;
   harnessModels: HarnessModelConfig;
+  inspectedDiffSide?: "A" | "B" | null;
   getHarnessLabel: (id: HarnessId | string) => string;
   onSwitchGroup: (groupId: string) => void;
   onSelectTask: (taskId: string) => void;
   onStopTask: (taskId: string) => void;
+  onInspectBranchDiff?: (side: "A" | "B") => void;
   onPickWinner: (
     groupId: string,
     winnerTaskId: string,
@@ -696,10 +750,12 @@ export const ForkArenaView = memo(function ForkArenaView({
   eventsByTask,
   runningTaskIds,
   harnessModels,
+  inspectedDiffSide = null,
   getHarnessLabel,
   onSwitchGroup,
   onSelectTask,
   onStopTask,
+  onInspectBranchDiff,
   onPickWinner,
   onBroadcastPrompt,
   onOpenNewFork,
@@ -995,10 +1051,12 @@ export const ForkArenaView = memo(function ForkArenaView({
           events={leftEvents}
           isRunning={leftRunning}
           pickingBusy={pickingBusy}
+          isInspectingDiff={inspectedDiffSide === "A"}
           harnessModels={harnessModels}
           getHarnessLabel={getHarnessLabel}
           onSelectTask={onSelectTask}
           onStopTask={onStopTask}
+          onInspectDiff={onInspectBranchDiff}
           onPickWinner={handlePickWinnerAction}
           onCopy={onCopy}
           isZh={isZh}
@@ -1012,10 +1070,12 @@ export const ForkArenaView = memo(function ForkArenaView({
           events={rightEvents}
           isRunning={rightRunning}
           pickingBusy={pickingBusy}
+          isInspectingDiff={inspectedDiffSide === "B"}
           harnessModels={harnessModels}
           getHarnessLabel={getHarnessLabel}
           onSelectTask={onSelectTask}
           onStopTask={onStopTask}
+          onInspectDiff={onInspectBranchDiff}
           onPickWinner={handlePickWinnerAction}
           onCopy={onCopy}
           isZh={isZh}
@@ -1096,7 +1156,7 @@ export const ForkArenaView = memo(function ForkArenaView({
             onBlur={() => setComposerFocused(false)}
             onChange={(e) => setBroadcastText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (isImeComposing(e)) return;
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 if (anyRunning && (e.metaKey || e.ctrlKey)) {

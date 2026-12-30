@@ -44,6 +44,7 @@ import type {
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
 import { localizeQuotaSnapshot } from "../i18n.js";
+import { isImeComposing } from "../utils/keyboardHelpers.js";
 import { sortWorkspaceTasks } from "../utils/workspaceFileHelpers.js";
 
 export type EffectiveTaskStatus = "running" | "unread_completed" | "failed" | "idle";
@@ -905,7 +906,8 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                                             onChange={(e) => setEditingTitle(e.target.value)}
                                             onBlur={() => commitRename(task)}
                                             onKeyDown={(e) => {
-                                              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                                              if (isImeComposing(e)) return;
+                                              if (e.key === "Enter") {
                                                 e.preventDefault();
                                                 commitRename(task);
                                               } else if (e.key === "Escape") {

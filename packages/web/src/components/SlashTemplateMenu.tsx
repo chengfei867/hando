@@ -36,6 +36,11 @@ import TerminalRoundedIcon from "@mui/icons-material/TerminalRounded";
 import AutoAwesomeOutlinedIcon from "@mui/icons-material/AutoAwesomeOutlined";
 import ContentPasteGoRoundedIcon from "@mui/icons-material/ContentPasteGoRounded";
 import type { PromptTemplate, PromptTemplateCategory } from "@hando/protocol";
+export {
+  detectSlashToken,
+  interpolatePromptTemplate,
+  type PromptTemplateVariables,
+} from "../utils/slashHelpers.js";
 
 export type QuickSlashActionId = "decision" | "deadend" | "handoff" | "fork" | "terminal";
 
@@ -642,6 +647,7 @@ interface CustomTemplateManagerDialogProps {
   onClose: () => void;
   templates: PromptTemplate[];
   currentDraftText: string;
+  initialSlash?: string;
   isZh: boolean;
   onCreateTemplate: (input: {
     slash: string;
@@ -659,6 +665,7 @@ export const CustomTemplateManagerDialog = memo(function CustomTemplateManagerDi
   onClose,
   templates,
   currentDraftText,
+  initialSlash,
   isZh,
   onCreateTemplate,
   onDeleteTemplate,
@@ -679,9 +686,19 @@ export const CustomTemplateManagerDialog = memo(function CustomTemplateManagerDi
     return trimmed;
   }, [currentDraftText]);
 
+  const prefilledSlash = useMemo(() => {
+    const rawCandidate =
+      initialSlash ||
+      currentDraftText.trim().match(/^\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,47})(?:\s|$)/)?.[1] ||
+      "";
+    const clean = normalizeSlashCommand(rawCandidate);
+    if (!clean || RESERVED_ACTION_SLASHES.has(clean)) return "";
+    return clean;
+  }, [initialSlash, currentDraftText]);
+
   useEffect(() => {
     if (open && !wasOpenRef.current) {
-      setSlash("");
+      setSlash(prefilledSlash);
       setTitle("");
       setDescription("");
       setCategory("custom");
@@ -689,7 +706,7 @@ export const CustomTemplateManagerDialog = memo(function CustomTemplateManagerDi
       setError(null);
     }
     wasOpenRef.current = open;
-  }, [open, usableDraft]);
+  }, [open, usableDraft, prefilledSlash]);
 
   const customTemplates = useMemo(
     () => templates.filter((t) => !t.isBuiltin),
@@ -842,9 +859,20 @@ export const CustomTemplateManagerDialog = memo(function CustomTemplateManagerDi
 
               <Box>
                 <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 0.5 }}>
-                  <Typography variant="caption" fontWeight={600} color="text.secondary">
-                    {isZh ? "模板 Prompt 正文" : "Prompt Content"}
-                  </Typography>
+                  <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+                    <Typography variant="caption" fontWeight={600} color="text.secondary">
+                      {isZh ? "模板 Prompt 正文" : "Prompt Content"}
+                    </Typography>
+                    <Typography
+                      variant="caption"
+                      color="text.disabled"
+                      sx={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10.5 }}
+                    >
+                      {isZh
+                        ? "支持 {{branch}} · {{workspace}} · {{changed_files}}"
+                        : "Vars: {{branch}} · {{workspace}} · {{changed_files}}"}
+                    </Typography>
+                  </Stack>
                   {usableDraft && content.trim() !== usableDraft && (
                     <Button
                       size="small"

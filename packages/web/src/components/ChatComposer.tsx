@@ -42,6 +42,13 @@ import {
   applyAtFileMention,
   detectAtFileToken,
 } from "../utils/workspaceFileHelpers.js";
+import { isImeComposing } from "../utils/keyboardHelpers.js";
+import {
+  detectSlashToken,
+  interpolatePromptTemplate,
+} from "../utils/slashHelpers.js";
+
+export { detectSlashToken, interpolatePromptTemplate };
 
 export type ComposerMode = "run" | "decision" | "deadEnd";
 export type DeliveryMode = "queue" | "interrupt";
@@ -55,6 +62,8 @@ interface ComposerDraft {
 interface ChatComposerProps {
   taskId: string;
   workspacePath?: string;
+  gitBranch?: string;
+  changedFiles?: string[];
   disabled: boolean;
   isTaskRunning: boolean;
   harnessLabel: string;
@@ -96,32 +105,11 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-/**
- * Extract leading `/command` token when text starts with `/` on a single line
- * and the caret (or entire string) is on that leading command token.
- */
-function detectSlashToken(
-  text: string,
-  caretPos: number | null | undefined,
-): { token: string; remainder: string } | null {
-  if (!text.startsWith("/") || text.includes("\n")) return null;
-  const firstSpace = text.indexOf(" ");
-  if (firstSpace === -1) {
-    return { token: text.slice(1), remainder: "" };
-  }
-  const pos = caretPos ?? text.length;
-  if (pos <= firstSpace) {
-    return {
-      token: text.slice(1, firstSpace),
-      remainder: text.slice(firstSpace + 1),
-    };
-  }
-  return null;
-}
-
 export const ChatComposer = memo(function ChatComposer({
   taskId,
   workspacePath,
+  gitBranch,
+  changedFiles,
   disabled,
   isTaskRunning,
   harnessLabel,
@@ -224,16 +212,20 @@ export const ChatComposer = memo(function ChatComposer({
     focused &&
     detectedSlash !== null &&
     dismissedSlashText !== text;
-  const slashMenuOpen = !disabled && !atMenuOpen && (manualSlashOpen || autoSlashOpen);
+  const slashCandidateOpen = !disabled && !atMenuOpen && (manualSlashOpen || autoSlashOpen);
   const slashFilterQuery = detectedSlash ? detectedSlash.token : "";
 
   const slashEntries = useMemo(
     () =>
-      slashMenuOpen
+      slashCandidateOpen
         ? buildSlashMenuEntries(promptTemplates, slashFilterQuery, isZh)
         : [],
-    [slashMenuOpen, promptTemplates, slashFilterQuery, isZh],
+    [slashCandidateOpen, promptTemplates, slashFilterQuery, isZh],
   );
+
+  // Never pop open an empty floating box automatically when typing an unmatched `/token`!
+  const slashMenuOpen =
+    slashCandidateOpen && (manualSlashOpen || slashEntries.length > 0);
 
   useEffect(() => {
     setSlashActiveIdx(0);
@@ -389,19 +381,36 @@ export const ChatComposer = memo(function ChatComposer({
         return;
       }
 
-      // Prompt Template selected: fill composer & switch to "run" mode
+      // Prompt Template selected: interpolate dynamic placeholders, fill composer & switch to "run" mode
+      const interpolated = interpolatePromptTemplate(entry.content, {
+        branch: gitBranch,
+        workspace: workspacePath,
+        changedFiles,
+        isZh,
+      });
       setMode("run");
       if (detectedSlash) {
-        const nextVal = remainder ? `${entry.content}\n${remainder}` : entry.content;
+        const nextVal = remainder ? `${interpolated}\n${remainder}` : interpolated;
         setText(nextVal);
       } else {
         const trimmedCurr = text.trim();
-        const nextVal = trimmedCurr ? `${trimmedCurr}\n\n${entry.content}` : entry.content;
+        const nextVal = trimmedCurr ? `${trimmedCurr}\n\n${interpolated}` : interpolated;
         setText(nextVal);
       }
       focusInputAtEnd();
     },
-    [detectedSlash, text, focusInputAtEnd, onOpenHandoff, onOpenFork, onOpenTerminal],
+    [
+      detectedSlash,
+      text,
+      gitBranch,
+      workspacePath,
+      changedFiles,
+      isZh,
+      focusInputAtEnd,
+      onOpenHandoff,
+      onOpenFork,
+      onOpenTerminal,
+    ],
   );
 
   const uploadingCount = taskId ? (uploadingByTask[taskId] ?? 0) : 0;
@@ -852,7 +861,7 @@ export const ChatComposer = memo(function ChatComposer({
               }
             }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+              if (isImeComposing(e)) return;
 
               if (atMenuOpen) {
                 if (e.key === "Escape") {
@@ -1275,6 +1284,7 @@ export const ChatComposer = memo(function ChatComposer({
         onClose={() => setCustomManagerOpen(false)}
         templates={promptTemplates}
         currentDraftText={text}
+        initialSlash={detectedSlash?.token}
         isZh={isZh}
         onCreateTemplate={async (input) => {
           if (onCreatePromptTemplate) {
@@ -1288,7 +1298,14 @@ export const ChatComposer = memo(function ChatComposer({
         }}
         onInsertTemplateContent={(content) => {
           setMode("run");
-          setText(content);
+          setText(
+            interpolatePromptTemplate(content, {
+              branch: gitBranch,
+              workspace: workspacePath,
+              changedFiles,
+              isZh,
+            }),
+          );
           focusInputAtEnd();
         }}
       />

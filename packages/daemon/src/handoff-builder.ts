@@ -196,12 +196,18 @@ export function parseGitPorcelainStatus(rawOutput: string | undefined): {
 }
 
 export async function inspectGitWorkspace(cwd: string): Promise<GitWorkspaceSnapshot> {
-  const [branch, headCommit, statusOutput, diffStat, rawDiff] = await Promise.all([
+  const [branch, headCommit, headVerified, statusOutput] = await Promise.all([
     runGit(cwd, ["branch", "--show-current"]),
     runGit(cwd, ["rev-parse", "--short", "HEAD"]),
-    runGitRaw(cwd, ["-c", "core.quotepath=false", "status", "--porcelain=v1"]),
-    runGit(cwd, ["-c", "core.quotepath=false", "diff", "--stat"]),
-    runGit(cwd, ["-c", "core.quotepath=false", "diff", "--no-color"]),
+    runGit(cwd, ["rev-parse", "--verify", "HEAD"]),
+    runGitRaw(cwd, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"]),
+  ]);
+
+  const hasHead = Boolean(headVerified);
+  const diffTargetArgs = hasHead ? ["HEAD"] : [];
+  const [diffStat, rawDiff] = await Promise.all([
+    runGit(cwd, ["-c", "core.quotepath=false", "diff", ...diffTargetArgs, "--stat"]),
+    runGit(cwd, ["-c", "core.quotepath=false", "diff", ...diffTargetArgs, "--no-color"]),
   ]);
 
   const { changedFiles, changedFileDetails } = parseGitPorcelainStatus(statusOutput);

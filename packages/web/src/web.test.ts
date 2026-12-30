@@ -9,19 +9,27 @@ import type {
 import {
   FALLBACK_HARNESS_LABELS,
   formatTaskStatus,
+  isImeComposing,
+  isMacPlatform,
   localizeQuickRootLabel,
   localizeQuotaSnapshot,
+  localizeSystemNotice,
 } from "./i18n.js";
 import { parseUnifiedDiff } from "./utils/parseUnifiedDiff.js";
 import { groupTimelineEvents } from "./utils/groupTimelineEvents.js";
 import {
   buildSessionMarkdown,
+  buildSubagentReportMarkdown,
+  doesPlanStepsMatchQuery,
+  doesTurnTraceMatchQuery,
+  escapeNestedDetailsClose,
   matchTimelineItems,
   sanitizeMarkdownFilename,
 } from "./utils/exportSessionMarkdown.js";
 import {
   filterSubagents,
   formatSubagentActivity,
+  formatSubagentDuration,
   formatSubagentStatus,
   getTaskSessionWatchKey,
   hasActiveSubagent,
@@ -29,6 +37,10 @@ import {
   shouldWatchTaskSession,
   summarizeSubagents,
 } from "./utils/subagentHelpers.js";
+import {
+  detectSlashToken,
+  interpolatePromptTemplate,
+} from "./utils/slashHelpers.js";
 import {
   applyAtFileMention,
   detectAtFileToken,
@@ -816,4 +828,263 @@ test("sortWorkspaceTasks: prioritizes pinned sessions at top of workspace folder
     paletteSorted.map((t) => t.id),
     ["t4", "t2", "t3", "t1"],
   );
+});
+
+test("detectSlashToken: matches slash commands while ignoring pasted Unix file paths and // comments", () => {
+  assert.deepEqual(detectSlashToken("/", 1), { token: "", remainder: "" });
+  assert.deepEqual(detectSlashToken("/review", 7), { token: "review", remainder: "" });
+  assert.deepEqual(detectSlashToken("/review src/App.tsx", 7), {
+    token: "review",
+    remainder: "src/App.tsx",
+  });
+  // Caret moved past the leading slash token into remainder -> null
+  assert.equal(detectSlashToken("/review src/App.tsx", 12), null);
+  // Multi-line or non-slash text -> null
+  assert.equal(detectSlashToken("hello /review", 13), null);
+  assert.equal(detectSlashToken("/review\nnext line", 4), null);
+  // Unix file paths & double-slash comments MUST return null immediately
+  assert.equal(detectSlashToken("/Users/foo/bar.ts", 17), null);
+  assert.equal(detectSlashToken("/Users/chengfei08/workspace/hando/App.tsx", 10), null);
+  assert.equal(detectSlashToken("/etc/hosts check", 5), null);
+  assert.equal(detectSlashToken("//comment", 9), null);
+});
+
+test("interpolatePromptTemplate: replaces {{branch}}, {{workspace}}, and {{changed_files}} safely", () => {
+  const tpl =
+    "Review branch {{branch}} in {{ workspace }} focusing on: {{changed_files}}";
+  const rendered = interpolatePromptTemplate(tpl, {
+    branch: "feat/arena-diff",
+    workspace: "/Users/dev/$HOME/hando",
+    changedFiles: ["packages/web/src/App.tsx", "packages/web/src/i18n.ts"],
+    isZh: false,
+  });
+  assert.equal(
+    rendered,
+    "Review branch feat/arena-diff in /Users/dev/$HOME/hando focusing on: packages/web/src/App.tsx, packages/web/src/i18n.ts",
+  );
+
+  // Empty changedFiles fallback in EN & ZH
+  assert.equal(
+    interpolatePromptTemplate("Branch={{branch}} Files={{changed_files}}", {
+      isZh: false,
+    }),
+    "Branch=main Files=(no uncommitted changes)",
+  );
+  assert.equal(
+    interpolatePromptTemplate("分支={{branch}} 变更={{changed_files}}", {
+      branch: "hando/task-1",
+      changedFiles: [],
+      isZh: true,
+    }),
+    "分支=hando/task-1 变更=(无未提交变更)",
+  );
+});
+
+test("formatSubagentActivity, formatSubagentDuration & localizeSystemNotice: zero Chinese leakage when isZh = false", () => {
+  const cjkRegex = /[\u4e00-\u9fff]/;
+
+  const backendSubagentActivities = [
+    "正在思考…",
+    "正在思考下一步…",
+    "已完成",
+    "已完成任务",
+    "已完成并向主会话回传结果",
+    "子 Agent 执行遇到异常错误",
+    "子 Agent 超时未完成",
+    "已被主控会话终止",
+    "正在启动子 Agent…",
+    "已完成子任务",
+    "子 Agent 执行中断",
+    "已派发子 Agent 任务…",
+    "已完成派发",
+    "子任务执行失败",
+    "正在执行子任务…",
+    "已派发子 Agent 任务：检查协议边界",
+    "调用工具: read_file",
+    "执行命令：pnpm test",
+  ];
+
+  const baseSub: SubagentSummary = {
+    id: "sub_en_check",
+    parentTaskId: "task_1",
+    harnessId: "agy",
+    role: "Verifier",
+    status: "running",
+    stepCount: 3,
+    startedAt: "2026-12-30T04:00:00.000Z",
+    updatedAt: "2026-12-30T04:02:18.000Z",
+  };
+
+  for (const rawAct of backendSubagentActivities) {
+    // Strip intentional Chinese payload in prefix test when checking prefix translation
+    const sample =
+      rawAct === "已派发子 Agent 任务：检查协议边界"
+        ? "已派发子 Agent 任务：audit protocol"
+        : rawAct;
+    const enText = formatSubagentActivity(
+      { ...baseSub, currentActivity: sample },
+      false,
+    );
+    assert.ok(enText.length > 0);
+    assert.equal(
+      cjkRegex.test(enText),
+      false,
+      `Expected zero Chinese in EN formatSubagentActivity("${sample}"), got "${enText}"`,
+    );
+  }
+
+  for (const st of ["running", "completed", "failed", "killed"] as const) {
+    const fallbackEn = formatSubagentActivity(
+      { ...baseSub, status: st, currentActivity: undefined },
+      false,
+    );
+    assert.equal(cjkRegex.test(fallbackEn), false);
+  }
+
+  assert.equal(
+    formatSubagentDuration("2026-12-30T04:00:00.000Z", "2026-12-30T04:00:14.000Z"),
+    "14s",
+  );
+  assert.equal(
+    formatSubagentDuration("2026-12-30T04:00:00.000Z", "2026-12-30T04:02:18.000Z"),
+    "2m 18s",
+  );
+
+  const backendSystemNotices = [
+    "已创建独立 Git Worktree 隔离工作区（分支 hando/feat-1）",
+    "已创建独立 Git Worktree 隔离工作区…",
+    "已手动停止当前 Agent 执行。",
+    "已打断上一轮执行，正在立即处理你补充的新指令…",
+    "已打断上一轮并立即执行新指令…",
+    "原生会话已结束（退出码 0）。",
+    "原生会话已结束…",
+    "本机未检测到 OpenCode（期望命令：opencode）。请安装后刷新探测，或切换到已安装的 Harness。",
+    "DeepSeek Harness 为交互式 TUI Harness，请点击右侧「交互终端」启动原生会话；你刚刚输入的指令已记录到时间线，交接时会自动保留。",
+    "Codex CLI 执行结束（异常）：退出码 1",
+    "Antigravity 执行出错：Rate limit exceeded",
+    "基于会话「Auth Refactor」创建分叉对比 Branch A（分支 hando/fork-a）",
+    "空白上下文分叉对比 Branch B（分支 hando/fork-b）",
+  ];
+
+  for (const notice of backendSystemNotices) {
+    const translated = localizeSystemNotice(notice, false);
+    assert.notEqual(translated, notice);
+    assert.equal(
+      cjkRegex.test(translated),
+      false,
+      `Expected zero Chinese in EN localizeSystemNotice("${notice}"), got "${translated}"`,
+    );
+    // Preserve verbatim when isZh = true
+    assert.equal(localizeSystemNotice(notice, true), notice);
+  }
+});
+
+test("exportSessionMarkdown & keyboardHelpers: escapes nested </details>, matches traces, and guards Safari IME 229", () => {
+  assert.equal(
+    escapeNestedDetailsClose("Before </details> and </DETAILS > after"),
+    "Before &lt;/details> and &lt;/DETAILS > after",
+  );
+
+  const task: TaskWorkspace = {
+    id: "task_nested_details",
+    title: "Nested Details Escape Verification",
+    repoPath: "/workspace/hando",
+    branch: "main",
+    activeHarnessId: "claude-code",
+    decisions: [],
+    deadEnds: [],
+    status: "completed",
+    createdAt: "2026-12-30T05:00:00.000Z",
+    updatedAt: "2026-12-30T05:01:00.000Z",
+  };
+
+  const events: UnifiedEvent[] = [
+    {
+      id: "ho_nested",
+      taskId: task.id,
+      harnessId: "claude-code",
+      timestamp: "2026-12-30T05:00:01.000Z",
+      type: "user_message",
+      isHandoffPayload: true,
+      content: "# Handoff Packet\nEmbedded closing tag: </details>\nEnd of packet",
+    },
+    {
+      id: "tc_nested",
+      taskId: task.id,
+      harnessId: "claude-code",
+      timestamp: "2026-12-30T05:00:02.000Z",
+      type: "tool_call",
+      toolName: "edit_file",
+      inputSummary: "Replaced <details>foo</details> in README.md",
+    },
+    {
+      id: "a_nested",
+      taskId: task.id,
+      harnessId: "claude-code",
+      timestamp: "2026-12-30T05:00:05.000Z",
+      type: "assistant_message",
+      thinking: "Inspecting literal </details> inside markdown export",
+      content: "All `<details>` blocks are properly balanced.",
+    },
+  ];
+
+  const items = groupTimelineEvents(events);
+  const md = buildSessionMarkdown({
+    task,
+    items,
+    harnessModels: {},
+    getHarnessLabel: (id) => FALLBACK_HARNESS_LABELS[id] ?? id,
+    isZh: false,
+  });
+
+  // Exactly 2 outer <details><summary> tags and 2 outer </details> tags; all inner ones are escaped
+  const openCount = (md.match(/<details><summary>/g) ?? []).length;
+  const closeCount = (md.match(/<\/details>/gi) ?? []).length;
+  const escapedCloseCount = (md.match(/&lt;\/details>/gi) ?? []).length;
+  assert.equal(openCount, 2);
+  assert.equal(closeCount, 2);
+  assert.equal(escapedCloseCount, 3);
+
+  // Verify trace & plan step search helpers and subagent report markdown builder
+  const turnItem = items[1];
+  assert.equal(turnItem.kind, "assistant_turn");
+  if (turnItem.kind === "assistant_turn") {
+    assert.equal(doesTurnTraceMatchQuery(turnItem, "README.md"), true);
+    assert.equal(doesTurnTraceMatchQuery(turnItem, "properly balanced"), false);
+  }
+  assert.equal(
+    doesPlanStepsMatchQuery([{ title: "Verify Vite build chunks", status: "done" }], "vite"),
+    true,
+  );
+
+  const subReport = buildSubagentReportMarkdown({
+    subagent: {
+      id: "sub_rep_1",
+      parentTaskId: task.id,
+      harnessId: "agy",
+      role: "Frontend Auditor",
+      typeName: "self",
+      status: "completed",
+      currentActivity: "已完成任务",
+      stepCount: 5,
+      startedAt: "2026-12-30T05:00:00.000Z",
+      updatedAt: "2026-12-30T05:00:42.000Z",
+    },
+    parentTaskTitle: task.title,
+    items,
+    harnessModels: { agy: "gemini-2.5-pro" },
+    getHarnessLabel: (id) => FALLBACK_HARNESS_LABELS[id] ?? id,
+    isZh: false,
+  });
+  assert.match(subReport, /# Frontend Auditor/);
+  assert.match(subReport, /Completed · Step 5 · 42s/);
+  assert.match(subReport, /Task completed/);
+
+  // Safari IME keyCode === 229 & platform check helpers
+  assert.equal(isImeComposing({ isComposing: false, keyCode: 13 }), false);
+  assert.equal(isImeComposing({ nativeEvent: { isComposing: true, keyCode: 13 } }), true);
+  assert.equal(isImeComposing({ nativeEvent: { isComposing: false, keyCode: 229 } }), true);
+  assert.equal(isImeComposing({ keyCode: 229 }), true);
+  assert.equal(isMacPlatform({ platform: "MacIntel", userAgent: "" }), true);
+  assert.equal(isMacPlatform({ platform: "Linux x86_64", userAgent: "X11; Linux" }), false);
 });

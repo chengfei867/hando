@@ -36,15 +36,22 @@ import EmojiEventsRoundedIcon from "@mui/icons-material/EmojiEventsRounded";
 import PushPinRoundedIcon from "@mui/icons-material/PushPinRounded";
 import PushPinOutlinedIcon from "@mui/icons-material/PushPinOutlined";
 import CodeRoundedIcon from "@mui/icons-material/CodeRounded";
+import DataObjectRoundedIcon from "@mui/icons-material/DataObjectRounded";
+import KeyboardRoundedIcon from "@mui/icons-material/KeyboardRounded";
+import AutoAwesomeOutlinedIcon from "@mui/icons-material/AutoAwesomeOutlined";
+import DashboardCustomizeOutlinedIcon from "@mui/icons-material/DashboardCustomizeOutlined";
 import type {
   ForkCompareGroup,
   HarnessDetectionResult,
   HarnessId,
+  PromptTemplate,
   StageTab,
   TaskWorkspace,
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
 import type { EffectiveTaskStatus } from "./AgentWorkspaceTree.js";
+import { normalizeSlashCommand } from "./SlashTemplateMenu.js";
+import { isImeComposing } from "../utils/keyboardHelpers.js";
 import { sortWorkspaceTasks } from "../utils/workspaceFileHelpers.js";
 
 type CommandGroupKey = "sessions" | "agent" | "conversation" | "workbench";
@@ -90,11 +97,16 @@ interface CommandPaletteDialogProps {
   onOpenChatSearch: () => void;
   onExportMarkdown: () => void;
   onCopyMarkdown: () => void;
+  onExportJson?: () => void;
+  promptTemplates?: PromptTemplate[];
+  onApplyPromptTemplate?: (content: string) => void;
   onToggleStage: () => void;
   onOpenStageTab: (tab: StageTab, wide?: boolean) => void;
   onToggleTheme: () => void;
   onToggleLocale: () => void;
   onOpenGuide: () => void;
+  onOpenShortcuts?: () => void;
+  onOpenOverview?: () => void;
 }
 
 function repoBaseName(repoPath: string): string {
@@ -160,11 +172,16 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
   onOpenChatSearch,
   onExportMarkdown,
   onCopyMarkdown,
+  onExportJson,
+  promptTemplates = [],
+  onApplyPromptTemplate,
   onToggleStage,
   onOpenStageTab,
   onToggleTheme,
   onToggleLocale,
   onOpenGuide,
+  onOpenShortcuts,
+  onOpenOverview,
 }: CommandPaletteDialogProps) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -285,6 +302,43 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       });
     }
 
+    // 1b. Fork Arena Groups (keep immediately after sessions so `sessions` group order is contiguous!)
+    if (onOpenForkGroup && forkGroups.length > 0) {
+      for (const group of forkGroups) {
+        const leftT = tasks.find((t) => t.id === group.leftTaskId);
+        const rightT = tasks.find((t) => t.id === group.rightTaskId);
+        const leftLabel = leftT ? getHarnessLabel(leftT.activeHarnessId) : "Branch A";
+        const rightLabel = rightT ? getHarnessLabel(rightT.activeHarnessId) : "Branch B";
+        const isCurrentArena = activeArenaGroupId === group.id;
+
+        items.push({
+          id: `arena:${group.id}`,
+          group: "sessions",
+          title: isZh
+            ? `分叉对比竞技场：${group.prompt}`
+            : `Fork Arena: ${group.prompt}`,
+          subtitle: `${leftLabel} vs ${rightLabel}`,
+          searchText: `fork arena compare ab 分叉 对比 竞技场 并排 ${group.prompt} ${leftLabel} ${rightLabel}`.toLowerCase(),
+          icon: <CallSplitRoundedIcon fontSize="small" color="primary" />,
+          badge: (
+            <Stack direction="row" spacing={0.5} alignItems="center">
+              {group.winnerTaskId && (
+                <EmojiEventsRoundedIcon sx={{ fontSize: 15, color: "#F59E0B" }} />
+              )}
+              <Chip
+                size="small"
+                variant={isCurrentArena ? "filled" : "outlined"}
+                color={isCurrentArena ? "primary" : "default"}
+                label={isCurrentArena ? (isZh ? "当前竞技场" : "Active Arena") : "A vs B"}
+                sx={{ height: 19, fontSize: 10, "& .MuiChip-label": { px: 0.65 } }}
+              />
+            </Stack>
+          ),
+          onExecute: () => onOpenForkGroup(group.id),
+        });
+      }
+    }
+
     // 2. Agent & Handoff
     items.push({
       id: "act:new-session",
@@ -376,42 +430,6 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
         icon: <CloseRoundedIcon fontSize="small" />,
         onExecute: onExitArena,
       });
-    }
-
-    if (onOpenForkGroup && forkGroups.length > 0) {
-      for (const group of forkGroups) {
-        const leftT = tasks.find((t) => t.id === group.leftTaskId);
-        const rightT = tasks.find((t) => t.id === group.rightTaskId);
-        const leftLabel = leftT ? getHarnessLabel(leftT.activeHarnessId) : "Branch A";
-        const rightLabel = rightT ? getHarnessLabel(rightT.activeHarnessId) : "Branch B";
-        const isCurrentArena = activeArenaGroupId === group.id;
-
-        items.push({
-          id: `arena:${group.id}`,
-          group: "sessions",
-          title: isZh
-            ? `分叉对比竞技场：${group.prompt}`
-            : `Fork Arena: ${group.prompt}`,
-          subtitle: `${leftLabel} vs ${rightLabel}`,
-          searchText: `fork arena compare ab 分叉 对比 竞技场 并排 ${group.prompt} ${leftLabel} ${rightLabel}`.toLowerCase(),
-          icon: <CallSplitRoundedIcon fontSize="small" color="primary" />,
-          badge: (
-            <Stack direction="row" spacing={0.5} alignItems="center">
-              {group.winnerTaskId && (
-                <EmojiEventsRoundedIcon sx={{ fontSize: 15, color: "#F59E0B" }} />
-              )}
-              <Chip
-                size="small"
-                variant={isCurrentArena ? "filled" : "outlined"}
-                color={isCurrentArena ? "primary" : "default"}
-                label={isCurrentArena ? (isZh ? "当前竞技场" : "Active Arena") : "A vs B"}
-                sx={{ height: 19, fontSize: 10, "& .MuiChip-label": { px: 0.65 } }}
-              />
-            </Stack>
-          ),
-          onExecute: () => onOpenForkGroup(group.id),
-        });
-      }
     }
 
     if (selectedTask) {
@@ -514,7 +532,58 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       });
     }
 
+    if (selectedTask && onExportJson) {
+      items.push({
+        id: "conv:export-json",
+        group: "conversation",
+        title: isZh ? "下载完整 JSON 归档 (.json)" : "Download Full JSON Archive (.json)",
+        subtitle: isZh
+          ? "导出包含会话元数据、完整事件流与分叉对比组的结构化 JSON"
+          : "Download structured JSON archive with task metadata, events, and fork group",
+        searchText: "export download json archive backup 下载 完整 json 归档 导出 备份",
+        icon: <DataObjectRoundedIcon fontSize="small" />,
+        onExecute: onExportJson,
+      });
+    }
+
+    if (selectedTask && onApplyPromptTemplate && promptTemplates.length > 0) {
+      for (const tpl of promptTemplates) {
+        const slash = normalizeSlashCommand(tpl.slash);
+        if (!slash) continue;
+        const localizedTitle = isZh ? tpl.title : tpl.titleEn || tpl.title;
+        const localizedDesc = isZh
+          ? tpl.description || tpl.content.slice(0, 72)
+          : tpl.descriptionEn || tpl.description || (tpl.contentEn || tpl.content).slice(0, 72);
+        const localizedContent = isZh ? tpl.content : tpl.contentEn || tpl.content;
+        items.push({
+          id: `tpl:${tpl.id}`,
+          group: "conversation",
+          title: isZh
+            ? `应用指令模板 /${slash}：${localizedTitle}`
+            : `Apply /${slash}: ${localizedTitle}`,
+          subtitle: localizedDesc,
+          searchText: `/${slash} ${slash} prompt-templates template prompt slash 模板 指令 ${tpl.title} ${tpl.titleEn ?? ""} ${tpl.description ?? ""} ${tpl.descriptionEn ?? ""}`.toLowerCase(),
+          icon: <AutoAwesomeOutlinedIcon fontSize="small" color="primary" />,
+          shortcut: `/${slash}`,
+          onExecute: () => onApplyPromptTemplate(localizedContent),
+        });
+      }
+    }
+
     // 4. Stage & View
+    if (onOpenOverview) {
+      items.push({
+        id: "view:overview",
+        group: "workbench",
+        title: isZh ? "工作台总览" : "Workbench Overview",
+        subtitle: isZh
+          ? "查看本机 Agent 状态、实时配额、会话统计与最近工作区"
+          : "View detected harnesses, live quotas, session stats, and recent workspaces",
+        searchText: "overview dashboard home workbench 工作台总览 概览 首页 仪表盘 总览",
+        icon: <DashboardCustomizeOutlinedIcon fontSize="small" color="primary" />,
+        onExecute: onOpenOverview,
+      });
+    }
     items.push({
       id: "view:toggle-stage",
       group: "workbench",
@@ -585,7 +654,8 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
             ? "切换为浅色主题"
             : "Switch to Light Theme",
       subtitle: isZh ? "自动记忆主题偏好且刷新不闪屏" : "Persisted across sessions with zero flash",
-      searchText: "theme dark light mode appearance 主题 深色 暗色 浅色 亮色 外观",
+      searchText:
+        "theme dark light mode appearance dark mode light mode 切换深色 切换浅色 暗色 亮色 深色模式 浅色模式 主题 深色 浅色 外观",
       icon:
         themeMode === "light" ? (
           <DarkModeOutlinedIcon fontSize="small" />
@@ -604,6 +674,21 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       icon: <TranslateRoundedIcon fontSize="small" />,
       onExecute: onToggleLocale,
     });
+
+    if (onOpenShortcuts) {
+      items.push({
+        id: "view:shortcuts",
+        group: "workbench",
+        title: isZh ? "键盘快捷键一览 (?)" : "Keyboard Shortcuts (?)",
+        subtitle: isZh
+          ? "查看 ⌘K、⌘F、@file、/template、[ / ] 等全部快捷键"
+          : "View all keyboard shortcuts (⌘K, ⌘F, @file, /template, [ / ], ?)",
+        searchText: "shortcuts hotkeys keybindings keyboard 键盘 快捷键 一览 热键 ?",
+        icon: <KeyboardRoundedIcon fontSize="small" />,
+        shortcut: "?",
+        onExecute: onOpenShortcuts,
+      });
+    }
 
     items.push({
       id: "view:guide",
@@ -644,11 +729,16 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     onOpenChatSearch,
     onExportMarkdown,
     onCopyMarkdown,
+    onExportJson,
+    promptTemplates,
+    onApplyPromptTemplate,
     onToggleStage,
     onOpenStageTab,
     onToggleTheme,
     onToggleLocale,
     onOpenGuide,
+    onOpenShortcuts,
+    onOpenOverview,
   ]);
 
   const filteredItems = useMemo(() => {
@@ -672,37 +762,10 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     el?.scrollIntoView({ block: "nearest" });
   }, [activeIndex]);
 
-  function executeItem(item: CommandItem | undefined) {
-    if (!item) return;
-    onClose();
-    window.setTimeout(() => item.onExecute(), 0);
-  }
-
-  function handleKeyDown(e: React.KeyboardEvent) {
-    if (e.nativeEvent.isComposing) return;
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      if (filteredItems.length === 0) return;
-      keyboardNavRef.current = true;
-      setActiveIndex((prev) => (prev + 1) % filteredItems.length);
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      if (filteredItems.length === 0) return;
-      keyboardNavRef.current = true;
-      setActiveIndex((prev) => (prev - 1 + filteredItems.length) % filteredItems.length);
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      executeItem(filteredItems[activeIndex]);
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    }
-  }
-
   const groupMeta: Record<CommandGroupKey, string> = {
     sessions: isZh ? "会话跳转" : "Sessions",
     agent: isZh ? "Agent 与协同" : "Agent & Handoff",
-    conversation: isZh ? "对话工具" : "Conversation Tools",
+    conversation: isZh ? "对话工具与模板" : "Conversation & Templates",
     workbench: isZh ? "工作台与视图" : "Stage & View",
   };
 
@@ -712,7 +775,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     const sections: Array<{
       key: CommandGroupKey;
       label: string;
-      entries: Array<{ item: CommandItem; flatIdx: number }>;
+      items: Array<{ item: CommandItem; flatIdx: number }>;
     }> = [];
     let cursor = 0;
     for (const gk of order) {
@@ -721,14 +784,50 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       sections.push({
         key: gk,
         label: groupMeta[gk],
-        entries: groupItems.map((item) => ({ item, flatIdx: cursor++ })),
+        items: groupItems.map((item) => ({ item, flatIdx: cursor++ })),
       });
     }
     return sections;
   }, [filteredItems, groupMeta.sessions, groupMeta.agent, groupMeta.conversation, groupMeta.workbench]);
 
-  // Note: because filteredItems is already ordered by group (sessions -> agent -> conversation -> workbench),
-  // flatIdx in groupedSections matches filteredItems[flatIdx] 1-to-1!
+  // Single source of truth for rendered order -> guarantees ArrowUp / ArrowDown / Enter always match visual flatIdx!
+  const visualItems = useMemo(
+    () => groupedSections.flatMap((s) => s.items.map((x) => x.item)),
+    [groupedSections],
+  );
+
+  useEffect(() => {
+    if (activeIndex >= visualItems.length && visualItems.length > 0) {
+      setActiveIndex(0);
+    }
+  }, [activeIndex, visualItems.length]);
+
+  function executeItem(item: CommandItem | undefined) {
+    if (!item) return;
+    onClose();
+    window.setTimeout(() => item.onExecute(), 0);
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent) {
+    if (isImeComposing(e)) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (visualItems.length === 0) return;
+      keyboardNavRef.current = true;
+      setActiveIndex((prev) => (prev + 1) % visualItems.length);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (visualItems.length === 0) return;
+      keyboardNavRef.current = true;
+      setActiveIndex((prev) => (prev - 1 + visualItems.length) % visualItems.length);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      executeItem(visualItems[activeIndex]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      onClose();
+    }
+  }
 
   return (
     <Dialog
@@ -857,7 +956,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
                 </Typography>
 
                 <Stack spacing={0.25}>
-                  {section.entries.map(({ item, flatIdx }) => {
+                  {section.items.map(({ item, flatIdx }) => {
                     const selected = flatIdx === activeIndex;
                     return (
                       <Stack
@@ -983,8 +1082,8 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
 
         <Typography variant="caption" color="text.disabled" fontSize={11}>
           {isZh
-            ? `共 ${filteredItems.length} 项可用指令`
-            : `${filteredItems.length} commands`}
+            ? `共 ${visualItems.length} 项可用指令`
+            : `${visualItems.length} commands`}
         </Typography>
       </Stack>
     </Dialog>

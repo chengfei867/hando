@@ -184,6 +184,13 @@ export const BUILTIN_PROMPT_TEMPLATES: readonly PromptTemplate[] = [
 
 const BUILTIN_IDS = new Set(BUILTIN_PROMPT_TEMPLATES.map((t) => t.id));
 const BUILTIN_SLASHES = new Set(BUILTIN_PROMPT_TEMPLATES.map((t) => t.slash));
+export const RESERVED_ACTION_SLASHES = new Set<string>([
+  "decision",
+  "deadend",
+  "handoff",
+  "fork",
+  "terminal",
+]);
 
 export function normalizeTemplateSlash(raw: unknown): string {
   if (typeof raw !== "string") return "";
@@ -194,6 +201,23 @@ export function normalizeTemplateSlash(raw: unknown): string {
     .toLowerCase()
     .replace(/\s+/g, "-");
   return cleaned;
+}
+
+function validateAndNormalizeSlash(raw: unknown): string {
+  const slash = normalizeTemplateSlash(raw);
+  if (!slash || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(slash)) {
+    throw new TemplateValidationError(
+      400,
+      "Valid slash command is required (alphanumeric, '-', '_')",
+    );
+  }
+  if (RESERVED_ACTION_SLASHES.has(slash)) {
+    throw new TemplateValidationError(
+      400,
+      `Slash command "/${slash}" is reserved for a built-in workbench action`,
+    );
+  }
+  return slash;
 }
 
 function normalizeCategory(raw: unknown, fallback: PromptTemplateCategory = "custom"): PromptTemplateCategory {
@@ -229,7 +253,7 @@ export class PromptTemplateStore {
           : [];
       const out: PromptTemplate[] = [];
       const seenIds = new Set<string>(BUILTIN_IDS);
-      const seenSlashes = new Set<string>(BUILTIN_SLASHES);
+      const seenSlashes = new Set<string>([...BUILTIN_SLASHES, ...RESERVED_ACTION_SLASHES]);
 
       for (const item of list) {
         if (!item || typeof item !== "object" || item.isBuiltin) continue;
@@ -309,13 +333,7 @@ export class PromptTemplateStore {
     contentEn?: string;
     category?: PromptTemplateCategory;
   }): { template: PromptTemplate; templates: PromptTemplate[] } {
-    const slash = normalizeTemplateSlash(input.slash);
-    if (!slash || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(slash)) {
-      throw new TemplateValidationError(
-        400,
-        "Valid slash command is required (alphanumeric, '-', '_')",
-      );
-    }
+    const slash = validateAndNormalizeSlash(input.slash);
     if (
       BUILTIN_SLASHES.has(slash) ||
       this.customTemplates.some((existing) => existing.slash === slash)
@@ -377,13 +395,7 @@ export class PromptTemplateStore {
     const current = this.customTemplates[idx];
     let nextSlash = current.slash;
     if (patch.slash !== undefined) {
-      nextSlash = normalizeTemplateSlash(patch.slash);
-      if (!nextSlash || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(nextSlash)) {
-        throw new TemplateValidationError(
-          400,
-          "Valid slash command is required (alphanumeric, '-', '_')",
-        );
-      }
+      nextSlash = validateAndNormalizeSlash(patch.slash);
       if (
         BUILTIN_SLASHES.has(nextSlash) ||
         this.customTemplates.some((t) => t.id !== id && t.slash === nextSlash)

@@ -42,6 +42,7 @@ interface BackgroundSubagentMonitorEntry {
   trackedPaths: string[];
   lastStatSig: string;
   lastSubagentsJson: string;
+  lastEvaluatedAt: number;
 }
 
 interface WatchedSubagentEntry {
@@ -166,15 +167,44 @@ export class SessionWatcher {
     const isImportedSession = Boolean(importedSourcePath);
     const resolvedOrigin = resolvePrimaryTaskTranscriptOrigin(task);
     const primarySourcePath = importedSourcePath ?? resolvedOrigin?.sourcePath;
+    const hasPendingNativeSession =
+      !isImportedSession &&
+      Boolean(
+        task.harnessSessions?.codex ||
+          task.harnessSessions?.["claude-code"] ||
+          task.harnessSessions?.agy,
+      );
 
-    if (!primarySourcePath) {
-      this.unwatchClient(client);
-      return;
-    }
+    if (!primarySourcePath || !existsSync(primarySourcePath)) {
+      if (hasPendingNativeSession) {
+        let pendingEntry = this.watchedTasks.get(taskId);
+        if (!pendingEntry) {
+          pendingEntry = {
+            taskId,
+            sourcePath: "",
+            isImportedSession: false,
+            clients: new Set<WebSocket>(),
+            childFsWatchers: new Map<string, FSWatcher>(),
+            lastStatSig: "missing",
+            trackedSubagentPaths: [],
+            lastSubagentsStatSig: "",
+            lastSubagentsJson: "[]",
+          };
+          this.watchedTasks.set(taskId, pendingEntry);
+          this.attachFileMonitors(pendingEntry);
+        }
+        pendingEntry.clients.add(client);
+        this.clientToTask.set(client, taskId);
+        sendToClient(client, {
+          type: "task_subagents_updated",
+          taskId,
+          subagents: [],
+        });
+        return;
+      }
 
-    if (!existsSync(primarySourcePath)) {
       this.unwatchClient(client);
-      if (isImportedSession) {
+      if (primarySourcePath && isImportedSession) {
         sendToClient(client, {
           type: "task_events_synced",
           taskId,
@@ -226,9 +256,19 @@ export class SessionWatcher {
       this.attachFileMonitors(entry);
       this.syncChildFsWatchers(entry, subagents);
     } else {
+      const sourcePathChanged = entry.sourcePath !== primarySourcePath;
+      if (sourcePathChanged) {
+        this.teardownEntry(entry);
+        entry.sourcePath = primarySourcePath;
+        entry.isImportedSession = isImportedSession;
+        entry.lastStatSig = getFileStatSig(primarySourcePath);
+      }
       entry.trackedSubagentPaths = trackedPaths;
       entry.lastSubagentsStatSig = computeCombinedStatSig(trackedPaths);
       entry.lastSubagentsJson = JSON.stringify(subagents);
+      if (sourcePathChanged) {
+        this.attachFileMonitors(entry);
+      }
       this.syncChildFsWatchers(entry, subagents);
     }
 
@@ -261,9 +301,10 @@ export class SessionWatcher {
     });
   }
 
-  unwatchClient(client: WebSocket): void {
+  unwatchClient(client: WebSocket, filterTaskId?: string): void {
     const taskId = this.clientToTask.get(client);
     if (!taskId) return;
+    if (filterTaskId && taskId !== filterTaskId) return;
     this.clientToTask.delete(client);
 
     const entry = this.watchedTasks.get(taskId);
@@ -394,6 +435,7 @@ export class SessionWatcher {
         trackedPaths,
         lastStatSig: computeCombinedStatSig(trackedPaths),
         lastSubagentsJson: JSON.stringify(subagents),
+        lastEvaluatedAt: Date.now(),
       });
     } else {
       this.bgSubagentTasks.delete(taskId);
@@ -403,10 +445,10 @@ export class SessionWatcher {
     return subagents;
   }
 
-  refreshTaskSubagents(taskId: string): SubagentSummary[] {
+  refreshTaskSubagents(taskId: string, precomputedSubagents?: SubagentSummary[]): SubagentSummary[] {
     const task = this.store.getTask(taskId);
     if (!task) return [];
-    const subagents = discoverTaskSubagents(task);
+    const subagents = precomputedSubagents ?? discoverTaskSubagents(task);
     const nextJson = JSON.stringify(subagents);
     const trackedPaths = collectTaskAndSubagentPaths(task, subagents);
     const nextSig = computeCombinedStatSig(trackedPaths);
@@ -559,15 +601,20 @@ export class SessionWatcher {
             continue;
           }
 
+          const now = Date.now();
           const currentSig = computeCombinedStatSig(bgEntry.trackedPaths);
-          // Re-evaluate immediately on stat change, or still check status transitions (e.g. staleness or newly created child log)
+          if (currentSig === bgEntry.lastStatSig && now - bgEntry.lastEvaluatedAt < 15_000) {
+            continue;
+          }
+
           const nextSubagents = discoverTaskSubagents(task);
           const nextPaths = collectTaskAndSubagentPaths(task, nextSubagents);
+          const pathsUnchanged =
+            nextPaths.length === bgEntry.trackedPaths.length &&
+            nextPaths.every((p, idx) => p === bgEntry.trackedPaths[idx]);
           bgEntry.trackedPaths = nextPaths;
-          bgEntry.lastStatSig =
-            nextPaths.length === bgEntry.trackedPaths.length
-              ? computeCombinedStatSig(nextPaths)
-              : currentSig;
+          bgEntry.lastStatSig = pathsUnchanged ? currentSig : computeCombinedStatSig(nextPaths);
+          bgEntry.lastEvaluatedAt = now;
 
           const nextJson = JSON.stringify(nextSubagents);
           if (nextJson !== bgEntry.lastSubagentsJson) {
@@ -643,7 +690,7 @@ export class SessionWatcher {
       } catch {
         // ignore
       }
-      if (!existsSync(entry.sourcePath)) {
+      if (!entry.sourcePath || !existsSync(entry.sourcePath)) {
         entry.fsWatcher = undefined;
         return;
       }
@@ -677,6 +724,23 @@ export class SessionWatcher {
       if (entry.clients.size === 0) {
         this.teardownEntry(entry);
         this.watchedTasks.delete(entry.taskId);
+        return;
+      }
+
+      if (!entry.sourcePath) {
+        const latestTask = this.store.getTask(entry.taskId);
+        if (!latestTask) {
+          this.teardownEntry(entry);
+          this.watchedTasks.delete(entry.taskId);
+          return;
+        }
+        const origin = resolvePrimaryTaskTranscriptOrigin(latestTask);
+        if (origin?.sourcePath && existsSync(origin.sourcePath)) {
+          entry.sourcePath = origin.sourcePath;
+          entry.lastStatSig = getFileStatSig(entry.sourcePath);
+          attachFsWatch();
+          this.refreshTaskSubagents(entry.taskId);
+        }
         return;
       }
 
@@ -765,7 +829,8 @@ export class SessionWatcher {
       const task = this.store.getTask(subEntry.taskId);
       if (!task) return;
 
-      const timeline = getSubagentTimeline(task, subEntry.subagentId);
+      const subagents = discoverTaskSubagents(task);
+      const timeline = getSubagentTimeline(task, subEntry.subagentId, subagents);
       if (timeline.subagent) {
         const nextPayloadJson = JSON.stringify({
           subagent: timeline.subagent,
@@ -788,8 +853,8 @@ export class SessionWatcher {
         }
       }
 
-      // Keep parent session's subagent summary strip & sidebar spinner synchronized
-      this.refreshTaskSubagents(subEntry.taskId);
+      // Keep parent session's subagent summary strip & sidebar spinner synchronized without re-running discovery
+      this.refreshTaskSubagents(subEntry.taskId, subagents);
     }, this.debounceMs);
   }
 

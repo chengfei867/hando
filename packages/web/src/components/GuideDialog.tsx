@@ -9,9 +9,12 @@ import {
   Typography,
 } from "@mui/material";
 
+import KeyboardRoundedIcon from "@mui/icons-material/KeyboardRounded";
+
 interface GuideDialogProps {
   open: boolean;
   onClose: () => void;
+  onOpenShortcuts?: () => void;
   isZh: boolean;
 }
 
@@ -61,7 +64,7 @@ const STEPS_EN = [
   },
 ];
 
-export function GuideDialog({ open, onClose, isZh }: GuideDialogProps) {
+export function GuideDialog({ open, onClose, onOpenShortcuts, isZh }: GuideDialogProps) {
   const steps = isZh ? STEPS_ZH : STEPS_EN;
 
   return (
@@ -83,7 +86,23 @@ export function GuideDialog({ open, onClose, isZh }: GuideDialogProps) {
           ))}
         </Stack>
       </DialogContent>
-      <DialogActions sx={{ px: 3, pb: 2.5 }}>
+      <DialogActions sx={{ px: 3, pb: 2.5, justifyContent: "space-between" }}>
+        {onOpenShortcuts ? (
+          <Button
+            size="small"
+            variant="outlined"
+            startIcon={<KeyboardRoundedIcon sx={{ fontSize: "16px !important" }} />}
+            onClick={() => {
+              onClose();
+              onOpenShortcuts();
+            }}
+            sx={{ borderRadius: "999px", px: 1.75 }}
+          >
+            {isZh ? "键盘快捷键一览 (?)" : "Keyboard Shortcuts (?)"}
+          </Button>
+        ) : (
+          <span />
+        )}
         <Button variant="contained" onClick={onClose}>
           {isZh ? "开始使用" : "Got it"}
         </Button>

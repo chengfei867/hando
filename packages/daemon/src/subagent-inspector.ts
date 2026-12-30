@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
   HarnessId,
@@ -13,8 +13,70 @@ import type {
 import { reparseExternalSession } from "./session-importer.js";
 
 const ACTIVE_WINDOW_MS = 15 * 60 * 1000;
+const PENDING_INVOKE_WINDOW_MS = 2 * 60 * 1000;
+const DISCOVERY_FRESHNESS_BUCKET_MS = 15_000;
 const MAX_INSPECT_BYTES = 96 * 1024 * 1024;
 const CODEX_INDEX_TTL_MS = 4000;
+const SUBAGENT_CACHE_MAX_ENTRIES = 384;
+const CODEX_HEADER_CACHE_MAX_ENTRIES = 1024;
+
+class BoundedLruCache<K, V> {
+  private readonly map = new Map<K, V>();
+
+  constructor(private readonly maxEntries: number) {}
+
+  get(key: K): V | undefined {
+    const val = this.map.get(key);
+    if (val === undefined && !this.map.has(key)) {
+      return undefined;
+    }
+    this.map.delete(key);
+    this.map.set(key, val as V);
+    return val;
+  }
+
+  set(key: K, value: V): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    }
+    this.map.set(key, value);
+    while (this.map.size > this.maxEntries) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.map.delete(oldestKey);
+    }
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
+}
+
+function getQuickStatSig(filePath: string | undefined): string {
+  if (!filePath) return "missing";
+  try {
+    const st = statSync(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function getQuickDirMtime(dirPath: string): number {
+  try {
+    return statSync(dirPath).mtimeMs;
+  } catch {
+    return -1;
+  }
+}
+
+function cloneSubagentSummaries(items: SubagentSummary[]): SubagentSummary[] {
+  return items.map((s) => ({ ...s }));
+}
 
 export function cleanSubagentArgString(val: unknown): string | undefined {
   if (typeof val !== "string") return undefined;
@@ -217,10 +279,20 @@ interface CodexRolloutEntry {
   startedAt?: string;
 }
 
-const codexHeaderByFile = new Map<string, CodexRolloutEntry>();
+const codexHeaderByFile = new BoundedLruCache<string, CodexRolloutEntry>(
+  CODEX_HEADER_CACHE_MAX_ENTRIES,
+);
 let codexCachedDirKey = "";
 let codexCachedAt = 0;
 let codexCachedList: CodexRolloutEntry[] = [];
+
+function isSubdirWithinDepth(parentDir: string, candidateDir: string, maxDepth = 4): boolean {
+  const rel = relative(parentDir, candidateDir);
+  if (rel === "") return true;
+  if (rel.startsWith("..") || isAbsolute(rel)) return false;
+  const depth = rel.split(/[\\/]/).filter(Boolean).length;
+  return depth <= maxDepth;
+}
 
 function expandCodexParentSearchDirs(extraPathOrDir?: string): string[] {
   if (!extraPathOrDir || !existsSync(extraPathOrDir)) return [];
@@ -259,15 +331,24 @@ function expandCodexParentSearchDirs(extraPathOrDir?: string): string[] {
 }
 
 function getCodexSessionsRoots(extraPathOrDir?: string): string[] {
-  const roots: string[] = [];
+  const rawRoots: string[] = [];
   for (const d of expandCodexParentSearchDirs(extraPathOrDir)) {
-    roots.push(resolve(d));
+    rawRoots.push(resolve(d));
   }
   const envDir = process.env.HANDO_CODEX_SESSIONS_DIR?.trim();
-  if (envDir && existsSync(envDir)) roots.push(resolve(envDir));
-  const defaultDir = join(homedir(), ".codex", "sessions");
-  if (existsSync(defaultDir)) roots.push(defaultDir);
-  return Array.from(new Set(roots));
+  if (envDir && existsSync(envDir)) rawRoots.push(resolve(envDir));
+  const defaultDir = resolve(join(homedir(), ".codex", "sessions"));
+  if (existsSync(defaultDir)) rawRoots.push(defaultDir);
+
+  const uniqueRoots = Array.from(new Set(rawRoots));
+  // Dedupe any root that is already covered within maxDepth=4 of an ancestor root
+  // so iterating across sessions from different YYYY/MM/DD dates doesn't self-bust the 4s TTL cache!
+  return uniqueRoots.filter(
+    (candidate) =>
+      !uniqueRoots.some(
+        (ancestor) => ancestor !== candidate && isSubdirWithinDepth(ancestor, candidate, 4),
+      ),
+  );
 }
 
 function collectRecentJsonlFiles(
@@ -470,12 +551,55 @@ function inspectCodexRolloutHeader(filePath: string): CodexRolloutEntry | null {
   return entry;
 }
 
-function getIndexedCodexRollouts(extraPathOrDir?: string): CodexRolloutEntry[] {
+function sortCodexRolloutEntries(entries: CodexRolloutEntry[]): void {
+  entries.sort((a, b) => {
+    const ta = a.startedAt ? Date.parse(a.startedAt) || a.mtimeMs : a.mtimeMs;
+    const tb = b.startedAt ? Date.parse(b.startedAt) || b.mtimeMs : b.mtimeMs;
+    return ta - tb;
+  });
+}
+
+function supplementOlderCodexDirsIfCapped(
+  entries: CodexRolloutEntry[],
+  extraPathOrDir?: string,
+): CodexRolloutEntry[] {
+  if (!extraPathOrDir || entries.length < 450) return entries;
+  const expanded = expandCodexParentSearchDirs(extraPathOrDir);
+  if (expanded.length === 0) return entries;
+  const leafDirs = expanded.filter(
+    (d) => !expanded.some((other) => other !== d && isSubdirWithinDepth(d, other, 4)),
+  );
+  if (leafDirs.length === 0) return entries;
+
+  const knownFiles = new Set(entries.map((e) => e.filePath));
+  let added = false;
+  for (const dir of leafDirs) {
+    for (const f of collectRecentJsonlFiles(dir, 1, 0, 120)) {
+      const resolvedFile = resolve(f);
+      if (knownFiles.has(resolvedFile)) continue;
+      const parsed = inspectCodexRolloutHeader(resolvedFile);
+      if (parsed) {
+        knownFiles.add(resolvedFile);
+        entries.push(parsed);
+        added = true;
+      }
+    }
+  }
+  if (added) {
+    sortCodexRolloutEntries(entries);
+  }
+  return entries;
+}
+
+function getIndexedCodexRollouts(
+  extraPathOrDir?: string,
+  forceRefresh = false,
+): CodexRolloutEntry[] {
   const roots = getCodexSessionsRoots(extraPathOrDir);
   const key = [...roots].sort().join(delimiter);
   const now = Date.now();
-  if (key === codexCachedDirKey && now - codexCachedAt < CODEX_INDEX_TTL_MS) {
-    return codexCachedList;
+  if (!forceRefresh && key === codexCachedDirKey && now - codexCachedAt < CODEX_INDEX_TTL_MS) {
+    return supplementOlderCodexDirsIfCapped(codexCachedList, extraPathOrDir);
   }
 
   const files = new Set<string>();
@@ -490,11 +614,8 @@ function getIndexedCodexRollouts(extraPathOrDir?: string): CodexRolloutEntry[] {
     const parsed = inspectCodexRolloutHeader(f);
     if (parsed) entries.push(parsed);
   }
-  entries.sort((a, b) => {
-    const ta = a.startedAt ? Date.parse(a.startedAt) || a.mtimeMs : a.mtimeMs;
-    const tb = b.startedAt ? Date.parse(b.startedAt) || b.mtimeMs : b.mtimeMs;
-    return ta - tb;
-  });
+  sortCodexRolloutEntries(entries);
+  supplementOlderCodexDirsIfCapped(entries, extraPathOrDir);
   codexCachedDirKey = key;
   codexCachedAt = now;
   codexCachedList = entries;
@@ -520,6 +641,19 @@ function findClaudeSessionById(sessionId: string): string | undefined {
     }
   }
   return undefined;
+}
+
+function findCodexRolloutBySid(
+  rollouts: CodexRolloutEntry[],
+  codexSid: string,
+): CodexRolloutEntry | undefined {
+  return (
+    rollouts.find(
+      (e) =>
+        !e.parentThreadId &&
+        (e.threadId === codexSid || e.sessionId === codexSid || e.filePath.includes(codexSid)),
+    ) ?? rollouts.find((e) => e.threadId === codexSid || e.filePath.includes(codexSid))
+  );
 }
 
 export function resolveTaskSessionOrigins(task: TaskWorkspace): ImportedSessionOrigin[] {
@@ -552,18 +686,21 @@ export function resolveTaskSessionOrigins(task: TaskWorkspace): ImportedSessionO
     pushOrigin("agy", agySid, findAgyTranscriptById(agySid));
   }
 
-  const codexSid = task.harnessSessions?.codex;
+  const codexSid =
+    task.harnessSessions?.codex ??
+    (task.importedFrom?.harnessId === "codex" &&
+    (!task.importedFrom.sourcePath || !existsSync(task.importedFrom.sourcePath))
+      ? task.importedFrom.externalId
+      : undefined);
   if (codexSid) {
-    const rollouts = getIndexedCodexRollouts();
-    const found =
-      rollouts.find(
-        (e) =>
-          !e.parentThreadId &&
-          (e.threadId === codexSid || e.sessionId === codexSid || e.filePath.includes(codexSid)),
-      ) ??
-      rollouts.find(
-        (e) => e.threadId === codexSid || e.filePath.includes(codexSid),
-      );
+    let rollouts = getIndexedCodexRollouts();
+    let found = findCodexRolloutBySid(rollouts, codexSid);
+    if (!found) {
+      // Bypass the 4s index TTL once when a known codexSid is missing so newly spawned
+      // native Codex sessions are immediately visible to SessionWatcher.watch()!
+      rollouts = getIndexedCodexRollouts(undefined, true);
+      found = findCodexRolloutBySid(rollouts, codexSid);
+    }
     pushOrigin("codex", codexSid, found?.filePath);
   }
 
@@ -611,6 +748,23 @@ function isAgyParentDispatchSystemMessage(content: string): boolean {
   return Boolean(sender && sender !== "system" && !sender.includes("/task-"));
 }
 
+const agyChildCache = new BoundedLruCache<
+  string,
+  { mtimeMs: number; size: number; value: AgyChildInspection }
+>(SUBAGENT_CACHE_MAX_ENTRIES);
+
+interface AgyDiscoveryCacheEntry {
+  parentMtimeMs: number;
+  parentSize: number;
+  freshnessBucket: number;
+  childTargets: Array<{ cid: string; candidatePath?: string; lastSig: string }>;
+  summaries: SubagentSummary[];
+}
+
+const agyDiscoveryCache = new BoundedLruCache<string, AgyDiscoveryCacheEntry>(
+  SUBAGENT_CACHE_MAX_ENTRIES,
+);
+
 function inspectAgyChildTranscript(sourcePath: string | undefined): AgyChildInspection {
   if (!sourcePath || !existsSync(sourcePath)) {
     return {
@@ -624,10 +778,15 @@ function inspectAgyChildTranscript(sourcePath: string | undefined): AgyChildInsp
     };
   }
 
+  const resolvedPath = resolve(sourcePath);
   let st;
   let raw: string;
   try {
-    st = statSync(sourcePath);
+    st = statSync(resolvedPath);
+    const cached = agyChildCache.get(resolvedPath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.value;
+    }
     if (st.size > MAX_INSPECT_BYTES) {
       return {
         exists: true,
@@ -639,7 +798,7 @@ function inspectAgyChildTranscript(sourcePath: string | undefined): AgyChildInsp
         sentMessageAfterLastInbound: false,
       };
     }
-    raw = readFileSync(sourcePath, "utf-8");
+    raw = readFileSync(resolvedPath, "utf-8");
   } catch {
     return {
       exists: false,
@@ -667,6 +826,7 @@ function inspectAgyChildTranscript(sourcePath: string | undefined): AgyChildInsp
   let model: string | undefined;
   let inboundCount = 0;
   let lastInboundIdx = -1;
+  const grandchildIds = new Set<string>();
 
   for (let i = 0; i < parsedRecords.length; i++) {
     const rec = parsedRecords[i];
@@ -686,11 +846,21 @@ function inspectAgyChildTranscript(sourcePath: string | undefined): AgyChildInsp
     ) {
       inboundCount++;
       lastInboundIdx = i;
+    } else if (
+      rec.type === "GENERIC" &&
+      typeof rec.content === "string" &&
+      rec.content.includes("Created the following subagent:")
+    ) {
+      const createdGrandchild = parseCreatedSubagentBlock(rec.content);
+      if (createdGrandchild?.conversationId) {
+        grandchildIds.add(createdGrandchild.conversationId);
+      }
     }
   }
 
   const startIdx = lastInboundIdx >= 0 ? lastInboundIdx + 1 : 0;
   let lastPlannerAfterInbound: Record<string, unknown> | undefined;
+  let lastPlannerIdx = -1;
   let sentMessageAfterLastInbound = false;
   let lastSentMessagePreview = "";
 
@@ -698,17 +868,27 @@ function inspectAgyChildTranscript(sourcePath: string | undefined): AgyChildInsp
     const rec = parsedRecords[i];
     if (rec.type === "PLANNER_RESPONSE") {
       lastPlannerAfterInbound = rec;
+      lastPlannerIdx = i;
       const toolCalls = Array.isArray(rec.tool_calls) ? rec.tool_calls : [];
       for (const tcRaw of toolCalls) {
         if (!tcRaw || typeof tcRaw !== "object") continue;
         const tc = tcRaw as Record<string, unknown>;
         if (tc.name === "send_message") {
-          sentMessageAfterLastInbound = true;
           const args = parseJsonObjectArg(tc.args ?? tc.arguments);
-          const msgText = cleanSubagentArgString(args?.Message);
-          if (msgText) lastSentMessagePreview = truncatePreview(msgText, 90);
+          const recipient = cleanSubagentArgString(args?.Recipient);
+          if (!recipient || !grandchildIds.has(recipient)) {
+            sentMessageAfterLastInbound = true;
+            const msgText = cleanSubagentArgString(args?.Message);
+            if (msgText) lastSentMessagePreview = truncatePreview(msgText, 90);
+          }
         }
       }
+    } else if (
+      rec.type === "GENERIC" &&
+      typeof rec.content === "string" &&
+      rec.content.includes("Messaged Parent Agent")
+    ) {
+      sentMessageAfterLastInbound = true;
     }
   }
 
@@ -726,10 +906,27 @@ function inspectAgyChildTranscript(sourcePath: string | undefined): AgyChildInsp
           ? lastPlannerAfterInbound.content.trim()
           : "";
 
+    const lastPlannerOnlySentParentReport =
+      sentMessageAfterLastInbound &&
+      toolCalls.length > 0 &&
+      toolCalls.every((tcRaw) => {
+        if (!tcRaw || typeof tcRaw !== "object") return false;
+        const n = (tcRaw as { name?: unknown }).name;
+        return n === "send_message" || n === "update_steps";
+      }) &&
+      parsedRecords
+        .slice(lastPlannerIdx + 1)
+        .some(
+          (r) =>
+            r.type === "GENERIC" &&
+            typeof r.content === "string" &&
+            r.content.includes("Messaged Parent Agent"),
+        );
+
     if (toolCalls.length === 0 && responseText.length > 0) {
       hasFinalPlainResponse = true;
       completedSummary = truncatePreview(responseText, 90);
-    } else if (toolCalls.length === 0 && sentMessageAfterLastInbound) {
+    } else if ((toolCalls.length === 0 && sentMessageAfterLastInbound) || lastPlannerOnlySentParentReport) {
       hasFinalPlainResponse = true;
       completedSummary = lastSentMessagePreview || "已完成并向主会话回传结果";
     }
@@ -770,7 +967,7 @@ function inspectAgyChildTranscript(sourcePath: string | undefined): AgyChildInsp
     }
   }
 
-  return {
+  const result: AgyChildInspection = {
     exists: true,
     mtimeMs: st.mtimeMs,
     updatedAt: st.mtime.toISOString(),
@@ -783,6 +980,12 @@ function inspectAgyChildTranscript(sourcePath: string | undefined): AgyChildInsp
     runningActivity,
     completedSummary,
   };
+  agyChildCache.set(resolvedPath, {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    value: result,
+  });
+  return result;
 }
 
 interface TrackedAgySubagent {
@@ -876,13 +1079,49 @@ function discoverAgySubagents(
   parentTaskId: string,
   parentSourcePath: string,
 ): SubagentSummary[] {
+  const resolvedParentPath = resolve(parentSourcePath);
+  const now = Date.now();
+  const freshnessBucket = Math.floor(now / DISCOVERY_FRESHNESS_BUCKET_MS);
+  const cacheKey = `${parentTaskId}::${resolvedParentPath}`;
+
   let raw: string;
-  let parentMtimeIso = new Date().toISOString();
+  let parentMtimeMs = 0;
+  let parentSize = 0;
+  let parentMtimeIso = new Date(now).toISOString();
   try {
-    const st = statSync(parentSourcePath);
+    const st = statSync(resolvedParentPath);
     if (st.size > MAX_INSPECT_BYTES) return [];
+    parentMtimeMs = st.mtimeMs;
+    parentSize = st.size;
     parentMtimeIso = st.mtime.toISOString();
-    raw = readFileSync(parentSourcePath, "utf-8");
+
+    const cached = agyDiscoveryCache.get(cacheKey);
+    if (
+      cached &&
+      cached.parentMtimeMs === parentMtimeMs &&
+      cached.parentSize === parentSize &&
+      cached.freshnessBucket === freshnessBucket
+    ) {
+      let childrenMatch = true;
+      for (const target of cached.childTargets) {
+        const livePath =
+          (target.candidatePath && existsSync(target.candidatePath)
+            ? target.candidatePath
+            : undefined) ??
+          (!target.cid.startsWith("pending_")
+            ? findAgyTranscriptById(target.cid, resolvedParentPath)
+            : undefined);
+        if (getQuickStatSig(livePath) !== target.lastSig) {
+          childrenMatch = false;
+          break;
+        }
+      }
+      if (childrenMatch) {
+        return cloneSubagentSummaries(cached.summaries);
+      }
+    }
+
+    raw = readFileSync(resolvedParentPath, "utf-8");
   } catch {
     return [];
   }
@@ -1136,6 +1375,12 @@ function discoverAgySubagents(
   for (let i = 0; i < pendingInvokes.length; i++) {
     const p = pendingInvokes[i];
     const provisionalId = `pending_${p.stepIndex}_${i}`;
+    let pendingKilledStep = -1;
+    for (const killStep of pendingKillAllSteps) {
+      if (killStep > p.stepIndex) {
+        pendingKilledStep = Math.max(pendingKilledStep, killStep);
+      }
+    }
     tracked.set(provisionalId, {
       id: provisionalId,
       role: p.role,
@@ -1147,19 +1392,40 @@ function discoverAgySubagents(
       lastDispatchAt: p.createdAt ?? parentMtimeIso,
       lastReplyStep: -1,
       lastErrorStep: -1,
-      killedAtStep: -1,
+      killedAtStep: pendingKilledStep,
       manageStep: -1,
     });
   }
 
-  const now = Date.now();
+  // Reconcile any recorded kill / kill_all step indices against items materialized from snapshots
+  for (const item of tracked.values()) {
+    for (const killStep of pendingKillAllSteps) {
+      if (killStep > item.lastDispatchStep) {
+        item.killedAtStep = Math.max(item.killedAtStep, killStep);
+      }
+    }
+    for (const killEntry of pendingKillIdsByStep) {
+      if (killEntry.stepIndex > item.lastDispatchStep && killEntry.ids.includes(item.id)) {
+        item.killedAtStep = Math.max(item.killedAtStep, killEntry.stepIndex);
+      }
+    }
+  }
+
   const summaries: SubagentSummary[] = [];
+  const childTargets: Array<{ cid: string; candidatePath?: string; lastSig: string }> = [];
 
   for (const item of tracked.values()) {
+    const isPendingInvoke = item.id.startsWith("pending_");
     const resolvedPath =
       (item.sourcePath && existsSync(item.sourcePath) ? item.sourcePath : undefined) ??
-      findAgyTranscriptById(item.id, parentSourcePath) ??
+      (!isPendingInvoke ? findAgyTranscriptById(item.id, resolvedParentPath) : undefined) ??
       item.sourcePath;
+
+    childTargets.push({
+      cid: item.id,
+      candidatePath: resolvedPath,
+      lastSig: getQuickStatSig(resolvedPath),
+    });
 
     const child = inspectAgyChildTranscript(resolvedPath);
     const parentReceivedReplyForLatestDispatch = item.lastReplyStep > item.lastDispatchStep;
@@ -1180,11 +1446,24 @@ function discoverAgySubagents(
         (child.sentMessageAfterLastInbound && parentReceivedReplyForLatestDispatch));
 
     const completedWithoutChildFile = !child.exists && parentReceivedReplyForLatestDispatch;
+    const hasSentMessageToParent =
+      (child.exists && childCaughtUpToDispatch && child.sentMessageAfterLastInbound) ||
+      parentReceivedReplyForLatestDispatch;
+    const manageReportedIdle = Boolean(
+      item.manageState &&
+        ["idle", "waiting", "completed", "done"].includes(item.manageState.toLowerCase()) &&
+        item.manageStep >= item.lastDispatchStep,
+    );
+    const completedBeforeKill =
+      wasKilledSinceDispatch &&
+      (hasSentMessageToParent ||
+        (manageReportedIdle && child.exists && childCaughtUpToDispatch && child.stepCount > 0));
 
     const manageStepTsMs = item.manageLastStepTime ? Date.parse(item.manageLastStepTime) || 0 : 0;
     const latestActivityMs =
-      child.mtimeMs || manageStepTsMs || dispatchTimeMs || Date.parse(parentMtimeIso) || 0;
+      child.mtimeMs || manageStepTsMs || dispatchTimeMs || parentMtimeMs || 0;
     const isFresh = latestActivityMs > 0 && now - latestActivityMs < ACTIVE_WINDOW_MS;
+    const isPendingFresh = parentMtimeMs > 0 && now - parentMtimeMs < PENDING_INVOKE_WINDOW_MS;
     const manageSaysRunning =
       item.manageState?.toLowerCase() === "running" &&
       item.manageStep >= item.lastDispatchStep &&
@@ -1193,13 +1472,20 @@ function discoverAgySubagents(
     let status: SubagentStatus;
     if (hasUnrecoveredError) {
       status = "failed";
-    } else if (childCompletedLatestTurn || completedWithoutChildFile) {
-      // Even if manage_subagents(kill_all) ran afterwards to clean up idle subagents,
-      // an already-completed subagent MUST remain "completed"!
+    } else if (
+      childCompletedLatestTurn ||
+      completedWithoutChildFile ||
+      completedBeforeKill ||
+      (manageReportedIdle && hasSentMessageToParent)
+    ) {
+      // Even if manage_subagents(kill / kill_all) ran afterwards to clean up idle handles,
+      // an already-completed subagent (or one that already sent its final report) MUST remain "completed"!
       status = "completed";
     } else if (wasKilledSinceDispatch) {
       status = "killed";
-    } else if (isFresh || manageSaysRunning || item.id.startsWith("pending_")) {
+    } else if (isPendingInvoke) {
+      status = isPendingFresh ? "running" : "failed";
+    } else if (isFresh || manageSaysRunning) {
       status = "running";
     } else {
       status = child.sentMessageAfterLastInbound ? "completed" : "failed";
@@ -1210,7 +1496,11 @@ function discoverAgySubagents(
       currentActivity =
         child.completedSummary ?? item.lastReplyPreview ?? "已完成任务";
     } else if (status === "failed") {
-      currentActivity = hasUnrecoveredError ? "子 Agent 执行遇到异常错误" : "子 Agent 超时未完成";
+      currentActivity = hasUnrecoveredError
+        ? "子 Agent 执行遇到异常错误"
+        : isPendingInvoke
+          ? "子 Agent 启动超时未响应"
+          : "子 Agent 超时未完成";
     } else if (status === "killed") {
       currentActivity = "已被主控会话终止";
     } else {
@@ -1219,7 +1509,7 @@ function discoverAgySubagents(
       currentActivity =
         child.runningActivity ??
         manageDetail ??
-        (item.id.startsWith("pending_") ? "正在启动子 Agent…" : "正在思考下一步…");
+        (isPendingInvoke ? "正在启动子 Agent…" : "正在思考下一步…");
     }
 
     const updatedAt = child.exists
@@ -1242,6 +1532,14 @@ function discoverAgySubagents(
       updatedAt,
     });
   }
+
+  agyDiscoveryCache.set(cacheKey, {
+    parentMtimeMs,
+    parentSize,
+    freshnessBucket,
+    childTargets,
+    summaries: cloneSubagentSummaries(summaries),
+  });
 
   return summaries;
 }
@@ -1300,11 +1598,80 @@ function extractPlainAgentMessagePayloadText(payload: Record<string, unknown>): 
   return { isInbound, body };
 }
 
+interface CodexParsedChildRollout {
+  mtimeMs: number;
+  size: number;
+  updatedAt: string;
+  stepCount: number;
+  model?: string;
+  lastLifecycle?: "started" | "completed" | "aborted";
+  pendingToolName?: string;
+  pendingToolSummary?: string;
+  lastAssistantMessage: string;
+}
+
+const codexChildCache = new BoundedLruCache<string, CodexParsedChildRollout>(
+  SUBAGENT_CACHE_MAX_ENTRIES,
+);
+
+interface CodexDiscoveryCacheEntry {
+  parentMtimeMs: number;
+  parentSize: number;
+  freshnessBucket: number;
+  parentDirPath: string;
+  parentDirMtimeMs: number;
+  parentThreadIds: Set<string>;
+  childFileSigs: Array<{ filePath: string; sig: string }>;
+  summaries: SubagentSummary[];
+}
+
+const codexDiscoveryCache = new BoundedLruCache<string, CodexDiscoveryCacheEntry>(
+  SUBAGENT_CACHE_MAX_ENTRIES,
+);
+
+function materializeCodexChildInspection(parsed: CodexParsedChildRollout): CodexChildInspection {
+  const isFresh = Date.now() - parsed.mtimeMs < ACTIVE_WINDOW_MS;
+  let status: SubagentStatus;
+  if (parsed.lastLifecycle === "aborted") {
+    status = "failed";
+  } else if (
+    parsed.lastLifecycle === "completed" ||
+    (!parsed.pendingToolName && parsed.lastAssistantMessage && parsed.lastLifecycle !== "started")
+  ) {
+    status = "completed";
+  } else if (isFresh) {
+    status = "running";
+  } else {
+    status = parsed.lastAssistantMessage ? "completed" : "failed";
+  }
+
+  const currentActivity =
+    status === "completed"
+      ? truncatePreview(parsed.lastAssistantMessage || "已完成子任务", 90)
+      : status === "failed"
+        ? "子 Agent 执行中断"
+        : parsed.pendingToolSummary ?? "正在思考下一步…";
+
+  return {
+    mtimeMs: parsed.mtimeMs,
+    updatedAt: parsed.updatedAt,
+    stepCount: parsed.stepCount,
+    model: parsed.model,
+    status,
+    currentActivity,
+  };
+}
+
 function inspectCodexChildRollout(filePath: string): CodexChildInspection {
+  const resolvedPath = resolve(filePath);
   let st;
   let raw: string;
   try {
-    st = statSync(filePath);
+    st = statSync(resolvedPath);
+    const cached = codexChildCache.get(resolvedPath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return materializeCodexChildInspection(cached);
+    }
     if (st.size > MAX_INSPECT_BYTES) {
       return {
         mtimeMs: st.mtimeMs,
@@ -1313,7 +1680,7 @@ function inspectCodexChildRollout(filePath: string): CodexChildInspection {
         status: Date.now() - st.mtimeMs < ACTIVE_WINDOW_MS ? "running" : "completed",
       };
     }
-    raw = readFileSync(filePath, "utf-8");
+    raw = readFileSync(resolvedPath, "utf-8");
   } catch {
     return {
       mtimeMs: 0,
@@ -1451,51 +1818,78 @@ function inspectCodexChildRollout(filePath: string): CodexChildInspection {
     (eventTurnSteps > 0 ? eventTurnSteps : responseTurnSteps) + toolAndReasoningSteps;
   const stepCount = meaningfulStepCount > 0 ? meaningfulStepCount : parsedLineCount;
 
-  const isFresh = Date.now() - st.mtimeMs < ACTIVE_WINDOW_MS;
-  let status: SubagentStatus;
-  if (lastLifecycle === "aborted") {
-    status = "failed";
-  } else if (
-    lastLifecycle === "completed" ||
-    (!pendingToolName && lastAssistantMessage && lastLifecycle !== "started")
-  ) {
-    status = "completed";
-  } else if (isFresh) {
-    status = "running";
-  } else {
-    status = lastAssistantMessage ? "completed" : "failed";
-  }
-
-  const currentActivity =
-    status === "completed"
-      ? truncatePreview(lastAssistantMessage || "已完成子任务", 90)
-      : status === "failed"
-        ? "子 Agent 执行中断"
-        : pendingToolSummary ?? "正在思考下一步…";
-
-  return {
+  const parsedEntry: CodexParsedChildRollout = {
     mtimeMs: st.mtimeMs,
+    size: st.size,
     updatedAt: st.mtime.toISOString(),
     stepCount,
     model,
-    status,
-    currentActivity,
+    lastLifecycle,
+    pendingToolName,
+    pendingToolSummary,
+    lastAssistantMessage,
   };
+  codexChildCache.set(resolvedPath, parsedEntry);
+  return materializeCodexChildInspection(parsedEntry);
 }
 
 function discoverCodexSubagents(
   parentTaskId: string,
   parentSourcePath: string,
 ): SubagentSummary[] {
+  const resolvedParentPath = resolve(parentSourcePath);
+  const parentDirPath = dirname(resolvedParentPath);
+  const now = Date.now();
+  const freshnessBucket = Math.floor(now / DISCOVERY_FRESHNESS_BUCKET_MS);
+  const cacheKey = `${parentTaskId}::${resolvedParentPath}`;
+
   let raw: string;
   let parentMtimeMs = 0;
-  let parentUpdatedIso = new Date().toISOString();
+  let parentSize = 0;
+  let parentUpdatedIso = new Date(now).toISOString();
   try {
-    const st = statSync(parentSourcePath);
+    const st = statSync(resolvedParentPath);
     if (st.size > MAX_INSPECT_BYTES) return [];
     parentMtimeMs = st.mtimeMs;
+    parentSize = st.size;
     parentUpdatedIso = st.mtime.toISOString();
-    raw = readFileSync(parentSourcePath, "utf-8");
+
+    const cached = codexDiscoveryCache.get(cacheKey);
+    if (
+      cached &&
+      cached.parentMtimeMs === parentMtimeMs &&
+      cached.parentSize === parentSize &&
+      cached.freshnessBucket === freshnessBucket
+    ) {
+      const liveDirMtime = getQuickDirMtime(parentDirPath);
+      const allRollouts = getIndexedCodexRollouts(
+        resolvedParentPath,
+        liveDirMtime !== cached.parentDirMtimeMs,
+      );
+      const currentChildren = allRollouts.filter(
+        (e) =>
+          resolve(e.filePath) !== resolvedParentPath &&
+          Boolean(e.parentThreadId && cached.parentThreadIds.has(e.parentThreadId)),
+      );
+      if (currentChildren.length === cached.childFileSigs.length) {
+        let childrenMatch = true;
+        for (let i = 0; i < currentChildren.length; i++) {
+          const expected = cached.childFileSigs[i];
+          if (
+            currentChildren[i].filePath !== expected.filePath ||
+            getQuickStatSig(expected.filePath) !== expected.sig
+          ) {
+            childrenMatch = false;
+            break;
+          }
+        }
+        if (childrenMatch) {
+          return cloneSubagentSummaries(cached.summaries);
+        }
+      }
+    }
+
+    raw = readFileSync(resolvedParentPath, "utf-8");
   } catch {
     return [];
   }
@@ -1600,8 +1994,7 @@ function discoverCodexSubagents(
     }
   }
 
-  const resolvedParentPath = resolve(parentSourcePath);
-  const allRollouts = getIndexedCodexRollouts(parentSourcePath);
+  const allRollouts = getIndexedCodexRollouts(resolvedParentPath);
   const childRollouts = allRollouts.filter(
     (e) =>
       resolve(e.filePath) !== resolvedParentPath &&
@@ -1609,6 +2002,16 @@ function discoverCodexSubagents(
   );
 
   if (spawns.length === 0 && childRollouts.length === 0) {
+    codexDiscoveryCache.set(cacheKey, {
+      parentMtimeMs,
+      parentSize,
+      freshnessBucket,
+      parentDirPath,
+      parentDirMtimeMs: getQuickDirMtime(parentDirPath),
+      parentThreadIds: new Set(parentThreadIds),
+      childFileSigs: [],
+      summaries: [],
+    });
     return [];
   }
 
@@ -1741,6 +2144,20 @@ function discoverCodexSubagents(
     });
   }
 
+  codexDiscoveryCache.set(cacheKey, {
+    parentMtimeMs,
+    parentSize,
+    freshnessBucket,
+    parentDirPath,
+    parentDirMtimeMs: getQuickDirMtime(parentDirPath),
+    parentThreadIds: new Set(parentThreadIds),
+    childFileSigs: childRollouts.map((c) => ({
+      filePath: c.filePath,
+      sig: getQuickStatSig(c.filePath),
+    })),
+    summaries: cloneSubagentSummaries(summaries),
+  });
+
   return summaries;
 }
 
@@ -1756,13 +2173,57 @@ interface ClaudeChildInspection {
   latestActivity?: string;
 }
 
+const claudeChildCache = new BoundedLruCache<
+  string,
+  { mtimeMs: number; size: number; value: ClaudeChildInspection }
+>(SUBAGENT_CACHE_MAX_ENTRIES);
+
+interface ClaudeDiscoveryCacheEntry {
+  parentMtimeMs: number;
+  parentSize: number;
+  freshnessBucket: number;
+  subagentsDirCandidates: string[];
+  subagentsDirsSig: string;
+  summaries: SubagentSummary[];
+}
+
+const claudeDiscoveryCache = new BoundedLruCache<string, ClaudeDiscoveryCacheEntry>(
+  SUBAGENT_CACHE_MAX_ENTRIES,
+);
+
+function computeClaudeSubagentDirsSig(dirs: string[]): string {
+  const parts: string[] = [];
+  for (const dir of dirs) {
+    if (!existsSync(dir)) {
+      parts.push(`${dir}=missing`);
+      continue;
+    }
+    try {
+      const dirMtime = statSync(dir).mtimeMs;
+      const files = readdirSync(dir)
+        .filter((f) => f.endsWith(".jsonl"))
+        .sort();
+      const fileSigs = files.map((f) => `${f}:${getQuickStatSig(join(dir, f))}`).join(",");
+      parts.push(`${dir}=${dirMtime}[${fileSigs}]`);
+    } catch {
+      parts.push(`${dir}=err`);
+    }
+  }
+  return parts.join("|");
+}
+
 function inspectClaudeSubagentFile(filePath: string): ClaudeChildInspection | null {
+  const resolvedPath = resolve(filePath);
   let st;
   let raw: string;
   try {
-    st = statSync(filePath);
+    st = statSync(resolvedPath);
+    const cached = claudeChildCache.get(resolvedPath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.value;
+    }
     if (st.size > MAX_INSPECT_BYTES) return null;
-    raw = readFileSync(filePath, "utf-8");
+    raw = readFileSync(resolvedPath, "utf-8");
   } catch {
     return null;
   }
@@ -1800,13 +2261,19 @@ function inspectClaudeSubagentFile(filePath: string): ClaudeChildInspection | nu
     }
   }
 
-  return {
+  const result: ClaudeChildInspection = {
     mtimeMs: st.mtimeMs,
     updatedAt: st.mtime.toISOString(),
     stepCount,
     model,
     latestActivity,
   };
+  claudeChildCache.set(resolvedPath, {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    value: result,
+  });
+  return result;
 }
 
 function extractClaudeToolResultText(content: unknown): string {
@@ -1827,15 +2294,34 @@ function discoverClaudeSubagents(
   parentTaskId: string,
   parentSourcePath: string,
 ): SubagentSummary[] {
+  const resolvedParentPath = resolve(parentSourcePath);
+  const now = Date.now();
+  const freshnessBucket = Math.floor(now / DISCOVERY_FRESHNESS_BUCKET_MS);
+  const cacheKey = `${parentTaskId}::${resolvedParentPath}`;
+
   let raw: string;
   let parentMtimeMs = 0;
-  let parentUpdatedIso = new Date().toISOString();
+  let parentSize = 0;
+  let parentUpdatedIso = new Date(now).toISOString();
   try {
-    const st = statSync(parentSourcePath);
+    const st = statSync(resolvedParentPath);
     if (st.size > MAX_INSPECT_BYTES) return [];
     parentMtimeMs = st.mtimeMs;
+    parentSize = st.size;
     parentUpdatedIso = st.mtime.toISOString();
-    raw = readFileSync(parentSourcePath, "utf-8");
+
+    const cached = claudeDiscoveryCache.get(cacheKey);
+    if (
+      cached &&
+      cached.parentMtimeMs === parentMtimeMs &&
+      cached.parentSize === parentSize &&
+      cached.freshnessBucket === freshnessBucket &&
+      computeClaudeSubagentDirsSig(cached.subagentsDirCandidates) === cached.subagentsDirsSig
+    ) {
+      return cloneSubagentSummaries(cached.summaries);
+    }
+
+    raw = readFileSync(resolvedParentPath, "utf-8");
   } catch {
     return [];
   }
@@ -1937,13 +2423,23 @@ function discoverClaudeSubagents(
     }
   }
 
-  if (calls.length === 0) return [];
-
   // Probe <parentDir>/<sessionId>/subagents/agent-*.jsonl
   const subagentsDirCandidates = [
-    join(dirname(parentSourcePath), sessionId, "subagents"),
-    join(dirname(parentSourcePath), "subagents"),
+    join(dirname(resolvedParentPath), sessionId, "subagents"),
+    join(dirname(resolvedParentPath), "subagents"),
   ];
+  if (calls.length === 0) {
+    claudeDiscoveryCache.set(cacheKey, {
+      parentMtimeMs,
+      parentSize,
+      freshnessBucket,
+      subagentsDirCandidates,
+      subagentsDirsSig: computeClaudeSubagentDirsSig(subagentsDirCandidates),
+      summaries: [],
+    });
+    return [];
+  }
+
   const subagentFiles: Array<{ path: string; name: string; mtimeMs: number }> = [];
   for (const dir of subagentsDirCandidates) {
     if (!existsSync(dir)) continue;
@@ -1964,7 +2460,7 @@ function discoverClaudeSubagents(
   subagentFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
   const usedFiles = new Set<string>();
 
-  return calls.map((call) => {
+  const summaries = calls.map((call) => {
     const matchedFile =
       (call.agentId
         ? subagentFiles.find(
@@ -1980,7 +2476,7 @@ function discoverClaudeSubagents(
 
     const child = matchedFile ? inspectClaudeSubagentFile(matchedFile.path) : null;
     const latestMs = child?.mtimeMs ?? parentMtimeMs;
-    const isFresh = Date.now() - latestMs < ACTIVE_WINDOW_MS;
+    const isFresh = now - latestMs < ACTIVE_WINDOW_MS;
 
     let status: SubagentStatus;
     if (call.hasResult) {
@@ -2001,7 +2497,7 @@ function discoverClaudeSubagents(
     return {
       id: call.agentId ?? call.toolUseId,
       parentTaskId,
-      harnessId: "claude-code",
+      harnessId: "claude-code" as const,
       role: call.role,
       typeName: call.typeName,
       prompt: call.prompt,
@@ -2014,6 +2510,17 @@ function discoverClaudeSubagents(
       updatedAt: child?.updatedAt ?? call.completedAt ?? call.startedAt ?? parentUpdatedIso,
     };
   });
+
+  claudeDiscoveryCache.set(cacheKey, {
+    parentMtimeMs,
+    parentSize,
+    freshnessBucket,
+    subagentsDirCandidates,
+    subagentsDirsSig: computeClaudeSubagentDirsSig(subagentsDirCandidates),
+    summaries: cloneSubagentSummaries(summaries),
+  });
+
+  return summaries;
 }
 
 // ============================================================================
@@ -2051,8 +2558,9 @@ export function discoverTaskSubagents(task: TaskWorkspace): SubagentSummary[] {
 export function getSubagentTimeline(
   task: TaskWorkspace,
   subagentId: string,
+  precomputedSubagents?: SubagentSummary[],
 ): { subagent?: SubagentSummary; events: UnifiedEvent[] } {
-  const subagents = discoverTaskSubagents(task);
+  const subagents = precomputedSubagents ?? discoverTaskSubagents(task);
   const subagent = subagents.find((s) => s.id === subagentId);
   if (!subagent) {
     return { subagent: undefined, events: [] };

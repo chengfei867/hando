@@ -5,6 +5,13 @@ import type {
   TaskStatus,
 } from "@hando/protocol";
 
+export {
+  isEditableElement,
+  isImeComposing,
+  isMacPlatform,
+  type ImeKeyEventLike,
+} from "./utils/keyboardHelpers.js";
+
 export const FALLBACK_HARNESS_LABELS: Record<string, string> = {
   codex: "Codex CLI",
   "claude-code": "Claude Code",
@@ -170,4 +177,116 @@ export function localizeQuickRootLabel(label: string, isZh: boolean): string {
   if (trimmed === "当前工作区") return "Current Workspace";
   if (trimmed === "主目录 (~)") return "Home (~)";
   return label;
+}
+
+const EXACT_SYSTEM_NOTICE_EN: Record<string, string> = {
+  "已手动停止当前 Agent 执行。": "Agent execution stopped manually.",
+  "已手动停止当前 Agent 执行": "Agent execution stopped manually.",
+  "已打断上一轮执行，正在立即处理你补充的新指令…":
+    "Interrupted previous turn — processing your new follow-up instruction immediately…",
+  "已打断上一轮并立即执行新指令…":
+    "Interrupted previous turn and executing new instruction immediately…",
+  "已创建独立 Git Worktree 隔离工作区…": "Created isolated Git Worktree workspace…",
+  "原生会话已结束。": "Native session ended.",
+  "原生会话已结束…": "Native session ended…",
+  "子 Agent 执行遇到异常错误": "Subagent encountered an execution error",
+  "子 Agent 超时未完成": "Subagent timed out before completion",
+  已被主控会话终止: "Terminated by parent session",
+  "子 Agent 执行中断": "Subagent execution interrupted",
+  子任务执行失败: "Subtask execution failed",
+  执行返回错误结果: "Execution returned an error result",
+};
+
+function normalizeNoticeErrorTail(detail: string): string {
+  return detail
+    .trim()
+    .replace(/^退出码\s*(-?\d+)$/, "exit code $1")
+    .replace(/（退出码\s*(-?\d+)）/g, " (exit code $1)")
+    .replace(/^执行返回错误结果$/, "execution returned an error result");
+}
+
+/**
+ * Translates known backend Chinese `system_notice` strings into idiomatic English when `!isZh`.
+ */
+export function localizeSystemNotice(content: string, isZh: boolean): string {
+  if (isZh || !content) return content;
+  const trimmed = content.trim();
+  if (!trimmed) return content;
+
+  const exact = EXACT_SYSTEM_NOTICE_EN[trimmed];
+  if (exact) return exact;
+
+  const worktreeMatch = trimmed.match(
+    /^已创建独立\s*Git\s*Worktree\s*隔离工作区(?:[（(]分支\s*(.+?)[）)])?[。….]?$/i,
+  );
+  if (worktreeMatch) {
+    return worktreeMatch[1]
+      ? `Created isolated Git Worktree workspace (branch ${worktreeMatch[1].trim()})`
+      : "Created isolated Git Worktree workspace";
+  }
+
+  const interruptMatch = trimmed.match(/^已打断上一轮(?:执行)?[，,、\s]*(.*)$/);
+  if (interruptMatch) {
+    return "Interrupted previous turn and executing new instruction immediately…";
+  }
+
+  const manualStopMatch = trimmed.match(/^已手动停止当前\s*Agent\s*执行[。.]?$/i);
+  if (manualStopMatch) {
+    return "Agent execution stopped manually.";
+  }
+
+  const nativeEndedMatch = trimmed.match(
+    /^原生会话已结束(?:[（(]退出码\s*(.+?)[）)]|[：:\s—-]+(.+?))?[。….]?$/,
+  );
+  if (nativeEndedMatch) {
+    if (nativeEndedMatch[1]) {
+      return `Native session ended (exit code ${nativeEndedMatch[1].trim()}).`;
+    }
+    if (nativeEndedMatch[2]) {
+      return `Native session ended: ${normalizeNoticeErrorTail(nativeEndedMatch[2])}`;
+    }
+    return "Native session ended.";
+  }
+
+  const missingBinaryMatch = trimmed.match(
+    /^本机未检测到\s+(.+?)[（(]期望命令[：:]\s*(.+?)[）)][。.]?\s*请安装后刷新探测.*$/,
+  );
+  if (missingBinaryMatch) {
+    return `${missingBinaryMatch[1].trim()} was not detected on this machine (expected command: ${missingBinaryMatch[2].trim()}). Install it and rescan, or switch to an installed harness.`;
+  }
+
+  const tuiOnlyMatch = trimmed.match(
+    /^(.+?)\s*为交互式\s*TUI\s*Harness[，,].*$/,
+  );
+  if (tuiOnlyMatch) {
+    return `${tuiOnlyMatch[1].trim()} is an interactive TUI harness. Open the Terminal tab on the right to start a native session; your prompt has been recorded in the timeline for handoffs.`;
+  }
+
+  const exitedAbnormalMatch = trimmed.match(
+    /^(.+?)\s*执行结束[（(]异常[）)][：:]\s*([\s\S]+)$/,
+  );
+  if (exitedAbnormalMatch) {
+    return `${exitedAbnormalMatch[1].trim()} exited with error: ${normalizeNoticeErrorTail(exitedAbnormalMatch[2])}`;
+  }
+
+  const execErrMatch = trimmed.match(/^(.+?)\s*执行出错[：:]\s*([\s\S]+)$/);
+  if (execErrMatch) {
+    return `${execErrMatch[1].trim()} execution error: ${normalizeNoticeErrorTail(execErrMatch[2])}`;
+  }
+
+  const forkFromTaskMatch = trimmed.match(
+    /^基于会话「(.+?)」创建分叉对比\s*(.+?)[（(]分支\s*(.+?)[）)]$/,
+  );
+  if (forkFromTaskMatch) {
+    return `Created Fork Compare ${forkFromTaskMatch[2].trim()} from session "${forkFromTaskMatch[1]}" (branch ${forkFromTaskMatch[3].trim()})`;
+  }
+
+  const forkCleanMatch = trimmed.match(
+    /^空白上下文分叉对比\s*(.+?)[（(]分支\s*(.+?)[）)]$/,
+  );
+  if (forkCleanMatch) {
+    return `Clean-slate Fork Compare ${forkCleanMatch[1].trim()} (branch ${forkCleanMatch[2].trim()})`;
+  }
+
+  return content;
 }

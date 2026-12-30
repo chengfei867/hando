@@ -6,6 +6,16 @@ export default defineConfig({
   resolve: {
     dedupe: ["react", "react-dom", "@emotion/react", "@emotion/styled"],
   },
+  optimizeDeps: {
+    include: [
+      "react",
+      "react-dom",
+      "react/jsx-runtime",
+      "@emotion/react",
+      "@emotion/styled",
+      "@mui/material",
+    ],
+  },
   build: {
     rollupOptions: {
       output: {

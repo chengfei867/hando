@@ -13,6 +13,12 @@ export interface TaskArchivePayload {
   forkGroup: ForkCompareGroup | null;
 }
 
+function escapeDetailsBodyText(raw: string): string {
+  return raw
+    .replace(/<(\/?)details\b([^>]*)>/gi, "&lt;$1details$2&gt;")
+    .replace(/<\/details/gi, "&lt;/details");
+}
+
 export function renderTaskArchiveMarkdown(
   payload: TaskArchivePayload,
   locale: HandoffLocale = "zh",
@@ -100,14 +106,16 @@ export function renderTaskArchiveMarkdown(
 
     lines.push("<details>", `<summary>${summaryLabel}</summary>`, "");
     for (const entry of pendingTools) {
+      const safeToolName = escapeDetailsBodyText(entry.toolName);
+      const safeSummary = entry.summary
+        ? escapeDetailsBodyText(entry.summary.replace(/\r?\n/g, " "))
+        : "";
       if (entry.kind === "call") {
-        lines.push(
-          `- **CALL** \`${entry.toolName}\`${entry.summary ? ` — ${entry.summary.replace(/\r?\n/g, " ")}` : ""}`,
-        );
+        lines.push(`- **CALL** \`${safeToolName}\`${safeSummary ? ` — ${safeSummary}` : ""}`);
       } else {
         const badge = entry.ok ? "OK" : "ERR";
         lines.push(
-          `- **RESULT [${badge}]** \`${entry.toolName}\`${entry.summary ? ` — ${entry.summary.replace(/\r?\n/g, " ")}` : ""}`,
+          `- **RESULT [${badge}]** \`${safeToolName}\`${safeSummary ? ` — ${safeSummary}` : ""}`,
         );
       }
     }
@@ -141,6 +149,10 @@ export function renderTaskArchiveMarkdown(
     }
 
     if (evt.type === "plan_steps") {
+      continue;
+    }
+
+    if (evt.type === "assistant_message" && !evt.content.trim() && !evt.thinking?.trim()) {
       continue;
     }
 
@@ -182,7 +194,7 @@ export function renderTaskArchiveMarkdown(
           "<details>",
           `<summary>${isZh ? "思考过程" : "Thinking Process"}</summary>`,
           "",
-          evt.thinking.trim(),
+          escapeDetailsBodyText(evt.thinking.trim()),
           "",
           "</details>",
           "",
@@ -221,3 +233,5 @@ export function renderTaskArchiveMarkdown(
 
   return lines.join("\n");
 }
+
+export const renderTaskExportMarkdown = renderTaskArchiveMarkdown;

@@ -773,11 +773,19 @@ export class HarnessRunner {
     this.store.markDirty();
     this.callbacks.onTaskUpdated(task);
 
-    const proc = spawn(commandPath, plan.args, {
-      cwd: plan.cwd,
-      env: { ...process.env, ...plan.env, FORCE_COLOR: "0" },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const launchProc = () =>
+      spawn(commandPath, plan.args, {
+        cwd: plan.cwd,
+        env: { ...process.env, ...plan.env, FORCE_COLOR: "0" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    let proc: ReturnType<typeof launchProc>;
+    try {
+      proc = launchProc();
+    } catch (err) {
+      releasePlaceholderRun();
+      throw err;
+    }
     run.proc = proc;
 
     let assistantEventId: string | null = null;

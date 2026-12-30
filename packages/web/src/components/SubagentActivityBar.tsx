@@ -134,6 +134,19 @@ export const SubagentActivityBar = memo(function SubagentActivityBar({
     setExpanded((v) => !v);
   };
 
+  const abnormalLabel =
+    summary.failedCount === 0 && summary.killedCount > 0
+      ? isZh
+        ? "已终止"
+        : "Stopped"
+      : summary.failedCount > 0 && summary.killedCount > 0
+        ? isZh
+          ? "异常/终止"
+          : "Error/Stopped"
+        : isZh
+          ? "异常"
+          : "Error";
+
   const filterCapsules: Array<{
     key: SubagentStatusFilter;
     label: string;
@@ -142,8 +155,14 @@ export const SubagentActivityBar = memo(function SubagentActivityBar({
     { key: "all", label: isZh ? "全部" : "All", count: summary.total },
     { key: "running", label: isZh ? "运行中" : "Running", count: summary.runningCount },
     { key: "completed", label: isZh ? "已完成" : "Done", count: summary.completedCount },
-    { key: "abnormal", label: isZh ? "异常" : "Failed", count: abnormalCount },
+    { key: "abnormal", label: abnormalLabel, count: abnormalCount },
   ];
+
+  const allKilledOnly =
+    !summary.hasRunning &&
+    summary.failedCount === 0 &&
+    summary.completedCount === 0 &&
+    summary.killedCount > 0;
 
   return (
     <Box sx={{ px: { xs: 1.5, sm: 2.5, lg: 4 }, pt: 0.5, pb: 0.25, flexShrink: 0 }}>
@@ -207,6 +226,10 @@ export const SubagentActivityBar = memo(function SubagentActivityBar({
               <ErrorOutlineRoundedIcon
                 sx={{ fontSize: 15, color: "warning.main", flexShrink: 0 }}
               />
+            ) : allKilledOnly ? (
+              <StopCircleOutlinedIcon
+                sx={{ fontSize: 15, color: "text.secondary", flexShrink: 0 }}
+              />
             ) : (
               <AutoAwesomeRoundedIcon
                 sx={{ fontSize: 15, color: "success.main", flexShrink: 0 }}
@@ -219,7 +242,11 @@ export const SubagentActivityBar = memo(function SubagentActivityBar({
               noWrap
               sx={{
                 fontSize: 12,
-                color: summary.hasRunning ? "primary.main" : "text.primary",
+                color: summary.hasRunning
+                  ? "primary.main"
+                  : allKilledOnly
+                    ? "text.secondary"
+                    : "text.primary",
               }}
             >
               {summary.hasRunning
@@ -228,19 +255,35 @@ export const SubagentActivityBar = memo(function SubagentActivityBar({
                   : `Subagents collaborating (${summary.runningCount} active of ${summary.total})`
                 : summary.failedCount > 0
                   ? isZh
-                    ? `子 Agent 协作已结束（共 ${summary.total} 个 · ${summary.failedCount} 个异常） · ${
-                        expanded ? "点击收起" : "点击展开查看详情"
-                      }`
-                    : `Subagents finished (${summary.total} total · ${summary.failedCount} failed) · ${
-                        expanded ? "Click to collapse" : "Click to inspect"
-                      }`
-                  : isZh
-                    ? `✨ 子 Agent 协作已完成（共 ${summary.total} 个） · ${
-                        expanded ? "点击收起" : "点击展开查看详情"
-                      }`
-                    : `✨ Subagent collaboration completed (${summary.total}) · ${
-                        expanded ? "Click to collapse" : "Click to view details"
-                      }`}
+                    ? `子 Agent 协作已结束（共 ${summary.total} 个 · ${summary.failedCount} 个异常${
+                        summary.killedCount > 0 ? ` · ${summary.killedCount} 已终止` : ""
+                      }） · ${expanded ? "点击收起" : "点击展开查看详情"}`
+                    : `Subagents finished (${summary.total} total · ${summary.failedCount} error${
+                        summary.killedCount > 0 ? ` · ${summary.killedCount} stopped` : ""
+                      }) · ${expanded ? "Click to collapse" : "Click to inspect"}`
+                  : allKilledOnly
+                    ? isZh
+                      ? `子 Agent 已终止（共 ${summary.killedCount} 个已终止） · ${
+                          expanded ? "点击收起" : "点击展开查看详情"
+                        }`
+                      : `Subagents stopped (${summary.killedCount} stopped) · ${
+                          expanded ? "Click to collapse" : "Click to view details"
+                        }`
+                    : summary.killedCount > 0
+                      ? isZh
+                        ? `✨ 子 Agent 协作已完成（共 ${summary.total} 个 · ${summary.killedCount} 已终止） · ${
+                            expanded ? "点击收起" : "点击展开查看详情"
+                          }`
+                        : `✨ Subagent collaboration completed (${summary.total} · ${summary.killedCount} stopped) · ${
+                            expanded ? "Click to collapse" : "Click to view details"
+                          }`
+                      : isZh
+                        ? `✨ 子 Agent 协作已完成（共 ${summary.total} 个） · ${
+                            expanded ? "点击收起" : "点击展开查看详情"
+                          }`
+                        : `✨ Subagent collaboration completed (${summary.total}) · ${
+                            expanded ? "Click to collapse" : "Click to view details"
+                          }`}
             </Typography>
           </Stack>
 
@@ -259,6 +302,42 @@ export const SubagentActivityBar = memo(function SubagentActivityBar({
                   fontWeight: 600,
                   bgcolor: (t) => alpha(t.palette.success.main, 0.12),
                   color: "success.main",
+                  "& .MuiChip-label": { px: 0.7 },
+                }}
+              />
+            )}
+            {summary.failedCount > 0 && (
+              <Chip
+                size="small"
+                label={
+                  isZh
+                    ? `${summary.failedCount} 异常`
+                    : `${summary.failedCount} error`
+                }
+                sx={{
+                  height: 19,
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  bgcolor: (t) => alpha(t.palette.error.main, 0.12),
+                  color: "error.main",
+                  "& .MuiChip-label": { px: 0.7 },
+                }}
+              />
+            )}
+            {summary.killedCount > 0 && (
+              <Chip
+                size="small"
+                label={
+                  isZh
+                    ? `${summary.killedCount} 已终止`
+                    : `${summary.killedCount} stopped`
+                }
+                sx={{
+                  height: 19,
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  bgcolor: "action.hover",
+                  color: "text.secondary",
                   "& .MuiChip-label": { px: 0.7 },
                 }}
               />
@@ -324,7 +403,9 @@ export const SubagentActivityBar = memo(function SubagentActivityBar({
                         color={
                           active
                             ? cap.key === "abnormal"
-                              ? "error"
+                              ? summary.failedCount > 0
+                                ? "error"
+                                : "default"
                               : cap.key === "completed"
                                 ? "success"
                                 : "primary"

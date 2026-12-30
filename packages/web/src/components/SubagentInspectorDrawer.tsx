@@ -25,6 +25,8 @@ import ArrowDownwardRoundedIcon from "@mui/icons-material/ArrowDownwardRounded";
 import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
 import TerminalOutlinedIcon from "@mui/icons-material/TerminalOutlined";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import TimerOutlinedIcon from "@mui/icons-material/TimerOutlined";
 import type {
   HarnessModelConfig,
   SubagentStatus,
@@ -33,11 +35,16 @@ import type {
   WsClientMessage,
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
+import { localizeSystemNotice } from "../i18n.js";
 import { ChatTimeline, groupTimelineEvents } from "./ChatTimeline.js";
+import { buildSubagentReportMarkdown } from "../utils/exportSessionMarkdown.js";
+import { isEditableElement, isImeComposing } from "../utils/keyboardHelpers.js";
 import {
   filterSubagents,
   formatSubagentActivity,
+  formatSubagentDuration,
   formatSubagentStatus,
+  localizeSubagentActivityText,
   summarizeSubagents,
   type SubagentStatusFilter,
 } from "../utils/subagentHelpers.js";
@@ -124,11 +131,18 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pillsScrollRef = useRef<HTMLDivElement | null>(null);
   const pillElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const wsDeliveredForKeyRef = useRef<Map<string, number>>(new Map());
   const shouldAutoScrollRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const scrollRafRef = useRef(0);
   const isZhRef = useRef(isZh);
   isZhRef.current = isZh;
+
+  useEffect(() => {
+    if (!open) {
+      wsDeliveredForKeyRef.current.clear();
+    }
+  }, [open]);
 
   useEffect(() => {
     setSiblingStatusFilter("all");
@@ -144,6 +158,38 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
         : subagents,
     [showSiblingFilters, subagents, siblingStatusFilter, siblingSearchQuery, isZh],
   );
+
+  // Keyboard `[` and `]` (or `Alt+ArrowLeft` / `Alt+ArrowRight`) cycles visible sibling subagents
+  useEffect(() => {
+    if (!open || filteredSiblings.length <= 1) return;
+    function onDrawerKeyDown(e: KeyboardEvent) {
+      if (e.repeat || isImeComposing(e)) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {
+        return;
+      }
+      const noMods = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
+      const altOnly = e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey;
+      const isPrev = (noMods && e.key === "[") || (altOnly && e.key === "ArrowLeft");
+      const isNext = (noMods && e.key === "]") || (altOnly && e.key === "ArrowRight");
+      if (!isPrev && !isNext) return;
+
+      e.preventDefault();
+      const currIdx = filteredSiblings.findIndex((s) => s.id === subagentId);
+      const len = filteredSiblings.length;
+      const nextIdx =
+        currIdx === -1
+          ? 0
+          : isPrev
+            ? (currIdx - 1 + len) % len
+            : (currIdx + 1) % len;
+      const target = filteredSiblings[nextIdx];
+      if (target && target.id !== subagentId) {
+        onSelectSubagent(target.id);
+      }
+    }
+    window.addEventListener("keydown", onDrawerKeyDown);
+    return () => window.removeEventListener("keydown", onDrawerKeyDown);
+  }, [open, filteredSiblings, subagentId, onSelectSubagent]);
 
   // Smoothly auto-center the active sibling pill inside the horizontal switcher strip
   useEffect(() => {
@@ -232,8 +278,19 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
         })
         .then((data) => {
           if (controller.signal.aborted) return;
+          const syncKey = `${taskId}::${subagentId}`;
+          const incomingEvents = Array.isArray(data.events) ? data.events : EMPTY_EVENTS;
+          const wsDeliveredCount = wsDeliveredForKeyRef.current.get(syncKey);
+          // Prevent slower initial HTTP fetch (`refreshNonce === 0`) from overwriting fresher/longer WS events
+          if (
+            refreshNonce === 0 &&
+            wsDeliveredCount !== undefined &&
+            wsDeliveredCount >= incomingEvents.length
+          ) {
+            return;
+          }
           if (data.subagent) setDetailSubagent(data.subagent);
-          setEvents(Array.isArray(data.events) ? data.events : EMPTY_EVENTS);
+          setEvents(incomingEvents);
           setLastSyncedAt(new Date().toISOString());
           setLoadError(null);
         })
@@ -270,6 +327,10 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
 
     const unsubscribe = subscribeSubagentSync((payload) => {
       if (payload.taskId !== taskId || payload.subagentId !== subagentId) return;
+      wsDeliveredForKeyRef.current.set(
+        `${payload.taskId}::${payload.subagentId}`,
+        payload.events.length,
+      );
       setDetailSubagent(payload.subagent);
       setEvents(payload.events);
       setWatchingLive(payload.watching);
@@ -290,12 +351,41 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
     };
   }, [open, taskId, subagentId, wsConnected, sendWs, subscribeSubagentSync]);
 
-  // Synthesize initial delegated prompt bubble if backend events omitted user_message
+  // Synthesize initial delegated prompt bubble if backend events omitted user_message,
+  // and localize fallback system/activity events cleanly when `!isZh`.
   const displayEvents = useMemo<UnifiedEvent[]>(() => {
+    const localizedBase = isZh
+      ? events
+      : events.map((evt) => {
+          if (evt.type === "system_notice") {
+            const msg = localizeSubagentActivityText(
+              localizeSystemNotice(evt.message, false),
+              false,
+            );
+            return msg === evt.message ? evt : { ...evt, message: msg };
+          }
+          if (
+            evt.type === "assistant_message" &&
+            (evt.id.startsWith("evt_sub_reply_") || evt.id.startsWith("evt_sub_running_"))
+          ) {
+            const nextContent = evt.content
+              ? localizeSubagentActivityText(evt.content, false)
+              : evt.content;
+            const nextThinking = evt.thinking
+              ? localizeSubagentActivityText(evt.thinking, false)
+              : evt.thinking;
+            if (nextContent === evt.content && nextThinking === evt.thinking) {
+              return evt;
+            }
+            return { ...evt, content: nextContent, thinking: nextThinking };
+          }
+          return evt;
+        });
+
     const promptText = effectiveSubagent?.prompt?.trim();
-    if (!promptText) return events;
-    const alreadyHasUserMsg = events.some((e) => e.type === "user_message");
-    if (alreadyHasUserMsg) return events;
+    if (!promptText) return localizedBase;
+    const alreadyHasUserMsg = localizedBase.some((e) => e.type === "user_message");
+    if (alreadyHasUserMsg) return localizedBase;
 
     const syntheticPromptEvt: UnifiedEvent = {
       id: `sub_delegated_prompt_${effectiveSubagent!.id}`,
@@ -303,13 +393,13 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
       harnessId: effectiveSubagent!.harnessId,
       timestamp:
         effectiveSubagent!.startedAt ||
-        events[0]?.timestamp ||
+        localizedBase[0]?.timestamp ||
         effectiveSubagent!.updatedAt,
       type: "user_message",
       content: promptText,
     };
-    return [syntheticPromptEvt, ...events];
-  }, [events, effectiveSubagent, taskId]);
+    return [syntheticPromptEvt, ...localizedBase];
+  }, [events, effectiveSubagent, taskId, isZh]);
 
   const groupedTimeline = useMemo(
     () => groupTimelineEvents(displayEvents),
@@ -341,6 +431,7 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
         lastScrollTopRef.current = el.scrollTop;
       }
     });
+    return () => cancelAnimationFrame(scrollRafRef.current);
   }, [open, subagentId]);
 
   // Smooth rAF auto-scroll during live subagent streaming
@@ -390,6 +481,34 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
   const activityText = effectiveSubagent
     ? formatSubagentActivity(effectiveSubagent, isZh)
     : "";
+  const durationLabel = useMemo(
+    () =>
+      effectiveSubagent
+        ? formatSubagentDuration(effectiveSubagent.startedAt, effectiveSubagent.updatedAt)
+        : null,
+    [effectiveSubagent?.startedAt, effectiveSubagent?.updatedAt],
+  );
+
+  const handleCopyReport = useCallback(() => {
+    if (!effectiveSubagent) return;
+    const md = buildSubagentReportMarkdown({
+      subagent: effectiveSubagent,
+      parentTaskTitle,
+      items: groupedTimeline,
+      harnessModels,
+      getHarnessLabel,
+      isZh,
+    });
+    onCopy(md);
+  }, [
+    effectiveSubagent,
+    parentTaskTitle,
+    groupedTimeline,
+    harnessModels,
+    getHarnessLabel,
+    isZh,
+    onCopy,
+  ]);
 
   const syncedTimeLabel = useMemo(() => {
     if (!lastSyncedAt) return "";
@@ -477,6 +596,36 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
           </Stack>
 
           <Stack direction="row" spacing={0.5} alignItems="center" flexShrink={0}>
+            {effectiveSubagent && (
+              <Tooltip
+                title={
+                  isZh
+                    ? "复制当前子 Agent 完整 Markdown 执行报告"
+                    : "Copy full subagent execution report as Markdown"
+                }
+              >
+                <Button
+                  size="small"
+                  variant="outlined"
+                  startIcon={<ContentCopyRoundedIcon sx={{ fontSize: "13px !important" }} />}
+                  onClick={handleCopyReport}
+                  sx={{
+                    height: 26,
+                    px: 1,
+                    borderRadius: "999px",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    borderColor: "divider",
+                    color: "text.secondary",
+                    whiteSpace: "nowrap",
+                    "&:hover": { borderColor: "primary.main", color: "primary.main" },
+                  }}
+                >
+                  {isZh ? "复制报告 (.md)" : "Copy Report (.md)"}
+                </Button>
+              </Tooltip>
+            )}
+
             <Tooltip
               title={
                 isZh
@@ -550,7 +699,14 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
                       },
                       {
                         key: "abnormal" as const,
-                        label: isZh ? "异常" : "Failed",
+                        label:
+                          siblingSummary.failedCount === 0 && siblingSummary.killedCount > 0
+                            ? isZh
+                              ? "已终止"
+                              : "Stopped"
+                            : isZh
+                              ? "异常"
+                              : "Error",
                         count: siblingSummary.failedCount + siblingSummary.killedCount,
                       },
                     ]
@@ -609,13 +765,13 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
                     value={siblingSearchQuery}
                     onChange={(e) => setSiblingSearchQuery(e.target.value)}
                     onKeyDown={(e) => {
+                      if (isImeComposing(e)) return;
                       if (e.key === "Escape" && siblingSearchQuery) {
                         e.stopPropagation();
                         setSiblingSearchQuery("");
                       } else if (
                         e.key === "Enter" &&
-                        filteredSiblings.length > 0 &&
-                        !e.nativeEvent.isComposing
+                        filteredSiblings.length > 0
                       ) {
                         e.preventDefault();
                         onSelectSubagent(filteredSiblings[0].id);
@@ -793,6 +949,22 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
             </Stack>
 
             <Stack direction="row" spacing={0.65} alignItems="center" flexShrink={0}>
+              {durationLabel && (
+                <Tooltip title={isZh ? "子 Agent 执行耗时" : "Execution duration"}>
+                  <Chip
+                    size="small"
+                    icon={<TimerOutlinedIcon sx={{ fontSize: "13px !important" }} />}
+                    label={durationLabel}
+                    sx={{
+                      height: 22,
+                      fontSize: 11,
+                      fontFamily: '"JetBrains Mono", monospace',
+                      bgcolor: "action.hover",
+                    }}
+                  />
+                </Tooltip>
+              )}
+
               <Chip
                 size="small"
                 label={`Step ${effectiveSubagent.stepCount}`}
@@ -815,8 +987,8 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
                         height: 7,
                         ml: "8px !important",
                         borderRadius: "50%",
-                        bgcolor: "#1E8E3E",
-                        boxShadow: "0 0 0 3px rgba(30, 142, 62, 0.22)",
+                        bgcolor: "success.main",
+                        boxShadow: (t) => `0 0 0 3px ${alpha(t.palette.success.main, 0.24)}`,
                         "@keyframes handoSubLivePulse": {
                           "0%, 100%": { opacity: 1, transform: "scale(1)" },
                           "50%": { opacity: 0.4, transform: "scale(0.84)" },

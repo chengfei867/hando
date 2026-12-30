@@ -102,10 +102,11 @@ function getStatusBadgeMeta(
   }
 }
 
-function splitFilePath(filePath: string): { dir: string; base: string } {
-  const idx = filePath.lastIndexOf("/");
-  if (idx === -1) return { dir: "", base: filePath };
-  return { dir: filePath.slice(0, idx + 1), base: filePath.slice(idx + 1) };
+export function splitFilePath(filePath: string): { dir: string; base: string } {
+  const cleaned = filePath.replace(/\/+$/, "");
+  const idx = cleaned.lastIndexOf("/");
+  if (idx === -1) return { dir: "", base: cleaned || filePath };
+  return { dir: cleaned.slice(0, idx + 1), base: cleaned.slice(idx + 1) };
 }
 
 function DualLineHunkView({
@@ -237,13 +238,25 @@ function DualLineHunkView({
                               if (isDel) return dark ? "rgba(248, 81, 73, 0.22)" : "#FFE0DC";
                               return dark ? "rgba(255,255,255,0.03)" : "rgba(15,23,42,0.025)";
                             },
+                            "& .diff-sticky-gutter": {
+                              bgcolor: (t) => {
+                                const dark = t.palette.mode === "dark";
+                                if (isAdd) return dark ? "#1E422B" : "#BEF7CD";
+                                if (isDel) return dark ? "#4A2225" : "#FFC9C6";
+                                return dark ? "#1A1E28" : "#ECEFF5";
+                              },
+                            },
                           },
                         }}
                       >
-                        {/* Old Line Number */}
+                        {/* Old Line Number (Sticky left: 0) */}
                         <Box
                           component="span"
+                          className="diff-sticky-gutter"
                           sx={{
+                            position: "sticky",
+                            left: 0,
+                            zIndex: 1,
                             px: 0.75,
                             textAlign: "right",
                             userSelect: "none",
@@ -256,9 +269,9 @@ function DualLineHunkView({
                                 : "text.disabled",
                             bgcolor: (t) => {
                               const dark = t.palette.mode === "dark";
-                              if (isAdd) return dark ? "rgba(46, 160, 67, 0.23)" : "#CCFFD8";
-                              if (isDel) return dark ? "rgba(248, 81, 73, 0.23)" : "#FFD7D5";
-                              return dark ? "rgba(255,255,255,0.015)" : "rgba(15,23,42,0.018)";
+                              if (isAdd) return dark ? "#183523" : "#CCFFD8";
+                              if (isDel) return dark ? "#3B1C1E" : "#FFD7D5";
+                              return dark ? "#151820" : "#F3F5F9";
                             },
                             borderRight: "1px solid",
                             borderColor: "divider",
@@ -267,10 +280,14 @@ function DualLineHunkView({
                           {line.oldLine ?? ""}
                         </Box>
 
-                        {/* New Line Number */}
+                        {/* New Line Number (Sticky left: 44px) */}
                         <Box
                           component="span"
+                          className="diff-sticky-gutter"
                           sx={{
+                            position: "sticky",
+                            left: 44,
+                            zIndex: 1,
                             px: 0.75,
                             textAlign: "right",
                             userSelect: "none",
@@ -283,9 +300,9 @@ function DualLineHunkView({
                                 : "text.disabled",
                             bgcolor: (t) => {
                               const dark = t.palette.mode === "dark";
-                              if (isAdd) return dark ? "rgba(46, 160, 67, 0.23)" : "#CCFFD8";
-                              if (isDel) return dark ? "rgba(248, 81, 73, 0.23)" : "#FFD7D5";
-                              return dark ? "rgba(255,255,255,0.015)" : "rgba(15,23,42,0.018)";
+                              if (isAdd) return dark ? "#183523" : "#CCFFD8";
+                              if (isDel) return dark ? "#3B1C1E" : "#FFD7D5";
+                              return dark ? "#151820" : "#F3F5F9";
                             },
                             borderRight: "1px solid",
                             borderColor: "divider",
@@ -365,7 +382,16 @@ export function DiffStagePane({
   const [refreshNonce, setRefreshNonce] = useState(0);
 
   const diffCacheRef = useRef<Map<string, GitFileDiffResponse>>(new Map());
+  const copyTimerRef = useRef<number | null>(null);
   const effectiveWorkspacePath = worktreePath || git?.repoPath || "";
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   // Normalize file details with seamless fallback to git.changedFiles
   const normalizedFiles = useMemo<GitChangedFile[]>(() => {
@@ -380,13 +406,17 @@ export function DiffStagePane({
     }));
   }, [git]);
 
-  // Clear per-file diff cache whenever workspace path or git snapshot signature changes
-  const snapshotSig = `${effectiveWorkspacePath}::${git?.headCommit ?? ""}::${git?.diffStat ?? ""}::${normalizedFiles.map((f) => `${f.status}:${f.staged ? 1 : 0}:${f.path}`).join("|")}`;
-  const prevSnapshotSigRef = useRef(snapshotSig);
-  if (prevSnapshotSigRef.current !== snapshotSig) {
-    prevSnapshotSigRef.current = snapshotSig;
+  // Invalidate per-file diff cache whenever `git` object reference OR workspace path updates
+  const prevGitRef = useRef<GitSnapshotData | null>(git);
+  const prevWorkspaceRef = useRef<string>(effectiveWorkspacePath);
+  const gitVersionRef = useRef(0);
+  if (prevGitRef.current !== git || prevWorkspaceRef.current !== effectiveWorkspacePath) {
+    prevGitRef.current = git;
+    prevWorkspaceRef.current = effectiveWorkspacePath;
+    gitVersionRef.current += 1;
     diffCacheRef.current.clear();
   }
+  const gitSnapshotVersion = gitVersionRef.current;
 
   // Fall back to All view if the selected file is no longer in the changed list
   useEffect(() => {
@@ -474,7 +504,7 @@ export function DiffStagePane({
     return () => {
       controller.abort();
     };
-  }, [selectedFile, effectiveWorkspacePath, snapshotSig, refreshNonce, isZh]);
+  }, [selectedFile, effectiveWorkspacePath, gitSnapshotVersion, refreshNonce, isZh]);
 
   const handleManualRefresh = useCallback(() => {
     diffCacheRef.current.clear();
@@ -559,7 +589,13 @@ export function DiffStagePane({
       }
     }
     setCopiedSingleDiff(true);
-    window.setTimeout(() => setCopiedSingleDiff(false), 1600);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedSingleDiff(false);
+    }, 1600);
   }, [activeFileDiff?.diff, onCopy]);
 
   return (

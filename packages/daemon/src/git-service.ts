@@ -12,6 +12,8 @@ import { parseGitPorcelainStatus } from "./handoff-builder.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_DIFF_BYTES = 128 * 1024;
+const HUGE_UNTRACKED_THRESHOLD_BYTES = 256 * 1024;
+const EXACT_LINE_COUNT_LIMIT_BYTES = 2 * 1024 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
 
 export class GitServiceError extends Error {
@@ -245,6 +247,194 @@ function truncateUtf8Diff(rawDiff: string, maxBytes = MAX_DIFF_BYTES): {
   };
 }
 
+function trimIncompleteUtf8Tail(buf: Buffer, validBytes: number): number {
+  if (validBytes <= 0) return 0;
+  let start = validBytes - 1;
+  while (start >= 0 && validBytes - start <= 4 && (buf[start] & 0b1100_0000) === 0b1000_0000) {
+    start--;
+  }
+  if (start < 0 || validBytes - start > 4) {
+    return validBytes;
+  }
+  const lead = buf[start];
+  const expectedLen =
+    lead < 0x80
+      ? 1
+      : (lead & 0b1110_0000) === 0b1100_0000
+        ? 2
+        : (lead & 0b1111_0000) === 0b1110_0000
+          ? 3
+          : (lead & 0b1111_1000) === 0b1111_0000
+            ? 4
+            : 1;
+  return validBytes - start < expectedLen ? start : validBytes;
+}
+
+function countLinesInBuffer(buf: Buffer, length: number): number {
+  let count = 0;
+  let pos = 0;
+  while (pos < length) {
+    const idx = buf.indexOf(0x0a, pos);
+    if (idx === -1 || idx >= length) break;
+    count++;
+    pos = idx + 1;
+  }
+  return count;
+}
+
+function synthesizeHugeAdditionDiff(options: {
+  resolvedFile: string;
+  fileSize: number;
+  gitRelPath: string;
+  status: GitFileStatusCode;
+  oldPath?: string;
+}): GitFileDiffResponse {
+  const { resolvedFile, fileSize, gitRelPath, status, oldPath } = options;
+  let fd: number | undefined;
+  try {
+    fd = openSync(resolvedFile, "r");
+    const toRead = Math.min(fileSize, MAX_DIFF_BYTES);
+    const headBuf = Buffer.allocUnsafe(toRead);
+    const bytesRead = readSync(fd, headBuf, 0, toRead, 0);
+
+    let additions = countLinesInBuffer(headBuf, bytesRead);
+    let lastByte = bytesRead > 0 ? headBuf[bytesRead - 1] : 0x0a;
+
+    // For moderately large files (<= 2MB), count remaining newline bytes in 64KB chunks without
+    // allocating strings; for multi-megabyte files (> 2MB), stop immediately after the 128KB prefix read.
+    if (fileSize > bytesRead && fileSize <= EXACT_LINE_COUNT_LIMIT_BYTES) {
+      const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+      let offset = bytesRead;
+      while (offset < fileSize) {
+        const want = Math.min(chunkBuf.length, fileSize - offset);
+        const got = readSync(fd, chunkBuf, 0, want, offset);
+        if (got <= 0) break;
+        additions += countLinesInBuffer(chunkBuf, got);
+        lastByte = chunkBuf[got - 1];
+        offset += got;
+      }
+      if (fileSize > 0 && lastByte !== 0x0a) {
+        additions += 1;
+      }
+    } else if (bytesRead > 0 && lastByte !== 0x0a) {
+      additions += 1;
+    }
+
+    const utf8SafeLen = trimIncompleteUtf8Tail(headBuf, bytesRead);
+    let prefixText = headBuf.subarray(0, utf8SafeLen).toString("utf-8");
+    if (bytesRead < fileSize) {
+      const lastNl = prefixText.lastIndexOf("\n");
+      if (lastNl > 0) {
+        prefixText = prefixText.slice(0, lastNl);
+      }
+    } else if (prefixText.endsWith("\n")) {
+      prefixText = prefixText.slice(0, -1);
+    }
+
+    const rawLines = prefixText.length > 0 ? prefixText.split(/\r?\n/) : [];
+    const totalAdditions = Math.max(additions, rawLines.length);
+    const headerLines = [
+      `diff --git a/${gitRelPath} b/${gitRelPath}`,
+      "new file mode 100644",
+      "--- /dev/null",
+      `+++ b/${gitRelPath}`,
+      `@@ -0,0 +1,${totalAdditions} @@`,
+    ];
+    const synthesized = `${headerLines.join("\n")}\n${rawLines.map((l) => `+${l}`).join("\n")}\n`;
+    const { diff } = truncateUtf8Diff(synthesized, MAX_DIFF_BYTES);
+
+    return {
+      path: gitRelPath,
+      ...(oldPath ? { oldPath } : {}),
+      status,
+      isBinary: false,
+      truncated: true,
+      additions: totalAdditions,
+      deletions: 0,
+      diff,
+    };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+async function buildWorkingTreeAdditionDiff(options: {
+  resolvedCwd: string;
+  resolvedFile: string;
+  gitRelPath: string;
+  status: GitFileStatusCode;
+  oldPath?: string;
+  contextLines: number;
+}): Promise<GitFileDiffResponse> {
+  const { resolvedCwd, resolvedFile, gitRelPath, status, oldPath, contextLines } = options;
+  const isBinary = probeFileIsBinary(resolvedFile);
+  if (isBinary) {
+    return {
+      path: gitRelPath,
+      ...(oldPath ? { oldPath } : {}),
+      status,
+      isBinary: true,
+      truncated: false,
+      additions: 0,
+      deletions: 0,
+      diff: "",
+    };
+  }
+
+  let st;
+  try {
+    st = statSync(resolvedFile);
+  } catch {
+    throw new GitServiceError(404, `File not found: ${gitRelPath}`);
+  }
+
+  if (st.size > HUGE_UNTRACKED_THRESHOLD_BYTES) {
+    return synthesizeHugeAdditionDiff({
+      resolvedFile,
+      fileSize: st.size,
+      gitRelPath,
+      status,
+      oldPath,
+    });
+  }
+
+  const noIndexRes = await runGitCommand(
+    resolvedCwd,
+    [
+      "-c",
+      "core.quotepath=false",
+      "diff",
+      "--no-color",
+      "--no-index",
+      `-U${contextLines}`,
+      "--",
+      "/dev/null",
+      gitRelPath,
+    ],
+    { allowExitCode1: true },
+  );
+
+  const rawDiff = noIndexRes.stdout;
+  const { additions, deletions } = countDiffStats(rawDiff);
+  const { diff, truncated } = truncateUtf8Diff(rawDiff);
+  return {
+    path: gitRelPath,
+    ...(oldPath ? { oldPath } : {}),
+    status,
+    isBinary: false,
+    truncated,
+    additions,
+    deletions,
+    diff,
+  };
+}
+
 async function detectFileStatusInRepo(
   resolvedCwd: string,
   resolvedFile: string,
@@ -303,14 +493,79 @@ export async function inspectGitFileDiff(options: {
     ? Math.max(0, Math.min(50, Math.floor(rawContext)))
     : 3;
 
+  let isDirectoryOnDisk = false;
   if (existsSync(resolvedFile)) {
     try {
-      if (statSync(resolvedFile).isDirectory()) {
-        throw new GitServiceError(400, "file path must point to a file, not a directory");
-      }
-    } catch (err) {
-      if (err instanceof GitServiceError) throw err;
+      isDirectoryOnDisk = statSync(resolvedFile).isDirectory();
+    } catch {
+      isDirectoryOnDisk = false;
     }
+  }
+
+  // Handle tracked git submodules / gitlinks or tracked directory entries gracefully without HTTP 400
+  if (isDirectoryOnDisk) {
+    const trackedDirCheck = await runGitCommand(resolvedCwd, [
+      "ls-files",
+      "--error-unmatch",
+      "--",
+      gitRelPath,
+    ]);
+    if (!trackedDirCheck.ok) {
+      throw new GitServiceError(400, "file path must point to a file, not a directory");
+    }
+
+    const [statusRes, headCheck] = await Promise.all([
+      runGitCommand(resolvedCwd, [
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain=v1",
+        "--",
+        gitRelPath,
+      ]),
+      runGitCommand(resolvedCwd, ["rev-parse", "--verify", "HEAD"]),
+    ]);
+    const { changedFileDetails } = parseGitPorcelainStatus(
+      statusRes.stdout.replace(/[\r\n]+$/, ""),
+    );
+    const dirEntry = changedFileDetails.find(
+      (item) => item.path === gitRelPath || item.path.replace(/\/+$/, "") === gitRelPath,
+    );
+    const dirStatus: GitFileStatusCode = dirEntry?.status ?? "M";
+    const diffArgs = headCheck.ok
+      ? [
+          "-c",
+          "core.quotepath=false",
+          "diff",
+          "--no-color",
+          `-U${contextLines}`,
+          "HEAD",
+          "--",
+          gitRelPath,
+        ]
+      : [
+          "-c",
+          "core.quotepath=false",
+          "diff",
+          "--no-color",
+          "--cached",
+          `-U${contextLines}`,
+          "--",
+          gitRelPath,
+        ];
+    const diffRes = await runGitCommand(resolvedCwd, diffArgs);
+    const rawDiff = diffRes.stdout;
+    const { additions, deletions } = countDiffStats(rawDiff);
+    const { diff, truncated } = truncateUtf8Diff(rawDiff);
+    return {
+      path: gitRelPath,
+      status: dirStatus,
+      isBinary: false,
+      truncated,
+      additions,
+      deletions,
+      diff,
+    };
   }
 
   const { status, oldPath } = await detectFileStatusInRepo(
@@ -324,47 +579,13 @@ export async function inspectGitFileDiff(options: {
     if (!existsSync(resolvedFile)) {
       throw new GitServiceError(404, `Untracked file not found: ${gitRelPath}`);
     }
-    const isBinary = probeFileIsBinary(resolvedFile);
-    if (isBinary) {
-      return {
-        path: gitRelPath,
-        status: "?",
-        isBinary: true,
-        truncated: false,
-        additions: 0,
-        deletions: 0,
-        diff: "",
-      };
-    }
-
-    const noIndexRes = await runGitCommand(
+    return buildWorkingTreeAdditionDiff({
       resolvedCwd,
-      [
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "--no-color",
-        "--no-index",
-        `-U${contextLines}`,
-        "--",
-        "/dev/null",
-        gitRelPath,
-      ],
-      { allowExitCode1: true },
-    );
-
-    const rawDiff = noIndexRes.stdout;
-    const { additions, deletions } = countDiffStats(rawDiff);
-    const { diff, truncated } = truncateUtf8Diff(rawDiff);
-    return {
-      path: gitRelPath,
+      resolvedFile,
+      gitRelPath,
       status: "?",
-      isBinary: false,
-      truncated,
-      additions,
-      deletions,
-      diff,
-    };
+      contextLines,
+    });
   }
 
   // Tracked file (M / A / D / R)
@@ -400,31 +621,29 @@ export async function inspectGitFileDiff(options: {
     const res = await runGitCommand(resolvedCwd, diffArgs);
     rawDiff = res.stdout;
   } else {
-    const [cachedRes, worktreeRes] = await Promise.all([
-      runGitCommand(resolvedCwd, [
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "--no-color",
-        "--cached",
-        `-U${contextLines}`,
-        "--",
+    // Unborn-HEAD initial repository: diff /dev/null directly against the working-tree file when
+    // present so files with both staged and unstaged edits never emit duplicate hunks!
+    if (existsSync(resolvedFile)) {
+      return buildWorkingTreeAdditionDiff({
+        resolvedCwd,
+        resolvedFile,
         gitRelPath,
-      ]),
-      runGitCommand(resolvedCwd, [
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "--no-color",
-        `-U${contextLines}`,
-        "--",
-        gitRelPath,
-      ]),
+        status,
+        oldPath: validOldPath,
+        contextLines,
+      });
+    }
+    const cachedRes = await runGitCommand(resolvedCwd, [
+      "-c",
+      "core.quotepath=false",
+      "diff",
+      "--no-color",
+      "--cached",
+      `-U${contextLines}`,
+      "--",
+      gitRelPath,
     ]);
-    rawDiff = [cachedRes.stdout.trimEnd(), worktreeRes.stdout.trimEnd()]
-      .filter(Boolean)
-      .join("\n");
-    if (rawDiff) rawDiff += "\n";
+    rawDiff = cachedRes.stdout;
   }
 
   const isBinary =
@@ -460,3 +679,5 @@ export async function inspectGitFileDiff(options: {
     diff,
   };
 }
+
+export const getWorkspaceFileDiff = inspectGitFileDiff;

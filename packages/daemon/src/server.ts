@@ -241,6 +241,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
   const store = new StateStore(workspaceRoot, options.dataDir);
   const mcpConfigPath = store.writeBrowserMcpConfig(`http://${host}:${port}`);
 
+  let isShuttingDown = false;
   let cachedHarnesses: HarnessDetectionResult[] | undefined;
   let cachedQuotas: Record<string, HarnessQuotaSnapshot> = {};
   let lastQuotaFetchAt = 0;
@@ -299,7 +300,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
 
     if (opts?.harnessId) {
       const snap = await registry.fetchQuota(opts.harnessId);
-      if (snap) {
+      if (!isShuttingDown && snap) {
         cachedQuotas = { ...cachedQuotas, [opts.harnessId]: snap };
         broadcast({ type: "quotas_updated", quotas: cachedQuotas });
       }
@@ -315,14 +316,16 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
       return cachedQuotas;
     }
 
-    if (installedIds.length === 0) {
+    if (installedIds.length === 0 || isShuttingDown) {
       return cachedQuotas;
     }
 
     const fresh = await registry.fetchAllQuotas(installedIds);
-    cachedQuotas = { ...cachedQuotas, ...fresh };
-    lastQuotaFetchAt = Date.now();
-    broadcast({ type: "quotas_updated", quotas: cachedQuotas });
+    if (!isShuttingDown) {
+      cachedQuotas = { ...cachedQuotas, ...fresh };
+      lastQuotaFetchAt = Date.now();
+      broadcast({ type: "quotas_updated", quotas: cachedQuotas });
+    }
     return cachedQuotas;
   };
 
@@ -357,24 +360,33 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         }),
       onQueueUpdated: (taskId, queue) => broadcast({ type: "task_queue_updated", taskId, queue }),
       onRunFinished: (taskId) => {
+        if (isShuttingDown) return;
         const finishedTask = store.getTask(taskId);
         // Reconcile disk transcript & subagents once a Hando-driven run completes
         if (finishedTask) {
-          setTimeout(() => {
-            if (!runner.isRunning(taskId) && finishedTask.importedFrom?.sourcePath && sessionWatcher.isWatching(taskId)) {
+          const reconcileTimer = setTimeout(() => {
+            if (isShuttingDown) return;
+            if (
+              !runner.isRunning(taskId) &&
+              finishedTask.importedFrom?.sourcePath &&
+              sessionWatcher.isWatching(taskId)
+            ) {
               sessionWatcher.syncOnce(taskId);
             } else {
               sessionWatcher.refreshTaskSubagents(taskId);
             }
           }, 350);
+          reconcileTimer.unref?.();
         }
         // Refresh remaining quota / usage for the harness that just ran
         if (finishedTask?.activeHarnessId) {
-          setTimeout(() => {
+          const quotaTimer = setTimeout(() => {
+            if (isShuttingDown) return;
             void fetchQuotas({ force: true, harnessId: finishedTask.activeHarnessId }).catch(
               () => undefined,
             );
           }, 600);
+          quotaTimer.unref?.();
         }
       },
     },
@@ -608,11 +620,14 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           repoPath?: string;
           activeHarnessId?: HarnessId;
           useWorktree?: boolean;
+          locale?: HandoffLocale;
         }>(req, maxJsonBodyBytes);
 
+        const isEn = body.locale === "en";
         const timestamp = new Date().toISOString();
         const taskId = `task_${randomUUID().slice(0, 8)}`;
-        const title = body.title?.trim() || "未命名 Agent 任务";
+        const title =
+          body.title?.trim() || (isEn ? "Untitled Agent Task" : "未命名 Agent 任务");
         const repoPath = body.repoPath?.trim() || workspaceRoot;
         const activeHarnessId = body.activeHarnessId ?? "claude-code";
 
@@ -657,7 +672,9 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
                 timestamp,
                 type: "system_notice",
                 level: "info",
-                message: `已创建独立 Git Worktree 隔离工作区（分支 ${branch}）`,
+                message: isEn
+                  ? `Created isolated Git Worktree workspace: ${worktreePath} (branch ${branch})`
+                  : `已创建独立 Git Worktree 隔离工作区（分支 ${branch}）`,
               },
             ]
           : [];
@@ -1750,22 +1767,67 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         store.addForkGroup(group);
 
         if (body.autoRun !== false) {
-          void runner.runPrompt({
-            task: leftTask,
-            harnessId: harnessA,
-            prompt: effectivePromptA,
-            mcpConfigPath,
-            isHandoffPayload: Boolean(sourceTask),
-            handoffPacketId: packetIdA,
-          });
-          void runner.runPrompt({
-            task: rightTask,
-            harnessId: harnessB,
-            prompt: effectivePromptB,
-            mcpConfigPath,
-            isHandoffPayload: Boolean(sourceTask),
-            handoffPacketId: packetIdB,
-          });
+          const handleForkRunRejection = (
+            branchTask: TaskWorkspace,
+            branchHarnessId: HarnessId,
+            err: unknown,
+          ) => {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            console.error(
+              `[hando-daemon] fork-compare runPrompt failed for ${branchTask.id}:`,
+              errMsg,
+            );
+            if (isShuttingDown) return;
+            const errTs = new Date().toISOString();
+            branchTask.status = "failed";
+            branchTask.updatedAt = errTs;
+            const errNotice: UnifiedEvent = {
+              id: `evt_${randomUUID().slice(0, 8)}`,
+              taskId: branchTask.id,
+              harnessId: branchHarnessId,
+              timestamp: errTs,
+              type: "system_notice",
+              level: "error",
+              message: isZh
+                ? `分叉对比启动失败：${errMsg}`
+                : `Fork compare launch failed: ${errMsg}`,
+            };
+            store.appendEvent(branchTask.id, errNotice);
+            store.markDirty();
+            broadcast({ type: "task_event", taskId: branchTask.id, event: errNotice });
+            broadcast({ type: "task_updated", task: branchTask });
+          };
+
+          void runner
+            .runPrompt({
+              task: leftTask,
+              harnessId: harnessA,
+              prompt: effectivePromptA,
+              mcpConfigPath,
+              isHandoffPayload: Boolean(sourceTask),
+              handoffPacketId: packetIdA,
+            })
+            .then((result) => {
+              if (!result.started && result.error && !result.error.endsWith("未安装")) {
+                handleForkRunRejection(leftTask, harnessA, new Error(result.error));
+              }
+            })
+            .catch((err) => handleForkRunRejection(leftTask, harnessA, err));
+          void runner
+            .runPrompt({
+              task: rightTask,
+              harnessId: harnessB,
+              prompt: effectivePromptB,
+              mcpConfigPath,
+              isHandoffPayload: Boolean(sourceTask),
+              handoffPacketId: packetIdB,
+            })
+            .then((result) => {
+              if (!result.started && result.error && !result.error.endsWith("未安装")) {
+                handleForkRunRejection(rightTask, harnessB, new Error(result.error));
+              }
+            })
+            .catch((err) => handleForkRunRejection(rightTask, harnessB, err));
         }
 
         sendJson(res, 201, { group, leftTask, rightTask });
@@ -1811,6 +1873,11 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           runner.stop(loserTaskId);
           runner.clearQueue(loserTaskId);
           const loserTask = store.getTask(loserTaskId);
+          if (loserTask) {
+            sessionWatcher.stopTask(loserTask.id);
+          } else {
+            sessionWatcher.stopTask(loserTaskId);
+          }
           if (loserTask?.worktreePath) {
             const loserWtPath = loserTask.worktreePath;
             const loserBranch = loserTask.branch;
@@ -1818,6 +1885,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
               () => undefined,
             );
             loserTask.worktreePath = undefined;
+            loserTask.branch = (await inspectGitWorkspace(loserTask.repoPath)).branch;
             loserTask.updatedAt = new Date().toISOString();
             store.markDirty();
             broadcast({ type: "task_updated", task: loserTask });
@@ -2168,7 +2236,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
       }
 
       if (msg.type === "session_unwatch") {
-        sessionWatcher.unwatchClient(ws);
+        sessionWatcher.unwatchClient(ws, msg.taskId);
         return;
       }
 
@@ -2198,6 +2266,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
   });
 
   const shutdown = async () => {
+    isShuttingDown = true;
     for (const ac of activeSummarizations.values()) {
       ac.abort();
     }

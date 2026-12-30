@@ -181,19 +181,112 @@ export function formatSubagentStatus(status: SubagentStatus, isZh: boolean): str
   }
 }
 
+const SUBAGENT_ACTIVITY_EXACT_EN: Record<string, string> = {
+  "正在思考…": "Thinking…",
+  "正在思考...": "Thinking…",
+  "正在思考下一步…": "Thinking…",
+  "正在思考下一步...": "Thinking…",
+  "思考中…": "Thinking…",
+  已完成: "Completed",
+  已完成任务: "Task completed",
+  已完成并向主会话回传结果: "Completed and reported results to main session",
+  "子 Agent 执行遇到异常错误": "Subagent encountered an execution error",
+  "子 Agent 超时未完成": "Subagent timed out before completion",
+  已被主控会话终止: "Terminated by parent session",
+  "正在启动子 Agent…": "Starting subagent…",
+  "正在启动子 Agent...": "Starting subagent…",
+  已完成子任务: "Subtask completed",
+  "子 Agent 执行中断": "Subagent execution interrupted",
+  "已派发子 Agent 任务…": "Dispatched subagent task…",
+  "已派发子 Agent 任务...": "Dispatched subagent task…",
+  已完成派发: "Task dispatched",
+  子任务执行失败: "Subtask execution failed",
+  "正在执行子任务…": "Running subtask…",
+  "正在执行子任务...": "Running subtask…",
+  "正在思考与执行工具…": "Thinking & running tools…",
+  已完成子任务并汇报结论: "Subtask completed",
+  子任务执行异常中断: "Subtask failed",
+  子任务已停止: "Subtask stopped",
+  执行失败: "Failed",
+  已终止: "Stopped",
+};
+
+const SUBAGENT_ACTIVITY_PREFIX_EN: Array<[RegExp, (rest: string) => string]> = [
+  [
+    /^已派发子\s*Agent\s*任务(?:[：:\s—-]+(.*))?$/i,
+    (rest) => {
+      const clean = rest.replace(/^[.…\s]+/, "").trim();
+      return clean ? `Dispatched subagent task: ${clean}` : "Dispatched subagent task…";
+    },
+  ],
+  [
+    /^正在启动子\s*Agent(?:[：:\s—-]+(.*))?$/i,
+    (rest) => {
+      const clean = rest.replace(/^[.…\s]+/, "").trim();
+      return clean ? `Starting subagent: ${clean}` : "Starting subagent…";
+    },
+  ],
+  [
+    /^正在执行子任务(?:[：:\s—-]+(.*))?$/i,
+    (rest) => {
+      const clean = rest.replace(/^[.…\s]+/, "").trim();
+      return clean ? `Running subtask: ${clean}` : "Running subtask…";
+    },
+  ],
+  [
+    /^调用工具(?:[：:\s—-]+(.*))?$/,
+    (rest) => (rest.trim() ? `Calling tool: ${rest.trim()}` : "Calling tool…"),
+  ],
+  [
+    /^执行命令(?:[：:\s—-]+(.*))?$/,
+    (rest) => (rest.trim() ? `Running command: ${rest.trim()}` : "Running command…"),
+  ],
+  [
+    /^读取文件(?:[：:\s—-]+(.*))?$/,
+    (rest) => (rest.trim() ? `Reading file: ${rest.trim()}` : "Reading file…"),
+  ],
+  [
+    /^编辑文件(?:[：:\s—-]+(.*))?$/,
+    (rest) => (rest.trim() ? `Editing file: ${rest.trim()}` : "Editing file…"),
+  ],
+  [
+    /^写入文件(?:[：:\s—-]+(.*))?$/,
+    (rest) => (rest.trim() ? `Writing file: ${rest.trim()}` : "Writing file…"),
+  ],
+  [
+    /^搜索(?:代码|文件)?(?:[：:\s—-]+(.*))?$/,
+    (rest) => (rest.trim() ? `Searching: ${rest.trim()}` : "Searching…"),
+  ],
+];
+
+export function localizeSubagentActivityText(rawText: string, isZh: boolean): string {
+  const raw = rawText.trim();
+  if (!raw) return rawText;
+
+  if (!isZh) {
+    const exact = SUBAGENT_ACTIVITY_EXACT_EN[raw];
+    if (exact) return exact;
+
+    for (const [pattern, formatter] of SUBAGENT_ACTIVITY_PREFIX_EN) {
+      const m = raw.match(pattern);
+      if (m) {
+        return formatter(m[1] ?? "");
+      }
+    }
+    return raw;
+  }
+
+  if (raw === "Thinking…" || raw === "Thinking...") return "正在思考下一步…";
+  if (raw === "Completed" || raw === "Task completed") return "已完成";
+  if (raw === "Failed") return "执行失败";
+  if (raw === "Stopped") return "已终止";
+  return raw;
+}
+
 export function formatSubagentActivity(subagent: SubagentSummary, isZh: boolean): string {
   const raw = subagent.currentActivity?.trim();
   if (raw) {
-    if (!isZh) {
-      if (raw === "正在思考…" || raw === "正在思考下一步…") return "Thinking…";
-      if (raw === "已完成") return "Completed";
-      if (raw === "执行失败") return "Failed";
-      if (raw === "已终止") return "Stopped";
-    } else {
-      if (raw === "Thinking…" || raw === "Thinking...") return "正在思考下一步…";
-      if (raw === "Completed") return "已完成";
-    }
-    return raw;
+    return localizeSubagentActivityText(raw, isZh);
   }
 
   switch (subagent.status) {
@@ -208,4 +301,30 @@ export function formatSubagentActivity(subagent: SubagentSummary, isZh: boolean)
     default:
       return "";
   }
+}
+
+/**
+ * Formats subagent execution duration from `startedAt` to `updatedAt` (e.g. `<1s`, `14s`, `2m 18s`).
+ */
+export function formatSubagentDuration(
+  startedAt?: string,
+  updatedAt?: string,
+): string | null {
+  if (!startedAt || !updatedAt) return null;
+  const startMs = Date.parse(startedAt);
+  const endMs = Date.parse(updatedAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+    return null;
+  }
+  const diffSec = Math.round((endMs - startMs) / 1000);
+  if (diffSec <= 0) return "<1s";
+  if (diffSec < 60) return `${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins < 60) {
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
 }

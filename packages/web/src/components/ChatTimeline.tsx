@@ -31,6 +31,7 @@ import ChecklistRoundedIcon from "@mui/icons-material/ChecklistRounded";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import TerminalOutlinedIcon from "@mui/icons-material/TerminalOutlined";
 import GppMaybeOutlinedIcon from "@mui/icons-material/GppMaybeOutlined";
+import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import type {
   ChatAttachment,
   HarnessModelConfig,
@@ -38,7 +39,12 @@ import type {
   UnifiedEvent,
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
+import { localizeSystemNotice } from "../i18n.js";
 import { ChatMarkdown } from "./ChatMarkdown.js";
+import {
+  doesPlanStepsMatchQuery,
+  doesTurnTraceMatchQuery,
+} from "../utils/exportSessionMarkdown.js";
 import {
   groupTimelineEvents,
   type AssistantTurnGroup,
@@ -70,14 +76,22 @@ function formatExactTimestamp(iso?: string): string {
 
 const CompactToolRow = memo(function CompactToolRow({
   step,
+  autoExpand = false,
 }: {
   step: Extract<TraceEntry, { kind: "tool" }>;
+  autoExpand?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(autoExpand);
   const hasDetail = Boolean(step.inputSummary || step.outputSummary);
   const firstLineSummary = (step.inputSummary ?? step.outputSummary ?? "")
     .replace(/\s+/g, " ")
     .trim();
+
+  useEffect(() => {
+    if (autoExpand && hasDetail) {
+      setExpanded(true);
+    }
+  }, [autoExpand, hasDetail]);
 
   return (
     <Box>
@@ -196,22 +210,28 @@ const CompactToolRow = memo(function CompactToolRow({
 const PlanStepsCard = memo(function PlanStepsCard({
   steps,
   isActivelyWorking,
+  forceExpand = false,
   isZh,
 }: {
   steps: PlanStepItem[];
   isActivelyWorking: boolean;
+  forceExpand?: boolean;
   isZh: boolean;
 }) {
   const doneCount = steps.filter((s) => s.status === "done" || s.status === "skipped").length;
   const inProgressStep = steps.find((s) => s.status === "in_progress");
   const allDone = steps.length > 0 && doneCount === steps.length;
   const userToggledRef = useRef(false);
-  const [open, setOpen] = useState(!allDone && isActivelyWorking);
+  const [open, setOpen] = useState((!allDone && isActivelyWorking) || forceExpand);
 
   useEffect(() => {
+    if (forceExpand) {
+      setOpen(true);
+      return;
+    }
     if (userToggledRef.current) return;
     setOpen(!allDone && isActivelyWorking);
-  }, [allDone, isActivelyWorking]);
+  }, [allDone, isActivelyWorking, forceExpand]);
 
   return (
     <Paper
@@ -367,6 +387,9 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   isLatestTurn,
   isTaskRunning,
   fallbackModel,
+  searchHitInTrace = false,
+  searchHitInPlan = false,
+  traceMatchQuery = "",
   getHarnessLabel,
   onCopy,
   isZh,
@@ -375,6 +398,9 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   isLatestTurn: boolean;
   isTaskRunning: boolean;
   fallbackModel?: string;
+  searchHitInTrace?: boolean;
+  searchHitInPlan?: boolean;
+  traceMatchQuery?: string;
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
   isZh: boolean;
@@ -393,16 +419,22 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   const isActivelyWorking = isLatestTurn && (isTaskRunning || turn.streaming);
 
   const userToggledTraceRef = useRef(false);
-  const [traceOpen, setTraceOpen] = useState(isActivelyWorking && !hasFinalReply);
+  const [traceOpen, setTraceOpen] = useState(
+    (isActivelyWorking && !hasFinalReply) || searchHitInTrace,
+  );
 
   useEffect(() => {
+    if (searchHitInTrace) {
+      setTraceOpen(true);
+      return;
+    }
     if (userToggledTraceRef.current) return;
     if (isActivelyWorking && !hasFinalReply) {
       setTraceOpen(true);
     } else if (!isActivelyWorking) {
       setTraceOpen(false);
     }
-  }, [isActivelyWorking, hasFinalReply]);
+  }, [isActivelyWorking, hasFinalReply, searchHitInTrace]);
 
   const latestTool = toolEntries[toolEntries.length - 1];
   const latestThinking = thinkingEntries[thinkingEntries.length - 1];
@@ -545,6 +577,21 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
               <Typography variant="caption" fontWeight={500} noWrap sx={{ fontSize: 12.5 }}>
                 {traceLabel}
               </Typography>
+              {searchHitInTrace && (
+                <Chip
+                  size="small"
+                  color="primary"
+                  variant="outlined"
+                  icon={<SearchRoundedIcon sx={{ fontSize: "12px !important" }} />}
+                  label={isZh ? "命中工具/思考轨迹" : "Matched in trace"}
+                  sx={{
+                    height: 19,
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    "& .MuiChip-label": { px: 0.65 },
+                  }}
+                />
+              )}
               <ChevronRightRoundedIcon
                 sx={{
                   fontSize: 16,
@@ -585,7 +632,18 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
                         <ChatMarkdown content={entry.text} onCopy={onCopy} isZh={isZh} subtle />
                       </Box>
                     ) : (
-                      <CompactToolRow key={entry.id} step={entry} />
+                      <CompactToolRow
+                        key={entry.id}
+                        step={entry}
+                        autoExpand={Boolean(
+                          searchHitInTrace &&
+                            traceMatchQuery &&
+                            ((entry.inputSummary &&
+                              entry.inputSummary.toLowerCase().includes(traceMatchQuery)) ||
+                              (entry.outputSummary &&
+                                entry.outputSummary.toLowerCase().includes(traceMatchQuery))),
+                        )}
+                      />
                     ),
                   )}
                 </Stack>
@@ -618,6 +676,7 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
           <PlanStepsCard
             steps={turn.latestPlanSteps}
             isActivelyWorking={isActivelyWorking}
+            forceExpand={searchHitInPlan}
             isZh={isZh}
           />
         )}
@@ -639,6 +698,7 @@ const TimelineEventRow = memo(function TimelineEventRow({
   evt,
   isLatest,
   selectedTaskId,
+  searchHitInHandoff = false,
   getHarnessLabel,
   onCopy,
   onSelectTask,
@@ -648,12 +708,21 @@ const TimelineEventRow = memo(function TimelineEventRow({
   evt: UnifiedEvent;
   isLatest: boolean;
   selectedTaskId: string;
+  searchHitInHandoff?: boolean;
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
   onSelectTask: (taskId: string) => void;
   onPreviewImage: (att: ChatAttachment) => void;
   isZh: boolean;
 }) {
+  const [handoffExpanded, setHandoffExpanded] = useState(searchHitInHandoff);
+
+  useEffect(() => {
+    if (searchHitInHandoff) {
+      setHandoffExpanded(true);
+    }
+  }, [searchHitInHandoff]);
+
   const perfSx = !isLatest
     ? ({ contentVisibility: "auto", containIntrinsicSize: "0 88px" } as const)
     : undefined;
@@ -672,6 +741,8 @@ const TimelineEventRow = memo(function TimelineEventRow({
         <Accordion
           disableGutters
           elevation={0}
+          expanded={handoffExpanded}
+          onChange={(_, exp) => setHandoffExpanded(exp)}
           sx={{
             ...perfSx,
             border: "1px solid",
@@ -685,7 +756,7 @@ const TimelineEventRow = memo(function TimelineEventRow({
             expandIcon={<ExpandMoreRoundedIcon sx={{ fontSize: 18 }} />}
             sx={{ minHeight: 40, "& .MuiAccordionSummary-content": { my: 0.75 } }}
           >
-            <Stack direction="row" spacing={1} alignItems="center">
+            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
               <DescriptionOutlinedIcon sx={{ fontSize: 16, color: "primary.main" }} />
               <Typography variant="caption" fontWeight={600}>
                 {isZh
@@ -700,6 +771,21 @@ const TimelineEventRow = memo(function TimelineEventRow({
                     height: 20,
                     fontSize: 11,
                     fontFamily: '"JetBrains Mono", monospace',
+                  }}
+                />
+              )}
+              {searchHitInHandoff && (
+                <Chip
+                  size="small"
+                  color="primary"
+                  variant="outlined"
+                  icon={<SearchRoundedIcon sx={{ fontSize: "12px !important" }} />}
+                  label={isZh ? "命中交接包" : "Matched in trace"}
+                  sx={{
+                    height: 19,
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    "& .MuiChip-label": { px: 0.65 },
                   }}
                 />
               )}
@@ -940,7 +1026,7 @@ const TimelineEventRow = memo(function TimelineEventRow({
         variant="outlined"
         sx={{ ...perfSx, borderRadius: "12px", fontSize: 13 }}
       >
-        {evt.message}
+        {localizeSystemNotice(evt.message, isZh)}
       </Alert>
     );
   }
@@ -957,6 +1043,7 @@ interface ChatTimelineProps {
   harnessModels: HarnessModelConfig;
   matchedIdxSet?: ReadonlySet<number>;
   activeMatchIdx?: number;
+  searchQuery?: string;
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
   onSelectTask: (taskId: string) => void;
@@ -970,6 +1057,7 @@ export const ChatTimeline = memo(function ChatTimeline({
   harnessModels,
   matchedIdxSet = EMPTY_MATCH_SET,
   activeMatchIdx = -1,
+  searchQuery = "",
   getHarnessLabel,
   onCopy,
   onSelectTask,
@@ -977,6 +1065,7 @@ export const ChatTimeline = memo(function ChatTimeline({
 }: ChatTimelineProps) {
   const [previewAttachment, setPreviewAttachment] = useState<ChatAttachment | null>(null);
   const searchActive = matchedIdxSet.size > 0;
+  const normalizedQuery = searchActive ? searchQuery.trim().toLowerCase() : "";
 
   return (
     <>
@@ -1043,6 +1132,21 @@ export const ChatTimeline = memo(function ChatTimeline({
                   isLatestTurn={isLatest}
                   isTaskRunning={isLatest ? isTaskRunning : false}
                   fallbackModel={harnessModels[item.harnessId]}
+                  searchHitInTrace={
+                    Boolean(normalizedQuery) &&
+                    (isActiveMatch || isPassiveMatch) &&
+                    doesTurnTraceMatchQuery(item, normalizedQuery)
+                  }
+                  searchHitInPlan={
+                    Boolean(normalizedQuery) &&
+                    (isActiveMatch || isPassiveMatch) &&
+                    doesPlanStepsMatchQuery(item.latestPlanSteps, normalizedQuery)
+                  }
+                  traceMatchQuery={
+                    normalizedQuery && (isActiveMatch || isPassiveMatch)
+                      ? normalizedQuery
+                      : ""
+                  }
                   getHarnessLabel={getHarnessLabel}
                   onCopy={onCopy}
                   isZh={isZh}
@@ -1052,6 +1156,12 @@ export const ChatTimeline = memo(function ChatTimeline({
                   evt={item.event}
                   isLatest={true}
                   selectedTaskId={selectedTaskId}
+                  searchHitInHandoff={
+                    Boolean(normalizedQuery) &&
+                    (isActiveMatch || isPassiveMatch) &&
+                    item.event.type === "user_message" &&
+                    item.event.content.toLowerCase().includes(normalizedQuery)
+                  }
                   getHarnessLabel={getHarnessLabel}
                   onCopy={onCopy}
                   onSelectTask={onSelectTask}
