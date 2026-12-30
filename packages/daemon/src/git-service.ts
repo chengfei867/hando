@@ -21,9 +21,58 @@ import { parseGitPorcelainStatusZ } from "./handoff-builder.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_DIFF_BYTES = 128 * 1024;
+const COMMIT_MAX_DIFF_BYTES = 256 * 1024;
+const COMMIT_SHOW_MAX_BUFFER_BYTES = 12 * 1024 * 1024;
 const HUGE_UNTRACKED_THRESHOLD_BYTES = 256 * 1024;
 const EXACT_LINE_COUNT_LIMIT_BYTES = 2 * 1024 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
+const COMMIT_SHA_REGEX = /^[0-9a-f]{7,40}$/i;
+
+export type GitCommittedFileStatusCode = "M" | "A" | "D" | "R";
+
+export interface GitCommitLogItem {
+  sha: string;
+  shortSha: string;
+  subject: string;
+  authorName: string;
+  authoredAt: string;
+}
+
+export interface GitCommitLogResponse {
+  available: boolean;
+  branch?: string;
+  commits: GitCommitLogItem[];
+}
+
+export interface GitCommitChangedFile {
+  path: string;
+  oldPath?: string;
+  status: GitCommittedFileStatusCode;
+}
+
+export interface GitCommitSummaryResponse {
+  sha: string;
+  shortSha: string;
+  subject: string;
+  body?: string;
+  authorName: string;
+  authoredAt: string;
+  diffStat: string;
+  changedFiles: GitCommitChangedFile[];
+}
+
+export interface GitCommitFileDiffResponse {
+  sha: string;
+  file: string;
+  path: string;
+  oldPath?: string;
+  status: GitCommittedFileStatusCode;
+  isBinary: boolean;
+  truncated: boolean;
+  additions: number;
+  deletions: number;
+  diff: string;
+}
 
 export class GitServiceError extends Error {
   constructor(
@@ -1079,3 +1128,398 @@ export async function inspectGitFileDiff(options: {
 }
 
 export const getWorkspaceFileDiff = inspectGitFileDiff;
+
+async function runGitBufferCommand(
+  cwd: string,
+  args: string[],
+  maxBuffer = COMMIT_SHOW_MAX_BUFFER_BYTES,
+): Promise<{ ok: boolean; stdout: Buffer; overflowed: boolean }> {
+  try {
+    const { stdout } = await execFileAsync("git", args, {
+      cwd,
+      encoding: "buffer",
+      timeout: 8000,
+      maxBuffer,
+    });
+    return {
+      ok: true,
+      stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout),
+      overflowed: false,
+    };
+  } catch (err) {
+    const e = err as { code?: number | string; stdout?: Buffer | string };
+    const buf = Buffer.isBuffer(e.stdout)
+      ? e.stdout
+      : typeof e.stdout === "string"
+        ? Buffer.from(e.stdout, "utf-8")
+        : Buffer.alloc(0);
+    if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      return { ok: true, stdout: buf, overflowed: true };
+    }
+    return { ok: false, stdout: buf, overflowed: false };
+  }
+}
+
+export function parseGitDiffTreeNameStatusZ(raw: string | undefined): GitCommitChangedFile[] {
+  if (!raw) {
+    return [];
+  }
+
+  const tokens = raw.split("\0");
+  const changedFiles: GitCommitChangedFile[] = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const statusToken = tokens[i];
+    if (!statusToken) continue;
+
+    const code = statusToken[0];
+    if (code === "R" || code === "C") {
+      const oldPath = i + 1 < tokens.length ? tokens[i + 1] : "";
+      const newPath = i + 2 < tokens.length ? tokens[i + 2] : "";
+      i += 2;
+      if (!newPath) continue;
+      changedFiles.push({
+        path: newPath,
+        ...(oldPath ? { oldPath } : {}),
+        status: code === "R" ? "R" : "A",
+      });
+      continue;
+    }
+
+    const path = i + 1 < tokens.length ? tokens[i + 1] : "";
+    i += 1;
+    if (!path) continue;
+
+    const status: GitCommittedFileStatusCode =
+      code === "A" ? "A" : code === "D" ? "D" : "M";
+    changedFiles.push({
+      path,
+      status,
+    });
+  }
+
+  return changedFiles;
+}
+
+export async function inspectGitCommitLog(
+  cwd: string,
+  limit = 20,
+): Promise<GitCommitLogResponse> {
+  const safeLimit =
+    typeof limit === "number" && Number.isFinite(limit)
+      ? Math.max(1, Math.min(50, Math.floor(limit)))
+      : 20;
+  const resolvedCwd = resolve(cwd);
+  if (!existsSync(resolvedCwd)) {
+    return { available: false, commits: [] };
+  }
+
+  const [gitDirRes, branchRes, headRes] = await Promise.all([
+    runGitCommand(resolvedCwd, ["rev-parse", "--git-dir"]),
+    runGitCommand(resolvedCwd, ["branch", "--show-current"]),
+    runGitCommand(resolvedCwd, ["rev-parse", "--verify", "HEAD"]),
+  ]);
+
+  if (!gitDirRes.ok) {
+    return { available: false, commits: [] };
+  }
+
+  const branch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined;
+  if (!headRes.ok) {
+    return {
+      available: true,
+      ...(branch ? { branch } : {}),
+      commits: [],
+    };
+  }
+
+  const logRes = await runGitCommand(resolvedCwd, [
+    "log",
+    "-n",
+    String(safeLimit),
+    "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1e",
+  ]);
+  if (!logRes.ok) {
+    return {
+      available: true,
+      ...(branch ? { branch } : {}),
+      commits: [],
+    };
+  }
+
+  const commits: GitCommitLogItem[] = [];
+  for (const rawRecord of logRes.stdout.split("\x1e")) {
+    const cleanRecord = rawRecord.replace(/^[\r\n]+|[\r\n]+$/g, "");
+    if (!cleanRecord) continue;
+    const parts = cleanRecord.split("\x1f");
+    if (parts.length < 5) continue;
+    const sha = parts[0].trim();
+    const shortSha = parts[1].trim();
+    const authoredAt = parts[parts.length - 1].trim();
+    const authorName = parts[parts.length - 2];
+    const subject = parts.slice(2, parts.length - 2).join("\x1f");
+    if (!sha) continue;
+    commits.push({
+      sha,
+      shortSha: shortSha || sha.slice(0, 7),
+      subject,
+      authorName,
+      authoredAt,
+    });
+  }
+
+  return {
+    available: true,
+    ...(branch ? { branch } : {}),
+    commits,
+  };
+}
+
+async function listCommitChangedFiles(
+  resolvedCwd: string,
+  sha: string,
+): Promise<{ changedFiles: GitCommitChangedFile[]; usedFirstParentFallback: boolean }> {
+  const diffTreeRes = await runGitCommand(resolvedCwd, [
+    "-c",
+    "core.quotepath=false",
+    "diff-tree",
+    "--relative",
+    "--root",
+    "--no-commit-id",
+    "--name-status",
+    "-r",
+    "-z",
+    "-M",
+    sha,
+  ]);
+  const parsed = parseGitDiffTreeNameStatusZ(diffTreeRes.stdout);
+  if (parsed.length > 0) {
+    return { changedFiles: parsed, usedFirstParentFallback: false };
+  }
+
+  // Fallback for multi-parent merge commits where default `diff-tree` emits empty output
+  const mergeShowRes = await runGitCommand(resolvedCwd, [
+    "-c",
+    "core.quotepath=false",
+    "show",
+    "-m",
+    "--first-parent",
+    "--relative",
+    "--format=",
+    "--name-status",
+    "-z",
+    "-M",
+    sha,
+  ]);
+  const mergeParsed = parseGitDiffTreeNameStatusZ(mergeShowRes.stdout);
+  return {
+    changedFiles: mergeParsed,
+    usedFirstParentFallback: mergeParsed.length > 0,
+  };
+}
+
+export async function inspectGitCommitDetail(
+  cwd: string,
+  sha: string,
+  relFile?: undefined | "",
+): Promise<GitCommitSummaryResponse>;
+export async function inspectGitCommitDetail(
+  cwd: string,
+  sha: string,
+  relFile: string,
+): Promise<GitCommitFileDiffResponse>;
+export async function inspectGitCommitDetail(
+  cwd: string,
+  sha: string,
+  relFile?: string,
+): Promise<GitCommitSummaryResponse | GitCommitFileDiffResponse>;
+export async function inspectGitCommitDetail(
+  cwd: string,
+  sha: string,
+  relFile?: string,
+): Promise<GitCommitSummaryResponse | GitCommitFileDiffResponse> {
+  if (typeof sha !== "string" || !COMMIT_SHA_REGEX.test(sha)) {
+    throw new GitServiceError(400, "Invalid commit SHA");
+  }
+
+  const hasFile = relFile !== undefined && relFile !== "";
+  const validatedFile = hasFile ? validateSafeRelativeFilePath(cwd, relFile) : undefined;
+  const resolvedCwd = validatedFile ? validatedFile.resolvedCwd : resolve(cwd);
+
+  if (!existsSync(resolvedCwd)) {
+    throw new GitServiceError(404, "Commit not found");
+  }
+
+  const typeRes = await runGitCommand(resolvedCwd, ["cat-file", "-t", sha]);
+  if (!typeRes.ok || typeRes.stdout.trim() !== "commit") {
+    throw new GitServiceError(404, "Commit not found");
+  }
+
+  // Mode A: Commit metadata + diffStat + changedFiles summary
+  if (!validatedFile) {
+    const [metaRes, changedRes] = await Promise.all([
+      runGitCommand(resolvedCwd, [
+        "show",
+        "-s",
+        "--format=%H%x1f%h%x1f%s%x1f%b%x1f%an%x1f%aI",
+        sha,
+      ]),
+      listCommitChangedFiles(resolvedCwd, sha),
+    ]);
+
+    if (!metaRes.ok) {
+      throw new GitServiceError(404, "Commit not found");
+    }
+
+    const statArgs = changedRes.usedFirstParentFallback
+      ? [
+          "-c",
+          "core.quotepath=false",
+          "show",
+          "-m",
+          "--first-parent",
+          "--relative",
+          "--root",
+          "--stat",
+          "--format=",
+          "--no-color",
+          sha,
+        ]
+      : [
+          "-c",
+          "core.quotepath=false",
+          "show",
+          "--relative",
+          "--root",
+          "--stat",
+          "--format=",
+          "--no-color",
+          sha,
+        ];
+    const statRes = await runGitCommand(resolvedCwd, statArgs);
+
+    const parts = metaRes.stdout.split("\x1f");
+    const fullSha = parts[0]?.trim() || sha;
+    const shortSha = parts[1]?.trim() || fullSha.slice(0, 7);
+    const subject = parts[2] ?? "";
+    const rawBody = (parts[3] ?? "").trim();
+    const authorName = parts[4] ?? "";
+    const authoredAt = (parts[5] ?? "").trim();
+    const diffStat = statRes.ok ? statRes.stdout.replace(/[\r\n]+$/, "") : "";
+
+    return {
+      sha: fullSha,
+      shortSha,
+      subject,
+      ...(rawBody ? { body: rawBody } : {}),
+      authorName,
+      authoredAt,
+      diffStat,
+      changedFiles: changedRes.changedFiles,
+    };
+  }
+
+  // Mode B: Per-file commit diff
+  const { gitRelPath } = validatedFile;
+  const [revRes, changedRes] = await Promise.all([
+    runGitCommand(resolvedCwd, ["rev-parse", "--verify", `${sha}^{commit}`]),
+    listCommitChangedFiles(resolvedCwd, sha),
+  ]);
+  const fullSha = revRes.ok ? revRes.stdout.trim() || sha : sha;
+
+  const matchedEntry =
+    changedRes.changedFiles.find((item) => item.path === gitRelPath) ??
+    changedRes.changedFiles.find((item) => item.oldPath === gitRelPath);
+
+  let validOldPath: string | undefined;
+  if (matchedEntry?.oldPath) {
+    try {
+      validOldPath = validateSafeRelativeFilePath(resolvedCwd, matchedEntry.oldPath).gitRelPath;
+    } catch {
+      validOldPath = undefined;
+    }
+  }
+
+  const canIncludeOldPathspec =
+    matchedEntry?.status === "R" &&
+    validOldPath !== undefined &&
+    validOldPath !== gitRelPath &&
+    !changedRes.changedFiles.some((f) => f !== matchedEntry && f.path === validOldPath);
+
+  const pathspecs = canIncludeOldPathspec ? [validOldPath!, gitRelPath] : [gitRelPath];
+  const baseShowArgs = [
+    "-c",
+    "core.quotepath=false",
+    "--literal-pathspecs",
+    "show",
+    ...(changedRes.usedFirstParentFallback ? ["-m", "--first-parent"] : []),
+    "--relative",
+    "--format=",
+    "--find-renames",
+    "--unified=3",
+    "--root",
+    "--no-color",
+    sha,
+    "--",
+    ...pathspecs,
+  ];
+
+  const showRes = await runGitBufferCommand(resolvedCwd, baseShowArgs);
+  const rawBuf = showRes.stdout;
+  const status: GitCommittedFileStatusCode = matchedEntry?.status ?? "M";
+
+  const probeLen = Math.min(rawBuf.length, BINARY_PROBE_BYTES);
+  const hasNullByte = rawBuf.subarray(0, probeLen).includes(0);
+  if (hasNullByte) {
+    return {
+      sha: fullSha,
+      file: gitRelPath,
+      path: gitRelPath,
+      ...(validOldPath ? { oldPath: validOldPath } : {}),
+      status,
+      isBinary: true,
+      truncated: false,
+      additions: 0,
+      deletions: 0,
+      diff: "",
+    };
+  }
+
+  const exceedsCap = showRes.overflowed || rawBuf.length > COMMIT_MAX_DIFF_BYTES;
+  const sliceBytes = exceedsCap
+    ? trimIncompleteUtf8Tail(rawBuf, Math.min(rawBuf.length, COMMIT_MAX_DIFF_BYTES))
+    : rawBuf.length;
+  const diffText = rawBuf.subarray(0, sliceBytes).toString("utf-8");
+
+  const isBinary =
+    /^Binary files .+ differ$/m.test(diffText) || diffText.includes("GIT binary patch");
+
+  if (isBinary) {
+    return {
+      sha: fullSha,
+      file: gitRelPath,
+      path: gitRelPath,
+      ...(validOldPath ? { oldPath: validOldPath } : {}),
+      status,
+      isBinary: true,
+      truncated: exceedsCap,
+      additions: 0,
+      deletions: 0,
+      diff: diffText,
+    };
+  }
+
+  const { additions, deletions } = countDiffStats(diffText);
+  return {
+    sha: fullSha,
+    file: gitRelPath,
+    path: gitRelPath,
+    ...(validOldPath ? { oldPath: validOldPath } : {}),
+    status,
+    isBinary: false,
+    truncated: exceedsCap,
+    additions,
+    deletions,
+    diff: diffText,
+  };
+}

@@ -70,6 +70,15 @@ import {
   sortWorkspaceTasks,
   splitPathHighlightSegments,
 } from "./utils/workspaceFileHelpers.js";
+import {
+  buildCommitReviewPrompt,
+  formatConciseCommitTimestamp,
+  normalizeGitCommitDetailResponse,
+  normalizeGitCommitFileDiffResponse,
+  normalizeGitLogResponse,
+  normalizeGitStatusCode,
+  setBoundedCacheEntry,
+} from "./utils/gitCommitHelpers.js";
 
 test("i18n: localizeQuotaSnapshot translates buckets, metrics, summaries, and notes accurately", () => {
   assert.equal(localizeQuotaSnapshot(undefined, false), undefined);
@@ -1968,4 +1977,183 @@ test("formatRelativeWorkspacePath: normalizes Windows backslashes, trailing slas
     formatRelativeWorkspacePath("D:\\other\\file.ts", "C:\\Users\\dev\\repo"),
     "D:/other/file.ts",
   );
+});
+
+test("gitCommitHelpers: formatConciseCommitTimestamp formats same-year MM-DD HH:mm, cross-year YYYY-MM-DD HH:mm, and invalid strings cleanly", () => {
+  // Deterministic UTC+8 (+480 min) checks
+  assert.equal(
+    formatConciseCommitTimestamp("2026-12-30T06:40:15.000Z", {
+      nowYear: 2026,
+      utcOffsetMinutes: 480,
+    }),
+    "12-30 14:40",
+  );
+  assert.equal(
+    formatConciseCommitTimestamp("2025-04-08T01:05:00.000Z", {
+      nowYear: 2026,
+      utcOffsetMinutes: 480,
+    }),
+    "2025-04-08 09:05",
+  );
+  // ISO string with explicit +08:00 timezone
+  assert.equal(
+    formatConciseCommitTimestamp("2026-12-30T14:40:00+08:00", {
+      nowYear: 2026,
+      utcOffsetMinutes: 480,
+    }),
+    "12-30 14:40",
+  );
+  // Empty and unparseable strings
+  assert.equal(formatConciseCommitTimestamp(""), "");
+  assert.equal(formatConciseCommitTimestamp("   "), "");
+  assert.equal(formatConciseCommitTimestamp("not-a-timestamp"), "not-a-timestamp");
+});
+
+test("gitCommitHelpers: buildCommitReviewPrompt cites shortSha, subject, changed files, and single-file diff snippets bilingually", () => {
+  const changedFiles = [
+    { path: "packages/web/src/components/DiffStagePane.tsx", status: "M" as const },
+    {
+      path: "packages/web/src/utils/gitCommitHelpers.ts",
+      status: "A" as const,
+    },
+    {
+      path: "packages/web/src/utils/modern.ts",
+      oldPath: "packages/web/src/utils/legacy.ts",
+      status: "R" as const,
+    },
+  ];
+
+  // 1. Overview commit review prompt (Chinese)
+  const zhOverview = buildCommitReviewPrompt({
+    shortSha: "a1b2c3d",
+    subject: "feat(web): add interactive git commit diff inspector",
+    changedFiles,
+    isZh: true,
+  });
+  assert.match(zhOverview, /`a1b2c3d`/);
+  assert.match(zhOverview, /feat\(web\): add interactive git commit diff inspector/);
+  assert.match(zhOverview, /涉及的 3 个变更文件/);
+  assert.match(zhOverview, /- \[M\] `packages\/web\/src\/components\/DiffStagePane\.tsx`/);
+  assert.match(
+    zhOverview,
+    /- \[R\] `packages\/web\/src\/utils\/legacy\.ts -> packages\/web\/src\/utils\/modern\.ts`/,
+  );
+
+  // 2. Overview commit review prompt (English) with >20 files overflow
+  const manyFiles = Array.from({ length: 23 }, (_, i) => ({
+    path: `src/file_${i + 1}.ts`,
+    status: "M" as const,
+  }));
+  const enOverview = buildCommitReviewPrompt({
+    shortSha: "f00baa9",
+    subject: "refactor(core): tighten workspace path checks",
+    changedFiles: manyFiles,
+    isZh: false,
+  });
+  assert.match(enOverview, /Please review Git commit `f00baa9`/);
+  assert.match(enOverview, /across 23 changed files:/);
+  assert.match(enOverview, /…and 3 more changed files/);
+
+  // 3. Single-file commit review prompt with inline diff snippet (Chinese & English)
+  const sampleDiff = [
+    "@@ -10,2 +10,3 @@",
+    " const mode = 'working';",
+    "+const allowCommits = true;",
+  ].join("\n");
+  const zhSingleFile = buildCommitReviewPrompt({
+    shortSha: "a1b2c3d",
+    subject: "feat(web): add interactive git commit diff inspector",
+    selectedFile: "packages/web/src/components/DiffStagePane.tsx",
+    selectedFileStatus: "M",
+    additions: 1,
+    deletions: 0,
+    rawDiff: sampleDiff,
+    isBinary: false,
+    isZh: true,
+  });
+  assert.match(zhSingleFile, /Git 提交 `a1b2c3d`/);
+  assert.match(zhSingleFile, /文件 `packages\/web\/src\/components\/DiffStagePane\.tsx`/);
+  assert.match(zhSingleFile, /\+1 \/ -0/);
+  assert.match(zhSingleFile, /```diff\n@@ -10,2 \+10,3 @@/);
+
+  // Binary or oversized diffs omit inline ```diff fence cleanly
+  const enBinaryFile = buildCommitReviewPrompt({
+    shortSha: "a1b2c3d",
+    subject: "chore: update logo",
+    selectedFile: "assets/logo.png",
+    selectedFileOldPath: "assets/old-logo.png",
+    selectedFileStatus: "R",
+    rawDiff: "Binary files differ",
+    isBinary: true,
+    isZh: false,
+  });
+  assert.match(enBinaryFile, /`assets\/logo\.png` \(assets\/old-logo\.png -> assets\/logo\.png\)/);
+  assert.match(enBinaryFile, /Git commit `a1b2c3d` \(chore: update logo\)/);
+  assert.doesNotMatch(enBinaryFile, /```diff/);
+});
+
+test("gitCommitHelpers: normalizers and setBoundedCacheEntry handle flat/wrapped API payloads and LRU eviction", () => {
+  assert.equal(normalizeGitStatusCode("R100"), "R");
+  assert.equal(normalizeGitStatusCode("A"), "A");
+  assert.equal(normalizeGitStatusCode("D"), "D");
+  assert.equal(normalizeGitStatusCode(""), "M");
+
+  const log = normalizeGitLogResponse({
+    available: true,
+    branch: "main",
+    commits: [
+      {
+        sha: "1234567890abcdef1234567890abcdef12345678",
+        shortSha: "1234567",
+        subject: "feat: wave 14 commit log",
+        authorName: "Alice",
+        authoredAt: "2026-12-30T06:40:00Z",
+      },
+    ],
+  });
+  assert.equal(log.available, true);
+  assert.equal(log.branch, "main");
+  assert.equal(log.commits.length, 1);
+  assert.equal(log.commits[0].shortSha, "1234567");
+
+  const detail = normalizeGitCommitDetailResponse({
+    sha: "1234567890abcdef1234567890abcdef12345678",
+    shortSha: "1234567",
+    subject: "feat: wave 14 commit log",
+    body: "Detailed body line 1\nDetailed body line 2\n\n",
+    authorName: "Alice",
+    authoredAt: "2026-12-30T06:40:00Z",
+    diffStat: " 1 file changed, 12 insertions(+)",
+    changedFiles: [{ path: "src/index.ts", status: "M" }],
+  });
+  assert.equal(detail.body, "Detailed body line 1\nDetailed body line 2");
+  assert.equal(detail.changedFiles.length, 1);
+  assert.equal(detail.changedFiles[0].status, "M");
+
+  const fileDiff = normalizeGitCommitFileDiffResponse(
+    {
+      sha: "1234567890abcdef",
+      file: "src/index.ts",
+      status: "M",
+      isBinary: false,
+      truncated: false,
+      diff: "@@ -1,1 +1,2 @@\n export const a = 1;\n+export const b = 2;",
+    },
+    "1234567890abcdef",
+    "src/index.ts",
+  );
+  assert.equal(fileDiff.file, "src/index.ts");
+  assert.equal(fileDiff.status, "M");
+  assert.match(fileDiff.diff, /\+export const b = 2;/);
+
+  // Bounded cache evicts oldest and refreshes updated keys
+  const cache = new Map<string, number>();
+  setBoundedCacheEntry(cache, "k1", 1, 2);
+  setBoundedCacheEntry(cache, "k2", 2, 2);
+  setBoundedCacheEntry(cache, "k1", 10, 2); // refreshes k1 recency so k2 is now oldest
+  setBoundedCacheEntry(cache, "k3", 3, 2);
+  assert.deepEqual(Array.from(cache.entries()), [
+    ["k1", 10],
+    ["k3", 3],
+  ]);
 });

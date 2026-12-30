@@ -33,7 +33,12 @@ import type {
 } from "@hando/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 import { BROWSER_MCP_TOOLS, BrowserManager } from "./browser-manager.js";
-import { inspectGitFileDiff, isTrustedWorkspacePath } from "./git-service.js";
+import {
+  inspectGitCommitDetail,
+  inspectGitCommitLog,
+  inspectGitFileDiff,
+  isTrustedWorkspacePath,
+} from "./git-service.js";
 import {
   buildHandoffPacket,
   exportCleanedSessionHistory,
@@ -1054,6 +1059,38 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           contextLines: Number.isFinite(contextParam) ? contextParam : 3,
         });
         sendJson(res, 200, { fileDiff });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/workspace/git/log") {
+        const targetPath = url.searchParams.get("path")?.trim() || workspaceRoot;
+        if (!isTrustedWorkspacePath(targetPath, workspaceRoot, store.getTasks())) {
+          sendJson(res, 403, { error: "Untrusted workspace path" });
+          return;
+        }
+        const rawLimit = url.searchParams.get("limit");
+        const parsedLimit =
+          rawLimit !== null && rawLimit.trim() !== "" ? Number(rawLimit) : undefined;
+        const result = await inspectGitCommitLog(
+          resolve(targetPath),
+          parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : 20,
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/workspace/git/commit") {
+        const targetPath = url.searchParams.get("path")?.trim() || workspaceRoot;
+        if (!isTrustedWorkspacePath(targetPath, workspaceRoot, store.getTasks())) {
+          sendJson(res, 403, { error: "Untrusted workspace path" });
+          return;
+        }
+        const shaParam = url.searchParams.get("sha") ?? "";
+        const rawFileParam = url.searchParams.get("file");
+        const fileParam =
+          rawFileParam !== null && rawFileParam.length > 0 ? rawFileParam : undefined;
+        const result = await inspectGitCommitDetail(resolve(targetPath), shaParam, fileParam);
+        sendJson(res, 200, result);
         return;
       }
 

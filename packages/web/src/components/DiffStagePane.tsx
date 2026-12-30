@@ -26,11 +26,29 @@ import CheckCircleOutlineRoundedIcon from "@mui/icons-material/CheckCircleOutlin
 import InsertDriveFileOutlinedIcon from "@mui/icons-material/InsertDriveFileOutlined";
 import MemoryRoundedIcon from "@mui/icons-material/MemoryRounded";
 import AutoFixHighRoundedIcon from "@mui/icons-material/AutoFixHighRounded";
+import HistoryRoundedIcon from "@mui/icons-material/HistoryRounded";
+import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
+import PersonOutlineRoundedIcon from "@mui/icons-material/PersonOutlineRounded";
+import ScheduleRoundedIcon from "@mui/icons-material/ScheduleRounded";
 import type { GitChangedFile, GitFileDiffResponse, GitFileStatusCode } from "@hando/protocol";
 import { parseUnifiedDiff, type ParsedDiffHunk } from "../utils/parseUnifiedDiff.js";
+import {
+  buildCommitReviewPrompt,
+  formatConciseCommitTimestamp,
+  normalizeGitCommitDetailResponse,
+  normalizeGitCommitFileDiffResponse,
+  normalizeGitLogResponse,
+  setBoundedCacheEntry,
+  type DiffInspectorMode,
+  type GitCommitDetailResponse,
+  type GitCommitFileDiffResponse,
+  type GitCommitLogResponse,
+  type GitCommitSummary,
+} from "../utils/gitCommitHelpers.js";
 
 export interface GitSnapshotData {
   repoPath: string;
+  available?: boolean;
   branch?: string;
   headCommit?: string;
   changedFiles: string[];
@@ -41,9 +59,11 @@ export interface GitSnapshotData {
 
 interface DiffStagePaneProps {
   git: GitSnapshotData | null;
+  workspacePath?: string;
   worktreePath?: string;
   onRefresh: () => void;
   onRequestAgentReview?: (promptText: string) => void;
+  onRequestCommitReview?: (citationPrompt: string) => void;
   onCopy?: (text: string) => void;
   isZh: boolean;
 }
@@ -366,12 +386,17 @@ function DualLineHunkView({
 
 export function DiffStagePane({
   git,
+  workspacePath,
   worktreePath,
   onRefresh,
   onRequestAgentReview,
+  onRequestCommitReview,
   onCopy,
   isZh,
 }: DiffStagePaneProps) {
+  const [mode, setMode] = useState<DiffInspectorMode>("working");
+
+  // Working tree mode state
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [fileFilter, setFileFilter] = useState("");
   const [activeFileDiff, setActiveFileDiff] = useState<GitFileDiffResponse | null>(null);
@@ -381,14 +406,93 @@ export function DiffStagePane({
   const [copiedSingleDiff, setCopiedSingleDiff] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
+  // Recent commits mode state (keyed by workspacePath / sha so switching tasks never fires stale requests)
+  const [commitLogState, setCommitLogState] = useState<{
+    workspacePath: string;
+    data: GitCommitLogResponse;
+  } | null>(null);
+  const [loadingCommitLog, setLoadingCommitLog] = useState(false);
+  const [commitLogError, setCommitLogError] = useState<string | null>(null);
+  const [commitsListCollapsed, setCommitsListCollapsed] = useState(false);
+
+  const [selectedCommitState, setSelectedCommitState] = useState<{
+    workspacePath: string;
+    sha: string;
+  } | null>(null);
+  const [commitDetailState, setCommitDetailState] = useState<{
+    workspacePath: string;
+    sha: string;
+    data: GitCommitDetailResponse;
+  } | null>(null);
+  const [loadingCommitDetail, setLoadingCommitDetail] = useState(false);
+  const [commitDetailError, setCommitDetailError] = useState<string | null>(null);
+
+  const [selectedCommitFileState, setSelectedCommitFileState] = useState<{
+    workspacePath: string;
+    sha: string;
+    file: string;
+  } | null>(null);
+  const [commitFileFilter, setCommitFileFilter] = useState("");
+  const [commitFileDiffState, setCommitFileDiffState] = useState<{
+    workspacePath: string;
+    sha: string;
+    file: string;
+    data: GitCommitFileDiffResponse;
+  } | null>(null);
+  const [loadingCommitFileDiff, setLoadingCommitFileDiff] = useState(false);
+  const [commitFileDiffError, setCommitFileDiffError] = useState<string | null>(null);
+  const [commitCollapsedHunks, setCommitCollapsedHunks] = useState<Record<number, boolean>>({});
+  const [copiedCommitSha, setCopiedCommitSha] = useState(false);
+  const [copiedCommitFileDiff, setCopiedCommitFileDiff] = useState(false);
+  const [commitRefreshNonce, setCommitRefreshNonce] = useState(0);
+
   const diffCacheRef = useRef<Map<string, GitFileDiffResponse>>(new Map());
+  const commitDetailCacheRef = useRef<Map<string, GitCommitDetailResponse>>(new Map());
+  const commitFileDiffCacheRef = useRef<Map<string, GitCommitFileDiffResponse>>(new Map());
   const copyTimerRef = useRef<number | null>(null);
-  const effectiveWorkspacePath = worktreePath || git?.repoPath || "";
+  const copyShaTimerRef = useRef<number | null>(null);
+  const copyCommitDiffTimerRef = useRef<number | null>(null);
+
+  const effectiveWorkspacePath = workspacePath || worktreePath || git?.repoPath || "";
+  const commitReviewHandler = onRequestCommitReview ?? onRequestAgentReview;
+
+  const commitLog =
+    commitLogState?.workspacePath === effectiveWorkspacePath ? commitLogState.data : null;
+  const selectedCommitSha =
+    selectedCommitState?.workspacePath === effectiveWorkspacePath
+      ? selectedCommitState.sha
+      : null;
+  const activeCommitDetail =
+    commitDetailState?.workspacePath === effectiveWorkspacePath &&
+    commitDetailState?.sha === selectedCommitSha
+      ? commitDetailState.data
+      : null;
+  const selectedCommitFile =
+    selectedCommitFileState?.workspacePath === effectiveWorkspacePath &&
+    selectedCommitFileState?.sha === selectedCommitSha
+      ? selectedCommitFileState.file
+      : null;
+  const activeCommitFileDiff =
+    commitFileDiffState?.workspacePath === effectiveWorkspacePath &&
+    commitFileDiffState?.sha === selectedCommitSha &&
+    commitFileDiffState?.file === selectedCommitFile
+      ? commitFileDiffState.data
+      : null;
+
+  const isGitAvailable = Boolean(
+    (git &&
+      (typeof git.available === "boolean"
+        ? git.available
+        : Boolean(git.headCommit || git.branch))) ||
+      commitLog?.available,
+  );
 
   useEffect(() => {
     return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (copyShaTimerRef.current !== null) window.clearTimeout(copyShaTimerRef.current);
+      if (copyCommitDiffTimerRef.current !== null) {
+        window.clearTimeout(copyCommitDiffTimerRef.current);
       }
     };
   }, []);
@@ -406,7 +510,7 @@ export function DiffStagePane({
     }));
   }, [git]);
 
-  // Invalidate per-file diff cache whenever `git` object reference OR workspace path updates
+  // Invalidate working-tree per-file diff cache whenever `git` object reference OR workspace path updates
   const prevGitRef = useRef<GitSnapshotData | null>(git);
   const prevWorkspaceRef = useRef<string>(effectiveWorkspacePath);
   const gitVersionRef = useRef(0);
@@ -418,7 +522,7 @@ export function DiffStagePane({
   }
   const gitSnapshotVersion = gitVersionRef.current;
 
-  // Fall back to All view if the selected file is no longer in the changed list
+  // Fall back to All view if the selected working-tree file is no longer in the changed list
   useEffect(() => {
     if (selectedFile && !normalizedFiles.some((f) => f.path === selectedFile)) {
       setSelectedFile(null);
@@ -443,8 +547,9 @@ export function DiffStagePane({
     [normalizedFiles, selectedFile],
   );
 
-  // On-demand single-file diff loader with AbortController race protection
+  // On-demand working-tree single-file diff loader with AbortController race protection
   useEffect(() => {
+    if (mode !== "working") return;
     setCollapsedHunks({});
     setCopiedSingleDiff(false);
 
@@ -484,7 +589,7 @@ export function DiffStagePane({
       })
       .then((data) => {
         if (controller.signal.aborted) return;
-        diffCacheRef.current.set(cacheKey, data.fileDiff);
+        setBoundedCacheEntry(diffCacheRef.current, cacheKey, data.fileDiff, 60);
         setActiveFileDiff(data.fileDiff);
         setLoadingFileDiff(false);
       })
@@ -504,16 +609,227 @@ export function DiffStagePane({
     return () => {
       controller.abort();
     };
-  }, [selectedFile, effectiveWorkspacePath, gitSnapshotVersion, refreshNonce, isZh]);
+  }, [mode, selectedFile, effectiveWorkspacePath, gitSnapshotVersion, refreshNonce, isZh]);
+
+  // Recent Commits Mode: 1) Load Commit Log (`GET /api/workspace/git/log?path=...&limit=20`)
+  useEffect(() => {
+    if (mode !== "commits") return;
+    if (!effectiveWorkspacePath) {
+      setCommitLogState(null);
+      setLoadingCommitLog(false);
+      setCommitLogError(null);
+      return;
+    }
+
+    const targetWs = effectiveWorkspacePath;
+    const controller = new AbortController();
+    setLoadingCommitLog(true);
+    setCommitLogError(null);
+
+    const qs = new URLSearchParams({
+      path: targetWs,
+      limit: "20",
+    });
+
+    fetch(`/api/workspace/git/log?${qs.toString()}`, { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(err.error || `HTTP ${res.status}`);
+        }
+        const raw = (await res.json()) as unknown;
+        return normalizeGitLogResponse(raw);
+      })
+      .then((logData) => {
+        if (controller.signal.aborted) return;
+        setCommitLogState({ workspacePath: targetWs, data: logData });
+        setSelectedCommitState((prev) => {
+          if (logData.commits.length === 0) return null;
+          if (
+            prev &&
+            prev.workspacePath === targetWs &&
+            logData.commits.some((c) => c.sha === prev.sha)
+          ) {
+            return prev;
+          }
+          return { workspacePath: targetWs, sha: logData.commits[0].sha };
+        });
+        setLoadingCommitLog(false);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setCommitLogError(
+          err instanceof Error
+            ? err.message
+            : isZh
+              ? "读取最近 Git 提交记录失败"
+              : "Failed to load recent Git commits",
+        );
+        setLoadingCommitLog(false);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [mode, effectiveWorkspacePath, commitRefreshNonce, git?.headCommit, isZh]);
+
+  // Recent Commits Mode: 2) Load Selected Commit Detail (`GET /api/workspace/git/commit?path=...&sha=...`)
+  useEffect(() => {
+    if (mode !== "commits") return;
+    setCopiedCommitSha(false);
+
+    if (!effectiveWorkspacePath || !selectedCommitSha) {
+      setLoadingCommitDetail(false);
+      setCommitDetailError(null);
+      return;
+    }
+
+    const targetWs = effectiveWorkspacePath;
+    const targetSha = selectedCommitSha;
+    const cacheKey = `${targetWs}::${targetSha}`;
+    const cached = commitDetailCacheRef.current.get(cacheKey);
+    if (cached) {
+      setCommitDetailState({ workspacePath: targetWs, sha: targetSha, data: cached });
+      setLoadingCommitDetail(false);
+      setCommitDetailError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLoadingCommitDetail(true);
+    setCommitDetailError(null);
+
+    const qs = new URLSearchParams({
+      path: targetWs,
+      sha: targetSha,
+    });
+
+    fetch(`/api/workspace/git/commit?${qs.toString()}`, { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(err.error || `HTTP ${res.status}`);
+        }
+        const raw = (await res.json()) as unknown;
+        return normalizeGitCommitDetailResponse(raw, targetSha);
+      })
+      .then((detail) => {
+        if (controller.signal.aborted) return;
+        setBoundedCacheEntry(commitDetailCacheRef.current, cacheKey, detail, 40);
+        setCommitDetailState({ workspacePath: targetWs, sha: targetSha, data: detail });
+        setLoadingCommitDetail(false);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setCommitDetailError(
+          err instanceof Error
+            ? err.message
+            : isZh
+              ? "读取提交详情失败"
+              : "Failed to load commit details",
+        );
+        setLoadingCommitDetail(false);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [mode, effectiveWorkspacePath, selectedCommitSha, commitRefreshNonce, isZh]);
+
+  // Recent Commits Mode: 3) Load Selected File Diff in Commit (`GET /api/workspace/git/commit?path=...&sha=...&file=...`)
+  useEffect(() => {
+    if (mode !== "commits") return;
+    setCommitCollapsedHunks({});
+    setCopiedCommitFileDiff(false);
+
+    if (!effectiveWorkspacePath || !selectedCommitSha || !selectedCommitFile) {
+      setLoadingCommitFileDiff(false);
+      setCommitFileDiffError(null);
+      return;
+    }
+
+    const targetWs = effectiveWorkspacePath;
+    const targetSha = selectedCommitSha;
+    const targetFile = selectedCommitFile;
+    const cacheKey = `${targetWs}::${targetSha}::${targetFile}`;
+    const cached = commitFileDiffCacheRef.current.get(cacheKey);
+    if (cached) {
+      setCommitFileDiffState({
+        workspacePath: targetWs,
+        sha: targetSha,
+        file: targetFile,
+        data: cached,
+      });
+      setLoadingCommitFileDiff(false);
+      setCommitFileDiffError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLoadingCommitFileDiff(true);
+    setCommitFileDiffError(null);
+
+    const qs = new URLSearchParams({
+      path: targetWs,
+      sha: targetSha,
+      file: targetFile,
+    });
+
+    fetch(`/api/workspace/git/commit?${qs.toString()}`, { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(err.error || `HTTP ${res.status}`);
+        }
+        const raw = (await res.json()) as unknown;
+        return normalizeGitCommitFileDiffResponse(raw, targetSha, targetFile);
+      })
+      .then((fileDiff) => {
+        if (controller.signal.aborted) return;
+        setBoundedCacheEntry(commitFileDiffCacheRef.current, cacheKey, fileDiff, 80);
+        setCommitFileDiffState({
+          workspacePath: targetWs,
+          sha: targetSha,
+          file: targetFile,
+          data: fileDiff,
+        });
+        setLoadingCommitFileDiff(false);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setCommitFileDiffError(
+          err instanceof Error
+            ? err.message
+            : isZh
+              ? "读取提交单文件 Diff 失败"
+              : "Failed to load commit file diff",
+        );
+        setLoadingCommitFileDiff(false);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [mode, effectiveWorkspacePath, selectedCommitSha, selectedCommitFile, commitRefreshNonce, isZh]);
 
   const handleManualRefresh = useCallback(() => {
     diffCacheRef.current.clear();
+    commitDetailCacheRef.current.clear();
+    commitFileDiffCacheRef.current.clear();
     setRefreshNonce((v) => v + 1);
+    setCommitRefreshNonce((v) => v + 1);
     onRefresh();
   }, [onRefresh]);
 
   const handleToggleHunk = useCallback((idx: number) => {
     setCollapsedHunks((prev) => ({ ...prev, [idx]: !prev[idx] }));
+  }, []);
+
+  const handleToggleCommitHunk = useCallback((idx: number) => {
+    setCommitCollapsedHunks((prev) => ({ ...prev, [idx]: !prev[idx] }));
   }, []);
 
   const parsedSingleDiff = useMemo(
@@ -524,6 +840,53 @@ export function DiffStagePane({
   const parsedOverviewPreview = useMemo(
     () => (!selectedFile && git?.diffPreview ? parseUnifiedDiff(git.diffPreview) : null),
     [selectedFile, git?.diffPreview],
+  );
+
+  const parsedCommitSingleDiff = useMemo(
+    () => (activeCommitFileDiff?.diff ? parseUnifiedDiff(activeCommitFileDiff.diff) : null),
+    [activeCommitFileDiff?.diff],
+  );
+
+  const selectedCommitSummary = useMemo<GitCommitSummary | null>(() => {
+    if (!selectedCommitSha || !commitLog) return null;
+    return commitLog.commits.find((c) => c.sha === selectedCommitSha) ?? null;
+  }, [commitLog, selectedCommitSha]);
+
+  const commitChangedFiles = activeCommitDetail?.changedFiles ?? [];
+
+  const filteredCommitFiles = useMemo(() => {
+    const q = commitFileFilter.trim().toLowerCase();
+    if (!q) return commitChangedFiles;
+    return commitChangedFiles.filter(
+      (f) =>
+        f.path.toLowerCase().includes(q) ||
+        (f.oldPath && f.oldPath.toLowerCase().includes(q)) ||
+        f.status.toLowerCase() === q,
+    );
+  }, [commitChangedFiles, commitFileFilter]);
+
+  const selectedCommitFileMeta = useMemo(
+    () =>
+      selectedCommitFile
+        ? commitChangedFiles.find((f) => f.path === selectedCommitFile) ?? null
+        : null,
+    [commitChangedFiles, selectedCommitFile],
+  );
+
+  const writeToClipboard = useCallback(
+    async (text: string) => {
+      if (!text) return;
+      if (onCopy) {
+        onCopy(text);
+      } else {
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [onCopy],
   );
 
   const handleReviewAllChanges = useCallback(() => {
@@ -576,18 +939,59 @@ export function DiffStagePane({
     onRequestAgentReview(prompt);
   }, [onRequestAgentReview, selectedFile, activeFileDiff, selectedFileMeta, parsedSingleDiff, isZh]);
 
+  const handleReviewSelectedCommit = useCallback(() => {
+    if (!commitReviewHandler) return;
+    const shortSha =
+      activeCommitDetail?.shortSha ??
+      selectedCommitSummary?.shortSha ??
+      (selectedCommitSha ? selectedCommitSha.slice(0, 7) : "");
+    const subject =
+      activeCommitDetail?.subject ?? selectedCommitSummary?.subject ?? "";
+    if (!shortSha) return;
+
+    const status =
+      activeCommitFileDiff?.status ?? selectedCommitFileMeta?.status ?? "M";
+    const oldPath =
+      activeCommitFileDiff?.oldPath ?? selectedCommitFileMeta?.oldPath;
+    const adds =
+      activeCommitFileDiff?.additions ?? parsedCommitSingleDiff?.additions ?? 0;
+    const dels =
+      activeCommitFileDiff?.deletions ?? parsedCommitSingleDiff?.deletions ?? 0;
+
+    const prompt = buildCommitReviewPrompt({
+      shortSha,
+      sha: activeCommitDetail?.sha ?? selectedCommitSha ?? undefined,
+      subject,
+      authorName: activeCommitDetail?.authorName ?? selectedCommitSummary?.authorName,
+      changedFiles: commitChangedFiles,
+      selectedFile: selectedCommitFile,
+      selectedFileOldPath: oldPath,
+      selectedFileStatus: status,
+      additions: adds,
+      deletions: dels,
+      rawDiff: activeCommitFileDiff?.diff ?? "",
+      isBinary: activeCommitFileDiff?.isBinary ?? false,
+      isZh,
+    });
+
+    commitReviewHandler(prompt);
+  }, [
+    commitReviewHandler,
+    activeCommitDetail,
+    selectedCommitSummary,
+    selectedCommitSha,
+    commitChangedFiles,
+    selectedCommitFile,
+    activeCommitFileDiff,
+    selectedCommitFileMeta,
+    parsedCommitSingleDiff,
+    isZh,
+  ]);
+
   const handleCopySingleDiff = useCallback(async () => {
     const text = activeFileDiff?.diff ?? "";
     if (!text) return;
-    if (onCopy) {
-      onCopy(text);
-    } else {
-      try {
-        await navigator.clipboard.writeText(text);
-      } catch {
-        // ignore
-      }
-    }
+    await writeToClipboard(text);
     setCopiedSingleDiff(true);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
@@ -596,25 +1000,58 @@ export function DiffStagePane({
       copyTimerRef.current = null;
       setCopiedSingleDiff(false);
     }, 1600);
-  }, [activeFileDiff?.diff, onCopy]);
+  }, [activeFileDiff?.diff, writeToClipboard]);
+
+  const handleCopyCommitSha = useCallback(async () => {
+    const fullSha = activeCommitDetail?.sha ?? selectedCommitSha ?? "";
+    if (!fullSha) return;
+    await writeToClipboard(fullSha);
+    setCopiedCommitSha(true);
+    if (copyShaTimerRef.current !== null) {
+      window.clearTimeout(copyShaTimerRef.current);
+    }
+    copyShaTimerRef.current = window.setTimeout(() => {
+      copyShaTimerRef.current = null;
+      setCopiedCommitSha(false);
+    }, 1600);
+  }, [activeCommitDetail?.sha, selectedCommitSha, writeToClipboard]);
+
+  const handleCopyCommitSingleDiff = useCallback(async () => {
+    const text = activeCommitFileDiff?.diff ?? "";
+    if (!text) return;
+    await writeToClipboard(text);
+    setCopiedCommitFileDiff(true);
+    if (copyCommitDiffTimerRef.current !== null) {
+      window.clearTimeout(copyCommitDiffTimerRef.current);
+    }
+    copyCommitDiffTimerRef.current = window.setTimeout(() => {
+      copyCommitDiffTimerRef.current = null;
+      setCopiedCommitFileDiff(false);
+    }, 1600);
+  }, [activeCommitFileDiff?.diff, writeToClipboard]);
+
+  const activeBranchLabel = git?.branch || commitLog?.branch || "main";
 
   return (
     <Box
+      data-hando-diff-stage-mode={mode}
       sx={{
         display: "flex",
         flexDirection: "column",
         height: "100%",
         minHeight: 0,
-        gap: 1.25,
+        gap: 1.15,
         overflow: "hidden",
       }}
     >
-      {/* Top Bar: Branch, Short Commit, Worktree Badge, Review Changes CTA, Refresh */}
+      {/* Top Bar: 2-Mode Segmented Pill Toggle, Branch/Commit Badges, Review CTA, Refresh */}
       <Stack
         direction="row"
         alignItems="center"
         justifyContent="space-between"
-        spacing={1}
+        spacing={0.85}
+        flexWrap="wrap"
+        useFlexGap
         sx={{ flexShrink: 0 }}
       >
         <Stack
@@ -625,14 +1062,111 @@ export function DiffStagePane({
           useFlexGap
           sx={{ minWidth: 0 }}
         >
+          {/* 2-Mode Segmented Pill Toggle */}
+          <Box
+            role="tablist"
+            aria-label={isZh ? "Git 代码变更检视模式" : "Git diff inspection mode"}
+            sx={{
+              display: "inline-flex",
+              alignItems: "center",
+              p: "2px",
+              borderRadius: "999px",
+              border: "1px solid",
+              borderColor: "divider",
+              bgcolor: (t) =>
+                t.palette.mode === "dark"
+                  ? "rgba(255,255,255,0.035)"
+                  : "rgba(15,23,42,0.04)",
+              flexShrink: 0,
+            }}
+          >
+            <Box
+              component="button"
+              type="button"
+              role="tab"
+              aria-selected={mode === "working"}
+              data-hando-diff-mode="working"
+              onClick={() => setMode("working")}
+              sx={{
+                border: "none",
+                outline: "none",
+                cursor: "pointer",
+                px: 1.15,
+                height: 24,
+                borderRadius: "999px",
+                fontSize: 11.5,
+                fontWeight: mode === "working" ? 700 : 500,
+                fontFamily: "inherit",
+                whiteSpace: "nowrap",
+                color: mode === "working" ? "primary.main" : "text.secondary",
+                bgcolor: (t) =>
+                  mode === "working"
+                    ? t.palette.mode === "dark"
+                      ? "rgba(138, 180, 248, 0.18)"
+                      : "#FFFFFF"
+                    : "transparent",
+                boxShadow: (t) =>
+                  mode === "working" && t.palette.mode === "light"
+                    ? "0 1px 2px rgba(15, 23, 42, 0.08)"
+                    : "none",
+                transition: "background-color 140ms ease, color 140ms ease",
+                "&:hover": {
+                  color: mode === "working" ? "primary.main" : "text.primary",
+                },
+              }}
+            >
+              {isZh
+                ? `未提交变更 (${normalizedFiles.length})`
+                : `Working Tree (${normalizedFiles.length})`}
+            </Box>
+
+            <Box
+              component="button"
+              type="button"
+              role="tab"
+              aria-selected={mode === "commits"}
+              data-hando-diff-mode="commits"
+              onClick={() => setMode("commits")}
+              sx={{
+                border: "none",
+                outline: "none",
+                cursor: "pointer",
+                px: 1.15,
+                height: 24,
+                borderRadius: "999px",
+                fontSize: 11.5,
+                fontWeight: mode === "commits" ? 700 : 500,
+                fontFamily: "inherit",
+                whiteSpace: "nowrap",
+                color: mode === "commits" ? "primary.main" : "text.secondary",
+                bgcolor: (t) =>
+                  mode === "commits"
+                    ? t.palette.mode === "dark"
+                      ? "rgba(138, 180, 248, 0.18)"
+                      : "#FFFFFF"
+                    : "transparent",
+                boxShadow: (t) =>
+                  mode === "commits" && t.palette.mode === "light"
+                    ? "0 1px 2px rgba(15, 23, 42, 0.08)"
+                    : "none",
+                transition: "background-color 140ms ease, color 140ms ease",
+                "&:hover": {
+                  color: mode === "commits" ? "primary.main" : "text.primary",
+                },
+              }}
+            >
+              {isZh ? "最近提交" : "Recent Commits"}
+            </Box>
+          </Box>
+
           <Chip
             size="small"
             icon={<AccountTreeRoundedIcon sx={{ fontSize: "14px !important" }} />}
-            label={git?.branch || "main"}
+            label={activeBranchLabel}
             variant="outlined"
             sx={{ height: 24, fontSize: 11.5 }}
           />
-          {git?.headCommit && (
+          {mode === "working" && git?.headCommit && (
             <Chip
               size="small"
               label={git.headCommit.slice(0, 8)}
@@ -657,7 +1191,7 @@ export function DiffStagePane({
         </Stack>
 
         <Stack direction="row" spacing={0.5} alignItems="center" flexShrink={0}>
-          {onRequestAgentReview && (
+          {mode === "working" && onRequestAgentReview && (
             <Tooltip
               title={
                 normalizedFiles.length === 0
@@ -703,7 +1237,62 @@ export function DiffStagePane({
             </Tooltip>
           )}
 
-          <Tooltip title={isZh ? "刷新 Git 状态并清空 Diff 缓存" : "Refresh Git status & diff cache"}>
+          {mode === "commits" && commitReviewHandler && (
+            <Tooltip
+              title={
+                !selectedCommitSha
+                  ? isZh
+                    ? "请先选择一条 Git 提交记录"
+                    : "Select a Git commit first"
+                  : isZh
+                    ? "将当前所选提交（或打开的单文件 Diff）填入会话输入框请 Agent 审查"
+                    : "Insert review prompt citing this commit into composer"
+              }
+            >
+              <span>
+                <Button
+                  size="small"
+                  variant="outlined"
+                  data-hando-review-commit="true"
+                  disabled={
+                    !selectedCommitSha || (!activeCommitDetail && !selectedCommitSummary)
+                  }
+                  startIcon={<RateReviewOutlinedIcon sx={{ fontSize: "14px !important" }} />}
+                  onClick={handleReviewSelectedCommit}
+                  sx={{
+                    height: 28,
+                    px: 1.15,
+                    borderRadius: "999px",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    whiteSpace: "nowrap",
+                    borderColor: (t) =>
+                      t.palette.mode === "dark"
+                        ? "rgba(138,180,248,0.34)"
+                        : "rgba(26,115,232,0.28)",
+                    bgcolor: (t) =>
+                      t.palette.mode === "dark" ? "rgba(138,180,248,0.10)" : "#EDF3FE",
+                    color: "primary.main",
+                    "&:hover": {
+                      borderColor: "primary.main",
+                      bgcolor: (t) =>
+                        t.palette.mode === "dark" ? "rgba(138,180,248,0.18)" : "#DCE9FD",
+                    },
+                  }}
+                >
+                  {isZh ? "请 Agent 审查此提交" : "Ask Agent to Review Commit"}
+                </Button>
+              </span>
+            </Tooltip>
+          )}
+
+          <Tooltip
+            title={
+              isZh
+                ? "刷新 Git 状态、最近提交并清空 Diff 缓存"
+                : "Refresh Git status, recent commits & diff cache"
+            }
+          >
             <IconButton size="small" onClick={handleManualRefresh}>
               <RefreshRoundedIcon fontSize="small" />
             </IconButton>
@@ -711,179 +1300,431 @@ export function DiffStagePane({
         </Stack>
       </Stack>
 
-      {/* Clean Working Tree Empty State */}
-      {normalizedFiles.length === 0 ? (
-        <Paper
-          variant="outlined"
-          sx={{
-            flex: 1,
-            borderRadius: "14px",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            p: 3,
-            textAlign: "center",
-            bgcolor: (t) =>
-              t.palette.mode === "dark" ? "rgba(255,255,255,0.018)" : "#FAFBFD",
-          }}
-        >
-          <Box
-            sx={{
-              width: 42,
-              height: 42,
-              borderRadius: "12px",
-              display: "grid",
-              placeItems: "center",
-              mb: 1.5,
-              bgcolor: (t) =>
-                t.palette.mode === "dark"
-                  ? alpha(t.palette.success.main, 0.14)
-                  : alpha(t.palette.success.main, 0.1),
-              color: "success.main",
-            }}
-          >
-            <CheckCircleOutlineRoundedIcon />
-          </Box>
-          <Typography variant="subtitle2" fontWeight={600} gutterBottom>
-            {isZh ? "当前工作树干净" : "Working Tree is Clean"}
-          </Typography>
-          <Typography variant="caption" color="text.secondary" sx={{ maxWidth: 300, lineHeight: 1.6 }}>
-            {isZh
-              ? "暂无未提交或未跟踪的代码改动。Agent 编辑代码后可在此逐文件查看双行号 Diff 并发起审查。"
-              : "No uncommitted or untracked changes. Per-file dual-line diffs appear here as code changes."}
-          </Typography>
-        </Paper>
-      ) : (
-        <>
-          {/* Changed File Navigator Card */}
+      {/* ==================== MODE 1: WORKING TREE ==================== */}
+      {mode === "working" ? (
+        normalizedFiles.length === 0 ? (
           <Paper
             variant="outlined"
             sx={{
-              p: 1.15,
-              borderRadius: "12px",
-              flexShrink: 0,
+              flex: 1,
+              borderRadius: "14px",
               display: "flex",
               flexDirection: "column",
-              gap: 0.85,
+              alignItems: "center",
+              justifyContent: "center",
+              p: 3,
+              textAlign: "center",
+              bgcolor: (t) =>
+                t.palette.mode === "dark" ? "rgba(255,255,255,0.018)" : "#FAFBFD",
             }}
           >
-            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
-              <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
-                <Chip
-                  size="small"
-                  clickable
-                  color={selectedFile === null ? "primary" : "default"}
-                  variant={selectedFile === null ? "filled" : "outlined"}
-                  label={
-                    isZh
-                      ? `全部概览 (${normalizedFiles.length})`
-                      : `All (${normalizedFiles.length})`
-                  }
-                  onClick={() => setSelectedFile(null)}
-                  sx={{ height: 23, fontSize: 11.5, fontWeight: 600 }}
-                />
-                {selectedFile && (
-                  <Typography variant="caption" color="text.secondary" sx={{ fontSize: 11 }}>
-                    {isZh ? "点击文件即时切换 Diff" : "Click any file to inspect diff"}
-                  </Typography>
+            <Box
+              sx={{
+                width: 42,
+                height: 42,
+                borderRadius: "12px",
+                display: "grid",
+                placeItems: "center",
+                mb: 1.5,
+                bgcolor: (t) =>
+                  t.palette.mode === "dark"
+                    ? alpha(t.palette.success.main, 0.14)
+                    : alpha(t.palette.success.main, 0.1),
+                color: "success.main",
+              }}
+            >
+              <CheckCircleOutlineRoundedIcon />
+            </Box>
+            <Typography variant="subtitle2" fontWeight={600} gutterBottom>
+              {isZh ? "当前工作树干净" : "Working Tree is Clean"}
+            </Typography>
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              sx={{ maxWidth: 320, lineHeight: 1.6 }}
+            >
+              {isZh
+                ? "暂无未提交或未跟踪的代码改动。若 Agent 已完成提交，可直接查看最近 Git 提交历史与双行号 Diff。"
+                : "No uncommitted or untracked changes. Inspect recent Git commits to review what was just committed."}
+            </Typography>
+
+            {isGitAvailable && (
+              <Button
+                size="small"
+                variant="outlined"
+                data-hando-inspect-recent-commits="true"
+                startIcon={<HistoryRoundedIcon sx={{ fontSize: "15px !important" }} />}
+                endIcon={<ArrowForwardRoundedIcon sx={{ fontSize: "14px !important" }} />}
+                onClick={() => setMode("commits")}
+                sx={{
+                  mt: 2,
+                  height: 32,
+                  px: 1.75,
+                  borderRadius: "999px",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  borderColor: (t) =>
+                    t.palette.mode === "dark"
+                      ? "rgba(138, 180, 248, 0.36)"
+                      : "rgba(26, 115, 232, 0.30)",
+                  bgcolor: (t) =>
+                    t.palette.mode === "dark"
+                      ? "rgba(138, 180, 248, 0.10)"
+                      : "rgba(26, 115, 232, 0.06)",
+                  color: "primary.main",
+                  "&:hover": {
+                    borderColor: "primary.main",
+                    bgcolor: (t) =>
+                      t.palette.mode === "dark"
+                        ? "rgba(138, 180, 248, 0.18)"
+                        : "rgba(26, 115, 232, 0.12)",
+                  },
+                }}
+              >
+                {isZh ? "查看最近 Git 提交记录" : "Inspect Recent Git Commits"}
+              </Button>
+            )}
+          </Paper>
+        ) : (
+          <>
+            {/* Changed File Navigator Card */}
+            <Paper
+              variant="outlined"
+              sx={{
+                p: 1.15,
+                borderRadius: "12px",
+                flexShrink: 0,
+                display: "flex",
+                flexDirection: "column",
+                gap: 0.85,
+              }}
+            >
+              <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
+                <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
+                  <Chip
+                    size="small"
+                    clickable
+                    color={selectedFile === null ? "primary" : "default"}
+                    variant={selectedFile === null ? "filled" : "outlined"}
+                    label={
+                      isZh
+                        ? `全部概览 (${normalizedFiles.length})`
+                        : `All (${normalizedFiles.length})`
+                    }
+                    onClick={() => setSelectedFile(null)}
+                    sx={{ height: 23, fontSize: 11.5, fontWeight: 600 }}
+                  />
+                  {selectedFile && (
+                    <Typography variant="caption" color="text.secondary" sx={{ fontSize: 11 }}>
+                      {isZh ? "点击文件即时切换 Diff" : "Click any file to inspect diff"}
+                    </Typography>
+                  )}
+                </Stack>
+
+                {normalizedFiles.length > 5 && (
+                  <Box
+                    sx={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 0.5,
+                      px: 0.9,
+                      py: 0.2,
+                      borderRadius: "8px",
+                      bgcolor: "action.hover",
+                      minWidth: 135,
+                      maxWidth: 195,
+                    }}
+                  >
+                    <SearchRoundedIcon sx={{ fontSize: 13.5, color: "text.secondary" }} />
+                    <InputBase
+                      value={fileFilter}
+                      onChange={(e) => setFileFilter(e.target.value)}
+                      placeholder={isZh ? "筛选变更文件…" : "Filter files…"}
+                      sx={{ fontSize: 11.5, flex: 1 }}
+                    />
+                    {fileFilter && (
+                      <IconButton
+                        size="small"
+                        onClick={() => setFileFilter("")}
+                        sx={{ p: 0.15 }}
+                      >
+                        <CloseRoundedIcon sx={{ fontSize: 12.5 }} />
+                      </IconButton>
+                    )}
+                  </Box>
                 )}
               </Stack>
 
-              {normalizedFiles.length > 5 && (
-                <Box
-                  sx={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 0.5,
-                    px: 0.9,
-                    py: 0.2,
-                    borderRadius: "8px",
-                    bgcolor: "action.hover",
-                    minWidth: 135,
-                    maxWidth: 195,
-                  }}
-                >
-                  <SearchRoundedIcon sx={{ fontSize: 13.5, color: "text.secondary" }} />
-                  <InputBase
-                    value={fileFilter}
-                    onChange={(e) => setFileFilter(e.target.value)}
-                    placeholder={isZh ? "筛选变更文件…" : "Filter files…"}
-                    sx={{ fontSize: 11.5, flex: 1 }}
-                  />
-                  {fileFilter && (
-                    <IconButton
-                      size="small"
-                      onClick={() => setFileFilter("")}
-                      sx={{ p: 0.15 }}
-                    >
-                      <CloseRoundedIcon sx={{ fontSize: 12.5 }} />
-                    </IconButton>
-                  )}
-                </Box>
-              )}
-            </Stack>
+              <Box sx={{ maxHeight: 152, overflowY: "auto", pr: 0.25 }}>
+                {filteredFiles.length === 0 ? (
+                  <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ display: "block", py: 0.75, px: 0.5 }}
+                  >
+                    {isZh ? "没有匹配的变更文件" : "No matching changed files"}
+                  </Typography>
+                ) : (
+                  <Stack spacing={0.35}>
+                    {filteredFiles.map((file) => {
+                      const active = selectedFile === file.path;
+                      const badge = getStatusBadgeMeta(file.status, isZh);
+                      const { dir, base } = splitFilePath(file.path);
 
-            <Box sx={{ maxHeight: 152, overflowY: "auto", pr: 0.25 }}>
-              {filteredFiles.length === 0 ? (
-                <Typography
-                  variant="caption"
-                  color="text.secondary"
-                  sx={{ display: "block", py: 0.75, px: 0.5 }}
-                >
-                  {isZh ? "没有匹配的变更文件" : "No matching changed files"}
-                </Typography>
-              ) : (
-                <Stack spacing={0.35}>
-                  {filteredFiles.map((file) => {
-                    const active = selectedFile === file.path;
-                    const badge = getStatusBadgeMeta(file.status, isZh);
-                    const { dir, base } = splitFilePath(file.path);
-
-                    return (
-                      <Stack
-                        key={file.path}
-                        direction="row"
-                        alignItems="center"
-                        spacing={0.85}
-                        onClick={() => setSelectedFile(file.path)}
-                        sx={{
-                          px: 0.9,
-                          py: 0.45,
-                          borderRadius: "8px",
-                          cursor: "pointer",
-                          border: "1px solid",
-                          borderColor: active ? "primary.main" : "transparent",
-                          bgcolor: active
-                            ? (t) =>
-                                t.palette.mode === "dark"
-                                  ? "rgba(138, 180, 248, 0.14)"
-                                  : "rgba(26, 115, 232, 0.08)"
-                            : "transparent",
-                          transition: "background-color 120ms ease, border-color 120ms ease",
-                          "&:hover": {
+                      return (
+                        <Stack
+                          key={file.path}
+                          direction="row"
+                          alignItems="center"
+                          spacing={0.85}
+                          onClick={() => setSelectedFile(file.path)}
+                          sx={{
+                            px: 0.9,
+                            py: 0.45,
+                            borderRadius: "8px",
+                            cursor: "pointer",
+                            border: "1px solid",
+                            borderColor: active ? "primary.main" : "transparent",
                             bgcolor: active
                               ? (t) =>
                                   t.palette.mode === "dark"
-                                    ? "rgba(138, 180, 248, 0.18)"
-                                    : "rgba(26, 115, 232, 0.11)"
-                              : "action.hover",
-                          },
-                        }}
-                      >
-                        <Tooltip title={badge.title}>
+                                    ? "rgba(138, 180, 248, 0.14)"
+                                    : "rgba(26, 115, 232, 0.08)"
+                              : "transparent",
+                            transition: "background-color 120ms ease, border-color 120ms ease",
+                            "&:hover": {
+                              bgcolor: active
+                                ? (t) =>
+                                    t.palette.mode === "dark"
+                                      ? "rgba(138, 180, 248, 0.18)"
+                                      : "rgba(26, 115, 232, 0.11)"
+                                : "action.hover",
+                            },
+                          }}
+                        >
+                          <Tooltip title={badge.title}>
+                            <Box
+                              component="span"
+                              sx={{
+                                width: 19,
+                                height: 18,
+                                borderRadius: "5px",
+                                display: "inline-grid",
+                                placeItems: "center",
+                                flexShrink: 0,
+                                fontFamily: '"JetBrains Mono", monospace',
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                color: (t) =>
+                                  t.palette.mode === "dark" ? badge.fgDark : badge.fgLight,
+                                bgcolor: (t) =>
+                                  t.palette.mode === "dark" ? badge.bgDark : badge.bgLight,
+                              }}
+                            >
+                              {badge.label}
+                            </Box>
+                          </Tooltip>
+
+                          <Box
+                            sx={{
+                              flex: 1,
+                              minWidth: 0,
+                              fontFamily: '"JetBrains Mono", monospace',
+                              fontSize: 11.5,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {file.oldPath && (
+                              <Box component="span" sx={{ color: "text.secondary" }}>
+                                {file.oldPath} →{" "}
+                              </Box>
+                            )}
+                            {dir && (
+                              <Box component="span" sx={{ color: "text.secondary" }}>
+                                {dir}
+                              </Box>
+                            )}
+                            <Box
+                              component="span"
+                              sx={{
+                                fontWeight: active ? 700 : 500,
+                                color: active ? "primary.main" : "text.primary",
+                              }}
+                            >
+                              {base}
+                            </Box>
+                          </Box>
+
+                          {file.staged && (
+                            <Chip
+                              size="small"
+                              label={isZh ? "已暂存" : "Staged"}
+                              variant="outlined"
+                              color="success"
+                              sx={{
+                                height: 17,
+                                fontSize: 9.5,
+                                flexShrink: 0,
+                                "& .MuiChip-label": { px: 0.6 },
+                              }}
+                            />
+                          )}
+                        </Stack>
+                      );
+                    })}
+                  </Stack>
+                )}
+              </Box>
+            </Paper>
+
+            {/* Main Diff Workspace Area: Overview ("All") OR Single-File Dual-Line Diff */}
+            <Paper
+              variant="outlined"
+              sx={{
+                borderRadius: "12px",
+                flex: 1,
+                minHeight: 180,
+                display: "flex",
+                flexDirection: "column",
+                overflow: "hidden",
+                bgcolor: (theme) => (theme.palette.mode === "dark" ? "#111318" : "#FAFBFD"),
+              }}
+            >
+              {selectedFile === null ? (
+                <Box sx={{ flex: 1, overflow: "auto", p: 1.5 }}>
+                  <Stack
+                    direction="row"
+                    alignItems="center"
+                    justifyContent="space-between"
+                    sx={{ mb: 1 }}
+                  >
+                    <Stack direction="row" spacing={0.75} alignItems="center">
+                      <InsertDriveFileOutlinedIcon sx={{ fontSize: 15, color: "primary.main" }} />
+                      <Typography variant="caption" fontWeight={600} color="text.primary">
+                        {isZh
+                          ? "变更统计概览 (点击上方任一文件进入单文件双行号审阅)"
+                          : "Workspace Diff Overview (click a file above for dual-line review)"}
+                      </Typography>
+                    </Stack>
+                  </Stack>
+
+                  {git?.diffStat && (
+                    <Box
+                      component="pre"
+                      sx={{
+                        m: 0,
+                        mb: 1.5,
+                        p: 1.15,
+                        borderRadius: "8px",
+                        border: "1px solid",
+                        borderColor: "divider",
+                        bgcolor: "background.paper",
+                        fontFamily: '"JetBrains Mono", monospace',
+                        fontSize: 11,
+                        lineHeight: 1.55,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        color: "text.secondary",
+                      }}
+                    >
+                      {git.diffStat.trim()}
+                    </Box>
+                  )}
+
+                  {parsedOverviewPreview && parsedOverviewPreview.hunks.length > 0 ? (
+                    <Box
+                      sx={{
+                        borderRadius: "9px",
+                        border: "1px solid",
+                        borderColor: "divider",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <DualLineHunkView
+                        hunks={parsedOverviewPreview.hunks}
+                        collapsedMap={collapsedHunks}
+                        onToggleHunk={handleToggleHunk}
+                        isZh={isZh}
+                      />
+                    </Box>
+                  ) : (
+                    <Stack spacing={0.5}>
+                      {normalizedFiles.slice(0, 12).map((f) => {
+                        const badge = getStatusBadgeMeta(f.status, isZh);
+                        return (
+                          <Button
+                            key={`quick-${f.path}`}
+                            size="small"
+                            variant="text"
+                            onClick={() => setSelectedFile(f.path)}
+                            sx={{
+                              justifyContent: "flex-start",
+                              fontFamily: '"JetBrains Mono", monospace',
+                              fontSize: 11.5,
+                              px: 1,
+                              py: 0.4,
+                              color: "text.primary",
+                            }}
+                          >
+                            <Box
+                              component="span"
+                              sx={{
+                                mr: 1,
+                                fontWeight: 700,
+                                color: (t) =>
+                                  t.palette.mode === "dark" ? badge.fgDark : badge.fgLight,
+                              }}
+                            >
+                              [{badge.label}]
+                            </Box>
+                            {f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
+                          </Button>
+                        );
+                      })}
+                    </Stack>
+                  )}
+                </Box>
+              ) : (
+                <>
+                  {/* Single-File Sticky Header */}
+                  <Stack
+                    direction="row"
+                    alignItems="center"
+                    justifyContent="space-between"
+                    spacing={1}
+                    flexWrap="wrap"
+                    useFlexGap
+                    sx={{
+                      px: 1.35,
+                      py: 0.9,
+                      borderBottom: "1px solid",
+                      borderColor: "divider",
+                      bgcolor: "background.paper",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Stack
+                      direction="row"
+                      spacing={0.75}
+                      alignItems="center"
+                      sx={{ minWidth: 0, flex: 1 }}
+                    >
+                      {(() => {
+                        const st = activeFileDiff?.status ?? selectedFileMeta?.status ?? "M";
+                        const badge = getStatusBadgeMeta(st, isZh);
+                        return (
                           <Box
                             component="span"
                             sx={{
-                              width: 19,
-                              height: 18,
+                              px: 0.65,
+                              py: 0.15,
                               borderRadius: "5px",
-                              display: "inline-grid",
-                              placeItems: "center",
-                              flexShrink: 0,
                               fontFamily: '"JetBrains Mono", monospace',
                               fontSize: 10.5,
                               fontWeight: 700,
+                              flexShrink: 0,
                               color: (t) =>
                                 t.palette.mode === "dark" ? badge.fgDark : badge.fgLight,
                               bgcolor: (t) =>
@@ -892,439 +1733,1354 @@ export function DiffStagePane({
                           >
                             {badge.label}
                           </Box>
-                        </Tooltip>
+                        );
+                      })()}
 
-                        <Box
+                      <Tooltip
+                        title={
+                          activeFileDiff?.oldPath || selectedFileMeta?.oldPath
+                            ? `${activeFileDiff?.oldPath ?? selectedFileMeta?.oldPath} → ${selectedFile}`
+                            : selectedFile
+                        }
+                      >
+                        <Typography
+                          variant="caption"
+                          noWrap
                           sx={{
-                            flex: 1,
-                            minWidth: 0,
                             fontFamily: '"JetBrains Mono", monospace',
                             fontSize: 11.5,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {file.oldPath && (
-                            <Box component="span" sx={{ color: "text.secondary" }}>
-                              {file.oldPath} →{" "}
-                            </Box>
-                          )}
-                          {dir && (
-                            <Box component="span" sx={{ color: "text.secondary" }}>
-                              {dir}
-                            </Box>
-                          )}
-                          <Box
-                            component="span"
-                            sx={{
-                              fontWeight: active ? 700 : 500,
-                              color: active ? "primary.main" : "text.primary",
-                            }}
-                          >
-                            {base}
-                          </Box>
-                        </Box>
-
-                        {file.staged && (
-                          <Chip
-                            size="small"
-                            label={isZh ? "已暂存" : "Staged"}
-                            variant="outlined"
-                            color="success"
-                            sx={{
-                              height: 17,
-                              fontSize: 9.5,
-                              flexShrink: 0,
-                              "& .MuiChip-label": { px: 0.6 },
-                            }}
-                          />
-                        )}
-                      </Stack>
-                    );
-                  })}
-                </Stack>
-              )}
-            </Box>
-          </Paper>
-
-          {/* Main Diff Workspace Area: Overview ("All") OR Single-File Dual-Line Diff */}
-          <Paper
-            variant="outlined"
-            sx={{
-              borderRadius: "12px",
-              flex: 1,
-              minHeight: 180,
-              display: "flex",
-              flexDirection: "column",
-              overflow: "hidden",
-              bgcolor: (theme) => (theme.palette.mode === "dark" ? "#111318" : "#FAFBFD"),
-            }}
-          >
-            {selectedFile === null ? (
-              <Box sx={{ flex: 1, overflow: "auto", p: 1.5 }}>
-                <Stack
-                  direction="row"
-                  alignItems="center"
-                  justifyContent="space-between"
-                  sx={{ mb: 1 }}
-                >
-                  <Stack direction="row" spacing={0.75} alignItems="center">
-                    <InsertDriveFileOutlinedIcon sx={{ fontSize: 15, color: "primary.main" }} />
-                    <Typography variant="caption" fontWeight={600} color="text.primary">
-                      {isZh ? "变更统计概览 (点击上方任一文件进入单文件双行号审阅)" : "Workspace Diff Overview (click a file above for dual-line review)"}
-                    </Typography>
-                  </Stack>
-                </Stack>
-
-                {git?.diffStat && (
-                  <Box
-                    component="pre"
-                    sx={{
-                      m: 0,
-                      mb: 1.5,
-                      p: 1.15,
-                      borderRadius: "8px",
-                      border: "1px solid",
-                      borderColor: "divider",
-                      bgcolor: "background.paper",
-                      fontFamily: '"JetBrains Mono", monospace',
-                      fontSize: 11,
-                      lineHeight: 1.55,
-                      whiteSpace: "pre-wrap",
-                      wordBreak: "break-word",
-                      color: "text.secondary",
-                    }}
-                  >
-                    {git.diffStat.trim()}
-                  </Box>
-                )}
-
-                {parsedOverviewPreview && parsedOverviewPreview.hunks.length > 0 ? (
-                  <Box
-                    sx={{
-                      borderRadius: "9px",
-                      border: "1px solid",
-                      borderColor: "divider",
-                      overflow: "hidden",
-                    }}
-                  >
-                    <DualLineHunkView
-                      hunks={parsedOverviewPreview.hunks}
-                      collapsedMap={collapsedHunks}
-                      onToggleHunk={handleToggleHunk}
-                      isZh={isZh}
-                    />
-                  </Box>
-                ) : (
-                  <Stack spacing={0.5}>
-                    {normalizedFiles.slice(0, 12).map((f) => {
-                      const badge = getStatusBadgeMeta(f.status, isZh);
-                      return (
-                        <Button
-                          key={`quick-${f.path}`}
-                          size="small"
-                          variant="text"
-                          onClick={() => setSelectedFile(f.path)}
-                          sx={{
-                            justifyContent: "flex-start",
-                            fontFamily: '"JetBrains Mono", monospace',
-                            fontSize: 11.5,
-                            px: 1,
-                            py: 0.4,
+                            fontWeight: 600,
                             color: "text.primary",
+                            minWidth: 0,
                           }}
                         >
+                          {activeFileDiff?.oldPath || selectedFileMeta?.oldPath
+                            ? `${activeFileDiff?.oldPath ?? selectedFileMeta?.oldPath} → ${selectedFile}`
+                            : selectedFile}
+                        </Typography>
+                      </Tooltip>
+
+                      {activeFileDiff && !activeFileDiff.isBinary && (
+                        <Stack direction="row" spacing={0.4} alignItems="center" flexShrink={0}>
                           <Box
                             component="span"
                             sx={{
-                              mr: 1,
+                              px: 0.65,
+                              py: 0.1,
+                              borderRadius: "999px",
+                              fontFamily: '"JetBrains Mono", monospace',
+                              fontSize: 10.5,
                               fontWeight: 700,
-                              color: (t) =>
-                                t.palette.mode === "dark" ? badge.fgDark : badge.fgLight,
+                              color: "success.main",
+                              bgcolor: (t) => alpha(t.palette.success.main, 0.12),
                             }}
                           >
-                            [{badge.label}]
+                            +{activeFileDiff.additions ?? parsedSingleDiff?.additions ?? 0}
                           </Box>
-                          {f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
-                        </Button>
-                      );
-                    })}
+                          <Box
+                            component="span"
+                            sx={{
+                              px: 0.65,
+                              py: 0.1,
+                              borderRadius: "999px",
+                              fontFamily: '"JetBrains Mono", monospace',
+                              fontSize: 10.5,
+                              fontWeight: 700,
+                              color: "error.main",
+                              bgcolor: (t) => alpha(t.palette.error.main, 0.12),
+                            }}
+                          >
+                            -{activeFileDiff.deletions ?? parsedSingleDiff?.deletions ?? 0}
+                          </Box>
+                        </Stack>
+                      )}
+                    </Stack>
+
+                    <Stack direction="row" spacing={0.5} alignItems="center" flexShrink={0}>
+                      <Tooltip
+                        title={
+                          isZh ? "复制该文件完整 Unified Diff" : "Copy this file's Unified Diff"
+                        }
+                      >
+                        <span>
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            disabled={!activeFileDiff?.diff}
+                            startIcon={
+                              copiedSingleDiff ? (
+                                <CheckRoundedIcon sx={{ fontSize: "13px !important" }} />
+                              ) : (
+                                <ContentCopyRoundedIcon sx={{ fontSize: "13px !important" }} />
+                              )
+                            }
+                            onClick={() => void handleCopySingleDiff()}
+                            sx={{
+                              height: 25,
+                              px: 0.9,
+                              fontSize: 11,
+                              borderRadius: "7px",
+                              borderColor: "divider",
+                              color: copiedSingleDiff ? "success.main" : "text.secondary",
+                            }}
+                          >
+                            {copiedSingleDiff
+                              ? isZh
+                                ? "已复制"
+                                : "Copied"
+                              : isZh
+                                ? "复制 Diff"
+                                : "Copy Diff"}
+                          </Button>
+                        </span>
+                      </Tooltip>
+
+                      {onRequestAgentReview && (
+                        <Tooltip
+                          title={
+                            isZh
+                              ? "将该文件变更引用填入会话输入框，让 Agent 针对性审查或修改"
+                              : "Quote this file diff into composer for Agent review or edit"
+                          }
+                        >
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            color="primary"
+                            startIcon={
+                              <AutoFixHighRoundedIcon sx={{ fontSize: "13px !important" }} />
+                            }
+                            onClick={handleQuoteSingleFileToAgent}
+                            sx={{
+                              height: 25,
+                              px: 0.95,
+                              fontSize: 11,
+                              fontWeight: 600,
+                              borderRadius: "7px",
+                            }}
+                          >
+                            {isZh ? "引用让 Agent 审查/修改" : "Ask Agent"}
+                          </Button>
+                        </Tooltip>
+                      )}
+                    </Stack>
                   </Stack>
-                )}
-              </Box>
-            ) : (
-              <>
-                {/* Single-File Sticky Header */}
+
+                  {/* Single-File Diff Body */}
+                  <Box sx={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+                    {loadingFileDiff ? (
+                      <Stack
+                        alignItems="center"
+                        justifyContent="center"
+                        spacing={1}
+                        sx={{ py: 6, color: "text.secondary" }}
+                      >
+                        <CircularProgress size={20} />
+                        <Typography variant="caption">
+                          {isZh ? "正在加载单文件 Diff…" : "Loading file diff…"}
+                        </Typography>
+                      </Stack>
+                    ) : fileDiffError ? (
+                      <Box sx={{ p: 2 }}>
+                        <Alert
+                          severity="error"
+                          variant="outlined"
+                          action={
+                            <Button
+                              size="small"
+                              color="inherit"
+                              onClick={() => setRefreshNonce((v) => v + 1)}
+                            >
+                              {isZh ? "重试" : "Retry"}
+                            </Button>
+                          }
+                        >
+                          {fileDiffError}
+                        </Alert>
+                      </Box>
+                    ) : activeFileDiff?.isBinary ? (
+                      <Stack
+                        alignItems="center"
+                        justifyContent="center"
+                        spacing={1}
+                        sx={{ py: 6, px: 3, textAlign: "center" }}
+                      >
+                        <MemoryRoundedIcon sx={{ fontSize: 28, color: "text.disabled" }} />
+                        <Typography variant="body2" fontWeight={600}>
+                          {isZh ? "二进制文件变更" : "Binary File Changed"}
+                        </Typography>
+                        <Typography variant="caption" color="text.secondary">
+                          {isZh
+                            ? "该文件包含二进制数据，暂不支持文本行级对比预览。"
+                            : "Line-by-line text diff preview is unavailable for binary files."}
+                        </Typography>
+                      </Stack>
+                    ) : (
+                      <>
+                        {activeFileDiff?.truncated && (
+                          <Alert
+                            severity="warning"
+                            variant="outlined"
+                            sx={{
+                              m: 1,
+                              py: 0.25,
+                              borderRadius: "8px",
+                              fontSize: 11.5,
+                            }}
+                          >
+                            {isZh
+                              ? "该文件 Diff 内容较大，已自动截断展示前段代码块以保证流畅渲染。"
+                              : "Large file diff truncated to keep rendering smooth."}
+                          </Alert>
+                        )}
+
+                        {parsedSingleDiff && parsedSingleDiff.hunks.length > 0 ? (
+                          <DualLineHunkView
+                            hunks={parsedSingleDiff.hunks}
+                            collapsedMap={collapsedHunks}
+                            onToggleHunk={handleToggleHunk}
+                            isZh={isZh}
+                          />
+                        ) : (
+                          <Stack
+                            alignItems="center"
+                            justifyContent="center"
+                            sx={{ py: 5, px: 2, textAlign: "center" }}
+                          >
+                            <Typography variant="caption" color="text.secondary">
+                              {activeFileDiff?.status === "R"
+                                ? isZh
+                                  ? "纯文件重命名（内容无行级差异）"
+                                  : "File renamed with 0 content line changes"
+                                : isZh
+                                  ? "暂无可展示的文本行级差异（可能是空文件或仅权限变更）"
+                                  : "No line-level text changes (empty file or mode-only change)"}
+                            </Typography>
+                          </Stack>
+                        )}
+                      </>
+                    )}
+                  </Box>
+                </>
+              )}
+            </Paper>
+          </>
+        )
+      ) : (
+        /* ==================== MODE 2: RECENT COMMITS ==================== */
+        <>
+          {!effectiveWorkspacePath ? (
+            <Paper
+              variant="outlined"
+              sx={{
+                flex: 1,
+                borderRadius: "14px",
+                display: "grid",
+                placeItems: "center",
+                p: 3,
+                textAlign: "center",
+              }}
+            >
+              <Typography variant="body2" color="text.secondary">
+                {isZh ? "当前尚未关联本地工作区目录" : "No workspace directory selected"}
+              </Typography>
+            </Paper>
+          ) : loadingCommitLog && !commitLog ? (
+            <Paper
+              variant="outlined"
+              sx={{
+                flex: 1,
+                borderRadius: "14px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 1.25,
+                p: 3,
+              }}
+            >
+              <CircularProgress size={22} />
+              <Typography variant="caption" color="text.secondary">
+                {isZh ? "正在读取最近 Git 提交历史…" : "Loading recent Git commit history…"}
+              </Typography>
+            </Paper>
+          ) : commitLogError ? (
+            <Paper variant="outlined" sx={{ p: 2, borderRadius: "12px" }}>
+              <Alert
+                severity="error"
+                variant="outlined"
+                action={
+                  <Button
+                    size="small"
+                    color="inherit"
+                    onClick={() => setCommitRefreshNonce((v) => v + 1)}
+                  >
+                    {isZh ? "重试" : "Retry"}
+                  </Button>
+                }
+              >
+                {commitLogError}
+              </Alert>
+            </Paper>
+          ) : !commitLog?.available || commitLog.commits.length === 0 ? (
+            <Paper
+              variant="outlined"
+              sx={{
+                flex: 1,
+                borderRadius: "14px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                p: 3,
+                textAlign: "center",
+                bgcolor: (t) =>
+                  t.palette.mode === "dark" ? "rgba(255,255,255,0.018)" : "#FAFBFD",
+              }}
+            >
+              <HistoryRoundedIcon sx={{ fontSize: 32, color: "text.disabled", mb: 1 }} />
+              <Typography variant="subtitle2" fontWeight={600} gutterBottom>
+                {!commitLog?.available
+                  ? isZh
+                    ? "当前目录未启用 Git 仓库"
+                    : "Git Repository Unavailable"
+                  : isZh
+                    ? "暂无 Git 提交记录"
+                    : "No Git Commits Yet"}
+              </Typography>
+              <Typography variant="caption" color="text.secondary" sx={{ maxWidth: 300 }}>
+                {!commitLog?.available
+                  ? isZh
+                    ? "无法在该工作区目录读取 Git 提交历史。"
+                    : "Unable to read Git commit history in this directory."
+                  : isZh
+                    ? "仓库完成首次 git commit 后即可在此浏览提交历史与双行号 Diff。"
+                    : "Commit history and dual-line diffs appear here once commits exist."}
+              </Typography>
+            </Paper>
+          ) : (
+            <>
+              {/* Collapsible Recent Commit Selector Card (up to 20 commits) */}
+              <Paper
+                variant="outlined"
+                data-hando-commit-selector="true"
+                sx={{
+                  p: 1.05,
+                  borderRadius: "12px",
+                  flexShrink: 0,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: commitsListCollapsed ? 0 : 0.75,
+                }}
+              >
                 <Stack
                   direction="row"
                   alignItems="center"
                   justifyContent="space-between"
                   spacing={1}
-                  flexWrap="wrap"
-                  useFlexGap
-                  sx={{
-                    px: 1.35,
-                    py: 0.9,
-                    borderBottom: "1px solid",
-                    borderColor: "divider",
-                    bgcolor: "background.paper",
-                    flexShrink: 0,
-                  }}
                 >
                   <Stack
                     direction="row"
-                    spacing={0.75}
+                    spacing={0.7}
                     alignItems="center"
                     sx={{ minWidth: 0, flex: 1 }}
                   >
-                    {(() => {
-                      const st = activeFileDiff?.status ?? selectedFileMeta?.status ?? "M";
-                      const badge = getStatusBadgeMeta(st, isZh);
-                      return (
+                    <HistoryRoundedIcon
+                      sx={{ fontSize: 15, color: "primary.main", flexShrink: 0 }}
+                    />
+                    <Typography
+                      variant="caption"
+                      fontWeight={700}
+                      color="text.primary"
+                      sx={{ fontSize: 11.5, flexShrink: 0 }}
+                    >
+                      {isZh
+                        ? `提交记录 (${commitLog.commits.length})`
+                        : `Commits (${commitLog.commits.length})`}
+                    </Typography>
+                    {selectedCommitSummary && (
+                      <Stack
+                        direction="row"
+                        spacing={0.55}
+                        alignItems="center"
+                        sx={{ minWidth: 0 }}
+                      >
                         <Box
                           component="span"
                           sx={{
                             px: 0.65,
-                            py: 0.15,
+                            py: 0.1,
                             borderRadius: "5px",
                             fontFamily: '"JetBrains Mono", monospace',
                             fontSize: 10.5,
                             fontWeight: 700,
-                            flexShrink: 0,
-                            color: (t) =>
-                              t.palette.mode === "dark" ? badge.fgDark : badge.fgLight,
+                            color: "primary.main",
                             bgcolor: (t) =>
-                              t.palette.mode === "dark" ? badge.bgDark : badge.bgLight,
+                              t.palette.mode === "dark"
+                                ? "rgba(138, 180, 248, 0.16)"
+                                : "rgba(26, 115, 232, 0.10)",
+                            flexShrink: 0,
                           }}
                         >
-                          {badge.label}
+                          {selectedCommitSummary.shortSha}
                         </Box>
-                      );
-                    })()}
-
-                    <Tooltip
-                      title={
-                        activeFileDiff?.oldPath || selectedFileMeta?.oldPath
-                          ? `${activeFileDiff?.oldPath ?? selectedFileMeta?.oldPath} → ${selectedFile}`
-                          : selectedFile
-                      }
-                    >
-                      <Typography
-                        variant="caption"
-                        noWrap
-                        sx={{
-                          fontFamily: '"JetBrains Mono", monospace',
-                          fontSize: 11.5,
-                          fontWeight: 600,
-                          color: "text.primary",
-                          minWidth: 0,
-                        }}
-                      >
-                        {activeFileDiff?.oldPath || selectedFileMeta?.oldPath
-                          ? `${activeFileDiff?.oldPath ?? selectedFileMeta?.oldPath} → ${selectedFile}`
-                          : selectedFile}
-                      </Typography>
-                    </Tooltip>
-
-                    {activeFileDiff && !activeFileDiff.isBinary && (
-                      <Stack direction="row" spacing={0.4} alignItems="center" flexShrink={0}>
-                        <Box
-                          component="span"
-                          sx={{
-                            px: 0.65,
-                            py: 0.1,
-                            borderRadius: "999px",
-                            fontFamily: '"JetBrains Mono", monospace',
-                            fontSize: 10.5,
-                            fontWeight: 700,
-                            color: "success.main",
-                            bgcolor: (t) => alpha(t.palette.success.main, 0.12),
-                          }}
-                        >
-                          +{activeFileDiff.additions ?? parsedSingleDiff?.additions ?? 0}
-                        </Box>
-                        <Box
-                          component="span"
-                          sx={{
-                            px: 0.65,
-                            py: 0.1,
-                            borderRadius: "999px",
-                            fontFamily: '"JetBrains Mono", monospace',
-                            fontSize: 10.5,
-                            fontWeight: 700,
-                            color: "error.main",
-                            bgcolor: (t) => alpha(t.palette.error.main, 0.12),
-                          }}
-                        >
-                          -{activeFileDiff.deletions ?? parsedSingleDiff?.deletions ?? 0}
-                        </Box>
+                        {commitsListCollapsed && (
+                          <Typography
+                            variant="caption"
+                            color="text.secondary"
+                            noWrap
+                            sx={{ fontSize: 11.5, minWidth: 0 }}
+                          >
+                            {selectedCommitSummary.subject}
+                          </Typography>
+                        )}
                       </Stack>
                     )}
                   </Stack>
 
-                  <Stack direction="row" spacing={0.5} alignItems="center" flexShrink={0}>
-                    <Tooltip title={isZh ? "复制该文件完整 Unified Diff" : "Copy this file's Unified Diff"}>
-                      <span>
-                        <Button
-                          size="small"
-                          variant="outlined"
-                          disabled={!activeFileDiff?.diff}
-                          startIcon={
-                            copiedSingleDiff ? (
-                              <CheckRoundedIcon sx={{ fontSize: "13px !important" }} />
-                            ) : (
-                              <ContentCopyRoundedIcon sx={{ fontSize: "13px !important" }} />
-                            )
-                          }
-                          onClick={() => void handleCopySingleDiff()}
-                          sx={{
-                            height: 25,
-                            px: 0.9,
-                            fontSize: 11,
-                            borderRadius: "7px",
-                            borderColor: "divider",
-                            color: copiedSingleDiff ? "success.main" : "text.secondary",
-                          }}
-                        >
-                          {copiedSingleDiff
-                            ? isZh
-                              ? "已复制"
-                              : "Copied"
-                            : isZh
-                              ? "复制 Diff"
-                              : "Copy Diff"}
-                        </Button>
-                      </span>
-                    </Tooltip>
-
-                    {onRequestAgentReview && (
-                      <Tooltip
-                        title={
-                          isZh
-                            ? "将该文件变更引用填入会话输入框，让 Agent 针对性审查或修改"
-                            : "Quote this file diff into composer for Agent review or edit"
-                        }
-                      >
-                        <Button
-                          size="small"
-                          variant="outlined"
-                          color="primary"
-                          startIcon={<AutoFixHighRoundedIcon sx={{ fontSize: "13px !important" }} />}
-                          onClick={handleQuoteSingleFileToAgent}
-                          sx={{
-                            height: 25,
-                            px: 0.95,
-                            fontSize: 11,
-                            fontWeight: 600,
-                            borderRadius: "7px",
-                          }}
-                        >
-                          {isZh ? "引用让 Agent 审查/修改" : "Ask Agent"}
-                        </Button>
-                      </Tooltip>
-                    )}
-                  </Stack>
+                  <Button
+                    size="small"
+                    variant="text"
+                    onClick={() => setCommitsListCollapsed((prev) => !prev)}
+                    endIcon={
+                      commitsListCollapsed ? (
+                        <ChevronRightRoundedIcon sx={{ fontSize: "14px !important" }} />
+                      ) : (
+                        <ExpandMoreRoundedIcon sx={{ fontSize: "14px !important" }} />
+                      )
+                    }
+                    sx={{
+                      height: 22,
+                      px: 0.75,
+                      minWidth: 0,
+                      fontSize: 11,
+                      color: "text.secondary",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {commitsListCollapsed
+                      ? isZh
+                        ? "展开"
+                        : "Expand"
+                      : isZh
+                        ? "收起"
+                        : "Collapse"}
+                  </Button>
                 </Stack>
 
-                {/* Single-File Diff Body */}
-                <Box sx={{ flex: 1, minHeight: 0, overflow: "auto" }}>
-                  {loadingFileDiff ? (
-                    <Stack
-                      alignItems="center"
-                      justifyContent="center"
-                      spacing={1}
-                      sx={{ py: 6, color: "text.secondary" }}
-                    >
-                      <CircularProgress size={20} />
-                      <Typography variant="caption">
-                        {isZh ? "正在加载单文件 Diff…" : "Loading file diff…"}
-                      </Typography>
-                    </Stack>
-                  ) : fileDiffError ? (
-                    <Box sx={{ p: 2 }}>
-                      <Alert
-                        severity="error"
-                        variant="outlined"
-                        action={
-                          <Button
-                            size="small"
-                            color="inherit"
-                            onClick={() => setRefreshNonce((v) => v + 1)}
+                {!commitsListCollapsed && (
+                  <Box sx={{ maxHeight: 148, overflowY: "auto", pr: 0.25 }}>
+                    <Stack spacing={0.35}>
+                      {commitLog.commits.map((commit) => {
+                        const active = commit.sha === selectedCommitSha;
+                        const conciseTime = formatConciseCommitTimestamp(commit.authoredAt);
+                        return (
+                          <Stack
+                            key={commit.sha}
+                            data-hando-commit-item={commit.shortSha}
+                            data-active={active ? "true" : undefined}
+                            direction="row"
+                            alignItems="center"
+                            spacing={0.85}
+                            onClick={() => {
+                              setSelectedCommitState({
+                                workspacePath: effectiveWorkspacePath,
+                                sha: commit.sha,
+                              });
+                              setSelectedCommitFileState(null);
+                              setCommitFileFilter("");
+                            }}
+                            sx={{
+                              px: 0.9,
+                              py: 0.5,
+                              borderRadius: "8px",
+                              cursor: "pointer",
+                              border: "1px solid",
+                              borderColor: active ? "primary.main" : "transparent",
+                              bgcolor: active
+                                ? (t) =>
+                                    t.palette.mode === "dark"
+                                      ? "rgba(138, 180, 248, 0.14)"
+                                      : "rgba(26, 115, 232, 0.08)"
+                                : "transparent",
+                              transition:
+                                "background-color 120ms ease, border-color 120ms ease",
+                              "&:hover": {
+                                bgcolor: active
+                                  ? (t) =>
+                                      t.palette.mode === "dark"
+                                        ? "rgba(138, 180, 248, 0.18)"
+                                        : "rgba(26, 115, 232, 0.11)"
+                                  : "action.hover",
+                              },
+                            }}
                           >
-                            {isZh ? "重试" : "Retry"}
-                          </Button>
-                        }
-                      >
-                        {fileDiffError}
-                      </Alert>
-                    </Box>
-                  ) : activeFileDiff?.isBinary ? (
-                    <Stack
-                      alignItems="center"
-                      justifyContent="center"
-                      spacing={1}
-                      sx={{ py: 6, px: 3, textAlign: "center" }}
-                    >
-                      <MemoryRoundedIcon sx={{ fontSize: 28, color: "text.disabled" }} />
-                      <Typography variant="body2" fontWeight={600}>
-                        {isZh ? "二进制文件变更" : "Binary File Changed"}
-                      </Typography>
-                      <Typography variant="caption" color="text.secondary">
-                        {isZh
-                          ? "该文件包含二进制数据，暂不支持文本行级对比预览。"
-                          : "Line-by-line text diff preview is unavailable for binary files."}
-                      </Typography>
+                            <Box
+                              component="span"
+                              sx={{
+                                px: 0.65,
+                                py: 0.15,
+                                borderRadius: "5px",
+                                fontFamily: '"JetBrains Mono", monospace',
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                flexShrink: 0,
+                                color: active ? "primary.main" : "text.secondary",
+                                bgcolor: (t) =>
+                                  active
+                                    ? t.palette.mode === "dark"
+                                      ? "rgba(138, 180, 248, 0.20)"
+                                      : "rgba(26, 115, 232, 0.12)"
+                                    : t.palette.action.hover,
+                              }}
+                            >
+                              {commit.shortSha}
+                            </Box>
+
+                            <Typography
+                              variant="caption"
+                              noWrap
+                              sx={{
+                                flex: 1,
+                                minWidth: 0,
+                                fontSize: 11.75,
+                                fontWeight: active ? 600 : 500,
+                                color: active ? "primary.main" : "text.primary",
+                              }}
+                            >
+                              {commit.subject || (isZh ? "(无提交标题)" : "(no subject)")}
+                            </Typography>
+
+                            <Typography
+                              variant="caption"
+                              noWrap
+                              sx={{
+                                flexShrink: 0,
+                                fontSize: 10.5,
+                                color: "text.secondary",
+                                fontFamily: '"JetBrains Mono", monospace',
+                                maxWidth: 165,
+                              }}
+                            >
+                              {[commit.authorName, conciseTime].filter(Boolean).join(" · ")}
+                            </Typography>
+                          </Stack>
+                        );
+                      })}
                     </Stack>
-                  ) : (
-                    <>
-                      {activeFileDiff?.truncated && (
-                        <Alert
-                          severity="warning"
-                          variant="outlined"
+                  </Box>
+                )}
+              </Paper>
+
+              {/* Selected Commit Changed Files Navigator + Dual-Line Inspector */}
+              {loadingCommitDetail && !activeCommitDetail ? (
+                <Paper
+                  variant="outlined"
+                  sx={{
+                    flex: 1,
+                    borderRadius: "12px",
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 1,
+                    p: 3,
+                  }}
+                >
+                  <CircularProgress size={20} />
+                  <Typography variant="caption" color="text.secondary">
+                    {isZh ? "正在加载提交详情…" : "Loading commit details…"}
+                  </Typography>
+                </Paper>
+              ) : commitDetailError ? (
+                <Paper variant="outlined" sx={{ p: 2, borderRadius: "12px" }}>
+                  <Alert
+                    severity="error"
+                    variant="outlined"
+                    action={
+                      <Button
+                        size="small"
+                        color="inherit"
+                        onClick={() => setCommitRefreshNonce((v) => v + 1)}
+                      >
+                        {isZh ? "重试" : "Retry"}
+                      </Button>
+                    }
+                  >
+                    {commitDetailError}
+                  </Alert>
+                </Paper>
+              ) : activeCommitDetail ? (
+                <>
+                  {/* Commit Changed File Navigator Card */}
+                  <Paper
+                    variant="outlined"
+                    sx={{
+                      p: 1.1,
+                      borderRadius: "12px",
+                      flexShrink: 0,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 0.8,
+                    }}
+                  >
+                    <Stack
+                      direction="row"
+                      alignItems="center"
+                      justifyContent="space-between"
+                      spacing={1}
+                    >
+                      <Stack
+                        direction="row"
+                        spacing={0.75}
+                        alignItems="center"
+                        flexWrap="wrap"
+                        useFlexGap
+                      >
+                        <Chip
+                          size="small"
+                          clickable
+                          color={selectedCommitFile === null ? "primary" : "default"}
+                          variant={selectedCommitFile === null ? "filled" : "outlined"}
+                          label={
+                            isZh
+                              ? `全部概览 (${commitChangedFiles.length})`
+                              : `All (${commitChangedFiles.length})`
+                          }
+                          onClick={() => setSelectedCommitFileState(null)}
+                          sx={{ height: 23, fontSize: 11.5, fontWeight: 600 }}
+                        />
+                        {selectedCommitFile && (
+                          <Typography
+                            variant="caption"
+                            color="text.secondary"
+                            sx={{ fontSize: 11 }}
+                          >
+                            {isZh ? "点击文件即时切换 Diff" : "Click any file to inspect diff"}
+                          </Typography>
+                        )}
+                      </Stack>
+
+                      {commitChangedFiles.length > 4 && (
+                        <Box
                           sx={{
-                            m: 1,
-                            py: 0.25,
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 0.5,
+                            px: 0.9,
+                            py: 0.2,
                             borderRadius: "8px",
-                            fontSize: 11.5,
+                            bgcolor: "action.hover",
+                            minWidth: 135,
+                            maxWidth: 195,
                           }}
                         >
-                          {isZh
-                            ? "该文件 Diff 内容较大，已自动截断展示前段代码块以保证流畅渲染。"
-                            : "Large file diff truncated to keep rendering smooth."}
-                        </Alert>
+                          <SearchRoundedIcon
+                            sx={{ fontSize: 13.5, color: "text.secondary" }}
+                          />
+                          <InputBase
+                            value={commitFileFilter}
+                            onChange={(e) => setCommitFileFilter(e.target.value)}
+                            placeholder={isZh ? "筛选提交文件…" : "Filter files…"}
+                            sx={{ fontSize: 11.5, flex: 1 }}
+                          />
+                          {commitFileFilter && (
+                            <IconButton
+                              size="small"
+                              onClick={() => setCommitFileFilter("")}
+                              sx={{ p: 0.15 }}
+                            >
+                              <CloseRoundedIcon sx={{ fontSize: 12.5 }} />
+                            </IconButton>
+                          )}
+                        </Box>
                       )}
+                    </Stack>
 
-                      {parsedSingleDiff && parsedSingleDiff.hunks.length > 0 ? (
-                        <DualLineHunkView
-                          hunks={parsedSingleDiff.hunks}
-                          collapsedMap={collapsedHunks}
-                          onToggleHunk={handleToggleHunk}
-                          isZh={isZh}
-                        />
-                      ) : (
-                        <Stack
-                          alignItems="center"
-                          justifyContent="center"
-                          sx={{ py: 5, px: 2, textAlign: "center" }}
-                        >
-                          <Typography variant="caption" color="text.secondary">
-                            {activeFileDiff?.status === "R"
-                              ? isZh
-                                ? "纯文件重命名（内容无行级差异）"
-                                : "File renamed with 0 content line changes"
-                              : isZh
-                                ? "暂无可展示的文本行级差异（可能是空文件或仅权限变更）"
-                                : "No line-level text changes (empty file or mode-only change)"}
+                    {commitChangedFiles.length > 0 && (
+                      <Box sx={{ maxHeight: 132, overflowY: "auto", pr: 0.25 }}>
+                        {filteredCommitFiles.length === 0 ? (
+                          <Typography
+                            variant="caption"
+                            color="text.secondary"
+                            sx={{ display: "block", py: 0.65, px: 0.5 }}
+                          >
+                            {isZh ? "没有匹配的变更文件" : "No matching changed files"}
                           </Typography>
+                        ) : (
+                          <Stack spacing={0.35}>
+                            {filteredCommitFiles.map((file) => {
+                              const active = selectedCommitFile === file.path;
+                              const badge = getStatusBadgeMeta(file.status, isZh);
+                              const { dir, base } = splitFilePath(file.path);
+                              return (
+                                <Stack
+                                  key={file.path}
+                                  direction="row"
+                                  alignItems="center"
+                                  spacing={0.85}
+                                  onClick={() => {
+                                    if (!selectedCommitSha) return;
+                                    setSelectedCommitFileState({
+                                      workspacePath: effectiveWorkspacePath,
+                                      sha: selectedCommitSha,
+                                      file: file.path,
+                                    });
+                                  }}
+                                  sx={{
+                                    px: 0.9,
+                                    py: 0.42,
+                                    borderRadius: "8px",
+                                    cursor: "pointer",
+                                    border: "1px solid",
+                                    borderColor: active ? "primary.main" : "transparent",
+                                    bgcolor: active
+                                      ? (t) =>
+                                          t.palette.mode === "dark"
+                                            ? "rgba(138, 180, 248, 0.14)"
+                                            : "rgba(26, 115, 232, 0.08)"
+                                      : "transparent",
+                                    transition:
+                                      "background-color 120ms ease, border-color 120ms ease",
+                                    "&:hover": {
+                                      bgcolor: active
+                                        ? (t) =>
+                                            t.palette.mode === "dark"
+                                              ? "rgba(138, 180, 248, 0.18)"
+                                              : "rgba(26, 115, 232, 0.11)"
+                                        : "action.hover",
+                                    },
+                                  }}
+                                >
+                                  <Tooltip title={badge.title}>
+                                    <Box
+                                      component="span"
+                                      sx={{
+                                        width: 19,
+                                        height: 18,
+                                        borderRadius: "5px",
+                                        display: "inline-grid",
+                                        placeItems: "center",
+                                        flexShrink: 0,
+                                        fontFamily: '"JetBrains Mono", monospace',
+                                        fontSize: 10.5,
+                                        fontWeight: 700,
+                                        color: (t) =>
+                                          t.palette.mode === "dark"
+                                            ? badge.fgDark
+                                            : badge.fgLight,
+                                        bgcolor: (t) =>
+                                          t.palette.mode === "dark"
+                                            ? badge.bgDark
+                                            : badge.bgLight,
+                                      }}
+                                    >
+                                      {badge.label}
+                                    </Box>
+                                  </Tooltip>
+
+                                  <Box
+                                    sx={{
+                                      flex: 1,
+                                      minWidth: 0,
+                                      fontFamily: '"JetBrains Mono", monospace',
+                                      fontSize: 11.5,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {file.oldPath && (
+                                      <Box
+                                        component="span"
+                                        sx={{ color: "text.secondary" }}
+                                      >
+                                        {file.oldPath} →{" "}
+                                      </Box>
+                                    )}
+                                    {dir && (
+                                      <Box
+                                        component="span"
+                                        sx={{ color: "text.secondary" }}
+                                      >
+                                        {dir}
+                                      </Box>
+                                    )}
+                                    <Box
+                                      component="span"
+                                      sx={{
+                                        fontWeight: active ? 700 : 500,
+                                        color: active ? "primary.main" : "text.primary",
+                                      }}
+                                    >
+                                      {base}
+                                    </Box>
+                                  </Box>
+                                </Stack>
+                              );
+                            })}
+                          </Stack>
+                        )}
+                      </Box>
+                    )}
+                  </Paper>
+
+                  {/* Commit Main Area: Commit Overview OR Single-File Dual-Line Diff */}
+                  <Paper
+                    variant="outlined"
+                    sx={{
+                      borderRadius: "12px",
+                      flex: 1,
+                      minHeight: 170,
+                      display: "flex",
+                      flexDirection: "column",
+                      overflow: "hidden",
+                      bgcolor: (theme) =>
+                        theme.palette.mode === "dark" ? "#111318" : "#FAFBFD",
+                    }}
+                  >
+                    {selectedCommitFile === null ? (
+                      <Box sx={{ flex: 1, overflow: "auto", p: 1.5 }}>
+                        {/* Commit Metadata & Message Card */}
+                        <Box
+                          sx={{
+                            p: 1.35,
+                            mb: 1.35,
+                            borderRadius: "10px",
+                            border: "1px solid",
+                            borderColor: "divider",
+                            bgcolor: "background.paper",
+                          }}
+                        >
+                          <Typography
+                            variant="subtitle2"
+                            fontWeight={700}
+                            sx={{
+                              fontSize: 13,
+                              lineHeight: 1.45,
+                              wordBreak: "break-word",
+                              color: "text.primary",
+                            }}
+                          >
+                            {activeCommitDetail.subject ||
+                              (isZh ? "(无提交标题)" : "(no subject)")}
+                          </Typography>
+
+                          {activeCommitDetail.body && (
+                            <Box
+                              component="pre"
+                              sx={{
+                                m: 0,
+                                mt: 0.85,
+                                pt: 0.85,
+                                borderTop: "1px dashed",
+                                borderColor: "divider",
+                                fontFamily:
+                                  '"JetBrains Mono", "SF Mono", Menlo, monospace',
+                                fontSize: 11.5,
+                                lineHeight: 1.58,
+                                whiteSpace: "pre-wrap",
+                                wordBreak: "break-word",
+                                color: "text.secondary",
+                              }}
+                            >
+                              {activeCommitDetail.body}
+                            </Box>
+                          )}
+
+                          <Stack
+                            direction="row"
+                            alignItems="center"
+                            justifyContent="space-between"
+                            flexWrap="wrap"
+                            useFlexGap
+                            spacing={0.85}
+                            sx={{
+                              mt: 1.1,
+                              pt: 0.9,
+                              borderTop: "1px solid",
+                              borderColor: "divider",
+                            }}
+                          >
+                            <Stack
+                              direction="row"
+                              spacing={1.25}
+                              alignItems="center"
+                              flexWrap="wrap"
+                              useFlexGap
+                            >
+                              {activeCommitDetail.authorName && (
+                                <Stack
+                                  direction="row"
+                                  spacing={0.4}
+                                  alignItems="center"
+                                  sx={{ color: "text.secondary" }}
+                                >
+                                  <PersonOutlineRoundedIcon sx={{ fontSize: 14 }} />
+                                  <Typography variant="caption" sx={{ fontSize: 11.5 }}>
+                                    {activeCommitDetail.authorName}
+                                  </Typography>
+                                </Stack>
+                              )}
+                              {activeCommitDetail.authoredAt && (
+                                <Tooltip title={activeCommitDetail.authoredAt}>
+                                  <Stack
+                                    direction="row"
+                                    spacing={0.4}
+                                    alignItems="center"
+                                    sx={{ color: "text.secondary" }}
+                                  >
+                                    <ScheduleRoundedIcon sx={{ fontSize: 13.5 }} />
+                                    <Typography
+                                      variant="caption"
+                                      sx={{
+                                        fontSize: 11,
+                                        fontFamily: '"JetBrains Mono", monospace',
+                                      }}
+                                    >
+                                      {formatConciseCommitTimestamp(
+                                        activeCommitDetail.authoredAt,
+                                      )}
+                                    </Typography>
+                                  </Stack>
+                                </Tooltip>
+                              )}
+                            </Stack>
+
+                            <Tooltip
+                              title={
+                                isZh
+                                  ? `点击复制完整 Commit SHA (${activeCommitDetail.sha})`
+                                  : `Copy full Commit SHA (${activeCommitDetail.sha})`
+                              }
+                            >
+                              <Button
+                                size="small"
+                                variant="outlined"
+                                data-hando-copy-commit-sha="true"
+                                startIcon={
+                                  copiedCommitSha ? (
+                                    <CheckRoundedIcon sx={{ fontSize: "13px !important" }} />
+                                  ) : (
+                                    <ContentCopyRoundedIcon
+                                      sx={{ fontSize: "13px !important" }}
+                                    />
+                                  )
+                                }
+                                onClick={() => void handleCopyCommitSha()}
+                                sx={{
+                                  height: 24,
+                                  px: 0.9,
+                                  borderRadius: "7px",
+                                  fontSize: 11,
+                                  fontFamily: '"JetBrains Mono", monospace',
+                                  borderColor: "divider",
+                                  color: copiedCommitSha
+                                    ? "success.main"
+                                    : "text.secondary",
+                                }}
+                              >
+                                {copiedCommitSha
+                                  ? isZh
+                                    ? "已复制 SHA"
+                                    : "Copied SHA"
+                                  : activeCommitDetail.sha.slice(0, 10)}
+                              </Button>
+                            </Tooltip>
+                          </Stack>
+                        </Box>
+
+                        {activeCommitDetail.diffStat.trim() && (
+                          <Box
+                            component="pre"
+                            sx={{
+                              m: 0,
+                              mb: 1.25,
+                              p: 1.15,
+                              borderRadius: "8px",
+                              border: "1px solid",
+                              borderColor: "divider",
+                              bgcolor: "background.paper",
+                              fontFamily: '"JetBrains Mono", monospace',
+                              fontSize: 11,
+                              lineHeight: 1.55,
+                              whiteSpace: "pre-wrap",
+                              wordBreak: "break-word",
+                              color: "text.secondary",
+                            }}
+                          >
+                            {activeCommitDetail.diffStat.trim()}
+                          </Box>
+                        )}
+
+                        {commitChangedFiles.length > 0 && (
+                          <Stack spacing={0.35}>
+                            {commitChangedFiles.slice(0, 16).map((f) => {
+                              const badge = getStatusBadgeMeta(f.status, isZh);
+                              return (
+                                <Button
+                                  key={`commit-quick-${f.path}`}
+                                  size="small"
+                                  variant="text"
+                                  onClick={() => {
+                                    if (!selectedCommitSha) return;
+                                    setSelectedCommitFileState({
+                                      workspacePath: effectiveWorkspacePath,
+                                      sha: selectedCommitSha,
+                                      file: f.path,
+                                    });
+                                  }}
+                                  sx={{
+                                    justifyContent: "flex-start",
+                                    fontFamily: '"JetBrains Mono", monospace',
+                                    fontSize: 11.5,
+                                    px: 1,
+                                    py: 0.38,
+                                    color: "text.primary",
+                                  }}
+                                >
+                                  <Box
+                                    component="span"
+                                    sx={{
+                                      mr: 1,
+                                      fontWeight: 700,
+                                      color: (t) =>
+                                        t.palette.mode === "dark"
+                                          ? badge.fgDark
+                                          : badge.fgLight,
+                                    }}
+                                  >
+                                    [{badge.label}]
+                                  </Box>
+                                  {f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
+                                </Button>
+                              );
+                            })}
+                          </Stack>
+                        )}
+                      </Box>
+                    ) : (
+                      <>
+                        {/* Commit Single-File Sticky Header */}
+                        <Stack
+                          direction="row"
+                          alignItems="center"
+                          justifyContent="space-between"
+                          spacing={1}
+                          flexWrap="wrap"
+                          useFlexGap
+                          sx={{
+                            px: 1.35,
+                            py: 0.9,
+                            borderBottom: "1px solid",
+                            borderColor: "divider",
+                            bgcolor: "background.paper",
+                            flexShrink: 0,
+                          }}
+                        >
+                          <Stack
+                            direction="row"
+                            spacing={0.75}
+                            alignItems="center"
+                            sx={{ minWidth: 0, flex: 1 }}
+                          >
+                            {(() => {
+                              const st =
+                                activeCommitFileDiff?.status ??
+                                selectedCommitFileMeta?.status ??
+                                "M";
+                              const badge = getStatusBadgeMeta(st, isZh);
+                              return (
+                                <Box
+                                  component="span"
+                                  sx={{
+                                    px: 0.65,
+                                    py: 0.15,
+                                    borderRadius: "5px",
+                                    fontFamily: '"JetBrains Mono", monospace',
+                                    fontSize: 10.5,
+                                    fontWeight: 700,
+                                    flexShrink: 0,
+                                    color: (t) =>
+                                      t.palette.mode === "dark"
+                                        ? badge.fgDark
+                                        : badge.fgLight,
+                                    bgcolor: (t) =>
+                                      t.palette.mode === "dark"
+                                        ? badge.bgDark
+                                        : badge.bgLight,
+                                  }}
+                                >
+                                  {badge.label}
+                                </Box>
+                              );
+                            })()}
+
+                            <Tooltip
+                              title={
+                                activeCommitFileDiff?.oldPath ||
+                                selectedCommitFileMeta?.oldPath
+                                  ? `${activeCommitFileDiff?.oldPath ?? selectedCommitFileMeta?.oldPath} → ${selectedCommitFile}`
+                                  : selectedCommitFile
+                              }
+                            >
+                              <Typography
+                                variant="caption"
+                                noWrap
+                                sx={{
+                                  fontFamily: '"JetBrains Mono", monospace',
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  color: "text.primary",
+                                  minWidth: 0,
+                                }}
+                              >
+                                {activeCommitFileDiff?.oldPath ||
+                                selectedCommitFileMeta?.oldPath
+                                  ? `${activeCommitFileDiff?.oldPath ?? selectedCommitFileMeta?.oldPath} → ${selectedCommitFile}`
+                                  : selectedCommitFile}
+                              </Typography>
+                            </Tooltip>
+
+                            {activeCommitFileDiff && !activeCommitFileDiff.isBinary && (
+                              <Stack
+                                direction="row"
+                                spacing={0.4}
+                                alignItems="center"
+                                flexShrink={0}
+                              >
+                                <Box
+                                  component="span"
+                                  sx={{
+                                    px: 0.65,
+                                    py: 0.1,
+                                    borderRadius: "999px",
+                                    fontFamily: '"JetBrains Mono", monospace',
+                                    fontSize: 10.5,
+                                    fontWeight: 700,
+                                    color: "success.main",
+                                    bgcolor: (t) => alpha(t.palette.success.main, 0.12),
+                                  }}
+                                >
+                                  +
+                                  {activeCommitFileDiff.additions ??
+                                    parsedCommitSingleDiff?.additions ??
+                                    0}
+                                </Box>
+                                <Box
+                                  component="span"
+                                  sx={{
+                                    px: 0.65,
+                                    py: 0.1,
+                                    borderRadius: "999px",
+                                    fontFamily: '"JetBrains Mono", monospace',
+                                    fontSize: 10.5,
+                                    fontWeight: 700,
+                                    color: "error.main",
+                                    bgcolor: (t) => alpha(t.palette.error.main, 0.12),
+                                  }}
+                                >
+                                  -
+                                  {activeCommitFileDiff.deletions ??
+                                    parsedCommitSingleDiff?.deletions ??
+                                    0}
+                                </Box>
+                              </Stack>
+                            )}
+                          </Stack>
+
+                          <Stack
+                            direction="row"
+                            spacing={0.5}
+                            alignItems="center"
+                            flexShrink={0}
+                          >
+                            <Tooltip
+                              title={
+                                isZh
+                                  ? "复制该提交单文件 Unified Diff"
+                                  : "Copy this file's commit diff"
+                              }
+                            >
+                              <span>
+                                <Button
+                                  size="small"
+                                  variant="outlined"
+                                  disabled={!activeCommitFileDiff?.diff}
+                                  startIcon={
+                                    copiedCommitFileDiff ? (
+                                      <CheckRoundedIcon
+                                        sx={{ fontSize: "13px !important" }}
+                                      />
+                                    ) : (
+                                      <ContentCopyRoundedIcon
+                                        sx={{ fontSize: "13px !important" }}
+                                      />
+                                    )
+                                  }
+                                  onClick={() => void handleCopyCommitSingleDiff()}
+                                  sx={{
+                                    height: 25,
+                                    px: 0.9,
+                                    fontSize: 11,
+                                    borderRadius: "7px",
+                                    borderColor: "divider",
+                                    color: copiedCommitFileDiff
+                                      ? "success.main"
+                                      : "text.secondary",
+                                  }}
+                                >
+                                  {copiedCommitFileDiff
+                                    ? isZh
+                                      ? "已复制"
+                                      : "Copied"
+                                    : isZh
+                                      ? "复制 Diff"
+                                      : "Copy Diff"}
+                                </Button>
+                              </span>
+                            </Tooltip>
+
+                            {commitReviewHandler && (
+                              <Tooltip
+                                title={
+                                  isZh
+                                    ? "将该提交中的单文件变更填入对话输入框请 Agent 审查"
+                                    : "Quote this commit file diff into composer for Agent review"
+                                }
+                              >
+                                <Button
+                                  size="small"
+                                  variant="outlined"
+                                  color="primary"
+                                  startIcon={
+                                    <AutoFixHighRoundedIcon
+                                      sx={{ fontSize: "13px !important" }}
+                                    />
+                                  }
+                                  onClick={handleReviewSelectedCommit}
+                                  sx={{
+                                    height: 25,
+                                    px: 0.95,
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                    borderRadius: "7px",
+                                  }}
+                                >
+                                  {isZh ? "引用审查此文件" : "Review File"}
+                                </Button>
+                              </Tooltip>
+                            )}
+                          </Stack>
                         </Stack>
-                      )}
-                    </>
-                  )}
-                </Box>
-              </>
-            )}
-          </Paper>
+
+                        {/* Commit Single-File Diff Body */}
+                        <Box sx={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+                          {loadingCommitFileDiff ? (
+                            <Stack
+                              alignItems="center"
+                              justifyContent="center"
+                              spacing={1}
+                              sx={{ py: 6, color: "text.secondary" }}
+                            >
+                              <CircularProgress size={20} />
+                              <Typography variant="caption">
+                                {isZh
+                                  ? "正在加载提交单文件 Diff…"
+                                  : "Loading commit file diff…"}
+                              </Typography>
+                            </Stack>
+                          ) : commitFileDiffError ? (
+                            <Box sx={{ p: 2 }}>
+                              <Alert
+                                severity="error"
+                                variant="outlined"
+                                action={
+                                  <Button
+                                    size="small"
+                                    color="inherit"
+                                    onClick={() => setCommitRefreshNonce((v) => v + 1)}
+                                  >
+                                    {isZh ? "重试" : "Retry"}
+                                  </Button>
+                                }
+                              >
+                                {commitFileDiffError}
+                              </Alert>
+                            </Box>
+                          ) : activeCommitFileDiff?.isBinary ? (
+                            <Stack
+                              alignItems="center"
+                              justifyContent="center"
+                              spacing={1}
+                              sx={{ py: 6, px: 3, textAlign: "center" }}
+                            >
+                              <MemoryRoundedIcon
+                                sx={{ fontSize: 28, color: "text.disabled" }}
+                              />
+                              <Typography variant="body2" fontWeight={600}>
+                                {isZh ? "二进制文件变更" : "Binary File Changed"}
+                              </Typography>
+                              <Typography variant="caption" color="text.secondary">
+                                {isZh
+                                  ? "该文件包含二进制数据，暂不支持文本行级对比预览。"
+                                  : "Line-by-line text diff preview is unavailable for binary files."}
+                              </Typography>
+                            </Stack>
+                          ) : (
+                            <>
+                              {activeCommitFileDiff?.truncated && (
+                                <Alert
+                                  severity="warning"
+                                  variant="outlined"
+                                  sx={{
+                                    m: 1,
+                                    py: 0.25,
+                                    borderRadius: "8px",
+                                    fontSize: 11.5,
+                                  }}
+                                >
+                                  {isZh
+                                    ? "该文件 Diff 内容较大，已自动截断展示前段代码块以保证流畅渲染。"
+                                    : "Large file diff truncated to keep rendering smooth."}
+                                </Alert>
+                              )}
+
+                              {parsedCommitSingleDiff &&
+                              parsedCommitSingleDiff.hunks.length > 0 ? (
+                                <DualLineHunkView
+                                  hunks={parsedCommitSingleDiff.hunks}
+                                  collapsedMap={commitCollapsedHunks}
+                                  onToggleHunk={handleToggleCommitHunk}
+                                  isZh={isZh}
+                                />
+                              ) : (
+                                <Stack
+                                  alignItems="center"
+                                  justifyContent="center"
+                                  sx={{ py: 5, px: 2, textAlign: "center" }}
+                                >
+                                  <Typography variant="caption" color="text.secondary">
+                                    {activeCommitFileDiff?.status === "R"
+                                      ? isZh
+                                        ? "纯文件重命名（内容无行级差异）"
+                                        : "File renamed with 0 content line changes"
+                                      : isZh
+                                        ? "暂无可展示的文本行级差异（可能是空文件或仅权限变更）"
+                                        : "No line-level text changes (empty file or mode-only change)"}
+                                  </Typography>
+                                </Stack>
+                              )}
+                            </>
+                          )}
+                        </Box>
+                      </>
+                    )}
+                  </Paper>
+                </>
+              ) : null}
+            </>
+          )}
         </>
       )}
     </Box>

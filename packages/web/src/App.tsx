@@ -4967,11 +4967,21 @@ export function App() {
                     >
                       <LazyDiffStagePane
                         git={gitSnapshot}
+                        workspacePath={
+                          stageTask
+                            ? stageTask.worktreePath || stageTask.repoPath
+                            : workspaceRoot
+                        }
                         worktreePath={stageTask?.worktreePath}
                         onRefresh={() =>
-                          void loadGitSnapshot(stageTask?.worktreePath || stageTask?.repoPath)
+                          void loadGitSnapshot(
+                            stageTask
+                              ? stageTask.worktreePath || stageTask.repoPath
+                              : workspaceRoot,
+                          )
                         }
                         onRequestAgentReview={handleRequestAgentReview}
+                        onRequestCommitReview={handleRequestAgentReview}
                         onCopy={(text) => void copyText(text)}
                         isZh={isZh}
                       />

@@ -34,6 +34,7 @@ import {
   formatRelativeWorkspacePath,
   parseExplorerSearchQuery,
   parseGotoLineInput,
+  parseInlineCodeFileReference,
 } from "../utils/workspaceFileHelpers.js";
 
 export interface FileOpenRequest {
@@ -541,16 +542,25 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   }, []);
 
   const handlePickFile = useCallback(
-    (entry: WorkspaceFileEntry) => {
+    (
+      entry: WorkspaceFileEntry,
+      explicitLineBounds?: { targetLine?: number; targetEndLine?: number },
+    ) => {
       setSelectedFilePath(entry.path);
       setPickerOpen(false);
+      setSearchQuery("");
       setGotoLineText("");
-      if (parsedSearch.targetLine !== undefined && parsedSearch.targetLine >= 1) {
-        const first = parsedSearch.targetLine;
+      searchInputRef.current?.blur();
+      const targetLine = explicitLineBounds
+        ? explicitLineBounds.targetLine
+        : parsedSearch.targetLine;
+      const targetEndLine = explicitLineBounds
+        ? explicitLineBounds.targetEndLine
+        : parsedSearch.targetEndLine;
+      if (targetLine !== undefined && targetLine >= 1) {
+        const first = targetLine;
         const second =
-          parsedSearch.targetEndLine && parsedSearch.targetEndLine >= 1
-            ? parsedSearch.targetEndLine
-            : first;
+          targetEndLine && targetEndLine >= 1 ? targetEndLine : first;
         const start = Math.min(first, second);
         const end = Math.max(first, second);
         selectionAnchorRef.current = start;
@@ -720,6 +730,8 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                     );
                     setPickerOpen(false);
                     setSearchQuery("");
+                    (e.currentTarget as HTMLInputElement).blur?.();
+                    searchInputRef.current?.blur();
                   }
                   return;
                 }
@@ -738,7 +750,46 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                       matchedFiles[Math.min(pickerActiveIdx, matchedFiles.length - 1)];
                     if (picked) {
                       handlePickFile(picked);
+                      (e.currentTarget as HTMLInputElement).blur?.();
                     }
+                  }
+                  return;
+                }
+                if (e.key === "Enter" && parsedSearch.fileQuery.trim()) {
+                  e.preventDefault();
+                  const fileQuerySnapshot = parsedSearch.fileQuery.trim();
+                  const lineSnapshot = {
+                    targetLine: parsedSearch.targetLine,
+                    targetEndLine: parsedSearch.targetEndLine,
+                  };
+                  setPickerOpen(false);
+                  (e.currentTarget as HTMLInputElement).blur?.();
+                  searchInputRef.current?.blur();
+                  const directRef = parseInlineCodeFileReference(fileQuerySnapshot);
+                  if (directRef) {
+                    handlePickFile({ path: directRef.path }, lineSnapshot);
+                  } else if (workspacePath) {
+                    setSearchQuery("");
+                    const qs = new URLSearchParams({
+                      path: workspacePath,
+                      q: fileQuerySnapshot,
+                      limit: "5",
+                    });
+                    void fetch(`/api/workspace/files?${qs.toString()}`)
+                      .then(async (res) =>
+                        res.ok
+                          ? ((await res.json()) as { files?: WorkspaceFileEntry[] })
+                          : null,
+                      )
+                      .then((data) => {
+                        const firstMatch = data?.files?.[0];
+                        if (firstMatch) {
+                          handlePickFile(firstMatch, lineSnapshot);
+                        }
+                      })
+                      .catch(() => {
+                        // ignore transient lookup failures
+                      });
                   }
                 }
               }}
@@ -831,6 +882,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                     );
                     setPickerOpen(false);
                     setSearchQuery("");
+                    searchInputRef.current?.blur();
                   }
                 }}
                 sx={{
