@@ -22,6 +22,7 @@ import {
   buildSessionMarkdown,
   buildSubagentReportMarkdown,
   doesPlanStepsMatchQuery,
+  doesTimelineContainEventId,
   doesTurnTraceMatchQuery,
   escapeNestedDetailsClose,
   matchesSearchQuery,
@@ -77,6 +78,7 @@ import {
   normalizeGitCommitFileDiffResponse,
   normalizeGitLogResponse,
   normalizeGitStatusCode,
+  parseInlineCommitShaReference,
   setBoundedCacheEntry,
 } from "./utils/gitCommitHelpers.js";
 
@@ -2156,4 +2158,84 @@ test("gitCommitHelpers: normalizers and setBoundedCacheEntry handle flat/wrapped
     ["k1", 10],
     ["k3", 3],
   ]);
+});
+
+test("gitCommitHelpers: parseInlineCommitShaReference accepts 7..40 mixed hex SHAs and rejects pure numbers, hex-letter English words, uppercase, short tokens, and paths", () => {
+  // Valid inline commit SHAs (7..40 lowercase hex with >=1 digit AND >=1 a-f letter)
+  assert.equal(parseInlineCommitShaReference("302e658"), "302e658");
+  assert.equal(parseInlineCommitShaReference("  f4814c2  "), "f4814c2");
+  assert.equal(parseInlineCommitShaReference("bff0e979a"), "bff0e979a");
+  assert.equal(
+    parseInlineCommitShaReference("302e658abcdef1234567890abcdef1234567890a"),
+    "302e658abcdef1234567890abcdef1234567890a",
+  );
+
+  // Zero-false-positive rejections
+  assert.equal(parseInlineCommitShaReference("1234567"), null);
+  assert.equal(parseInlineCommitShaReference("12345678"), null);
+  assert.equal(parseInlineCommitShaReference("deadbeef"), null);
+  assert.equal(parseInlineCommitShaReference("feedback"), null);
+  assert.equal(parseInlineCommitShaReference("facade"), null);
+  assert.equal(parseInlineCommitShaReference("defaced"), null);
+  assert.equal(parseInlineCommitShaReference("cabbage"), null);
+  assert.equal(parseInlineCommitShaReference("302E658"), null);
+  assert.equal(parseInlineCommitShaReference("f4814c"), null);
+  assert.equal(
+    parseInlineCommitShaReference("302e658abcdef1234567890abcdef1234567890ab"),
+    null,
+  );
+  assert.equal(parseInlineCommitShaReference("src/a.ts"), null);
+  assert.equal(parseInlineCommitShaReference("302e658:10"), null);
+  assert.equal(parseInlineCommitShaReference(""), null);
+  assert.equal(parseInlineCommitShaReference(null), null);
+  assert.equal(parseInlineCommitShaReference(undefined), null);
+});
+
+test("exportSessionMarkdown: doesTimelineContainEventId detects user events, assistant replies, tool calls/results, and plan steps", () => {
+  const events: UnifiedEvent[] = [
+    {
+      id: "u_old",
+      taskId: "t_sync",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:50:00.000Z",
+      type: "user_message",
+      content: "Check parseInlineCommitShaReference",
+    },
+    {
+      id: "tc_old",
+      taskId: "t_sync",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:50:01.000Z",
+      type: "tool_call",
+      toolName: "read_file",
+      inputSummary: "gitCommitHelpers.ts",
+    },
+    {
+      id: "tr_old",
+      taskId: "t_sync",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:50:02.000Z",
+      type: "tool_result",
+      toolName: "read_file",
+      ok: true,
+      outputSummary: "384 lines",
+    },
+    {
+      id: "a_old",
+      taskId: "t_sync",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:50:03.000Z",
+      type: "assistant_message",
+      content: "Reviewed gitCommitHelpers.ts",
+    },
+  ];
+
+  const items = groupTimelineEvents(events);
+  assert.equal(doesTimelineContainEventId(items, "u_old"), true);
+  assert.equal(doesTimelineContainEventId(items, "tc_old"), true);
+  assert.equal(doesTimelineContainEventId(items, "tr_old"), true);
+  assert.equal(doesTimelineContainEventId(items, "a_old"), true);
+  assert.equal(doesTimelineContainEventId(items, "a_newer_on_disk"), false);
+  assert.equal(doesTimelineContainEventId(items, ""), false);
+  assert.equal(doesTimelineContainEventId(items, undefined), false);
 });

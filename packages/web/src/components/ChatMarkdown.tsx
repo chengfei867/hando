@@ -6,8 +6,10 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   useFileLinkContext,
+  type OpenCommitShaHandler,
   type OpenFileLinkHandler,
 } from "../utils/fileLinkContext.js";
+import { parseInlineCommitShaReference } from "../utils/gitCommitHelpers.js";
 import {
   allowSafeAndFileUrlTransform,
   parseFileLinkHref,
@@ -40,12 +42,14 @@ function InlineCodeToken({
   rawText,
   isZh,
   onOpenFileLink,
+  onOpenCommitSha,
   children,
   codeProps,
 }: {
   rawText: string;
   isZh: boolean;
   onOpenFileLink?: OpenFileLinkHandler;
+  onOpenCommitSha?: OpenCommitShaHandler;
   children: React.ReactNode;
   codeProps: React.HTMLAttributes<HTMLElement>;
 }) {
@@ -133,6 +137,85 @@ function InlineCodeToken({
     );
   }
 
+  const commitSha =
+    !isInsideLink && !inlineFileRef && onOpenCommitSha
+      ? parseInlineCommitShaReference(rawText)
+      : null;
+
+  if (commitSha && onOpenCommitSha) {
+    const tooltipTitle = isZh
+      ? "点击在右侧「代码变更 · 最近提交」审阅此提交"
+      : "Click to inspect commit in Recent Commits";
+
+    return (
+      <Tooltip
+        title={<Box sx={{ whiteSpace: "pre-line", fontSize: 11.5 }}>{tooltipTitle}</Box>}
+        enterDelay={300}
+      >
+        <Box
+          component="code"
+          data-hando-inline-commit="true"
+          role="button"
+          tabIndex={0}
+          onClick={(e: React.MouseEvent<HTMLElement>) => {
+            const sel =
+              typeof window !== "undefined" ? window.getSelection()?.toString() : "";
+            if (sel) return;
+            e.preventDefault();
+            e.stopPropagation();
+            onOpenCommitSha(commitSha);
+          }}
+          onKeyDown={(e: React.KeyboardEvent<HTMLElement>) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenCommitSha(commitSha);
+            }
+          }}
+          sx={{
+            fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+            fontSize: "0.86em",
+            px: 0.75,
+            py: 0.15,
+            borderRadius: "6px",
+            cursor: "pointer",
+            color: (t) => (t.palette.mode === "dark" ? "#C4B5FD" : "#5B21B6"),
+            border: "1px solid",
+            borderColor: (t) =>
+              t.palette.mode === "dark"
+                ? "rgba(196, 181, 253, 0.28)"
+                : "rgba(109, 40, 217, 0.22)",
+            bgcolor: (t) =>
+              t.palette.mode === "dark"
+                ? "rgba(139, 92, 246, 0.11)"
+                : "rgba(109, 40, 217, 0.055)",
+            textDecoration: "underline",
+            textDecorationColor: (t) =>
+              t.palette.mode === "dark"
+                ? "rgba(196, 181, 253, 0.36)"
+                : "rgba(109, 40, 217, 0.28)",
+            textUnderlineOffset: "2.5px",
+            transition:
+              "background-color 140ms ease, border-color 140ms ease, text-decoration-color 140ms ease",
+            "&:hover": {
+              borderColor: (t) =>
+                t.palette.mode === "dark" ? "#A78BFA" : "#7C3AED",
+              textDecorationColor: (t) =>
+                t.palette.mode === "dark" ? "#A78BFA" : "#7C3AED",
+              bgcolor: (t) =>
+                t.palette.mode === "dark"
+                  ? "rgba(139, 92, 246, 0.20)"
+                  : "rgba(109, 40, 217, 0.115)",
+            },
+          }}
+          {...codeProps}
+        >
+          {children}
+        </Box>
+      </Tooltip>
+    );
+  }
+
   return (
     <Box
       component="code"
@@ -160,7 +243,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   isZh = true,
   subtle = false,
 }: ChatMarkdownProps) {
-  const { onOpenFileLink } = useFileLinkContext();
+  const { onOpenFileLink, onOpenCommitSha } = useFileLinkContext();
 
   const components = useMemo<Components>(
     () => ({
@@ -283,6 +366,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
               rawText={rawText}
               isZh={isZh}
               onOpenFileLink={onOpenFileLink}
+              onOpenCommitSha={onOpenCommitSha}
               codeProps={props}
             >
               {children}
@@ -352,7 +436,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
         );
       },
     }),
-    [onCopy, isZh, onOpenFileLink],
+    [onCopy, isZh, onOpenFileLink, onOpenCommitSha],
   );
 
   return (

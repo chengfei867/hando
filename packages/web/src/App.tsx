@@ -106,6 +106,7 @@ import type { SubagentSyncedPayload } from "./components/SubagentInspectorDrawer
 import type { StageSizeMode } from "./components/TerminalPane.js";
 import {
   buildSessionMarkdown,
+  doesTimelineContainEventId,
   downloadSessionMarkdown,
   matchTimelineItems,
   resolveTimelineSearchJump,
@@ -382,6 +383,10 @@ export function App() {
   const [stageTab, setStageTab] = useState<StageTab>("browser");
   const [terminalAutoLaunchSignal, setTerminalAutoLaunchSignal] = useState(0);
   const [fileOpenRequest, setFileOpenRequest] = useState<FileOpenRequest | null>(null);
+  const [commitOpenRequest, setCommitOpenRequest] = useState<{
+    sha: string;
+    seq: number;
+  } | null>(null);
 
   const [harnesses, setHarnesses] = useState<HarnessDetectionResult[]>([]);
   const [harnessModels, setHarnessModels] = useState<HarnessModelConfig>({});
@@ -464,6 +469,7 @@ export function App() {
     rawQuery: string;
     eventId: string;
     snippetMatchText?: string;
+    hadInitialMatch?: boolean;
   } | null>(null);
   const [promptTemplates, setPromptTemplates] = useState<PromptTemplate[]>(() =>
     mergeWithBuiltinTemplates(readFallbackCustomTemplates()),
@@ -1663,12 +1669,16 @@ export function App() {
           pendingJump.snippetMatchText,
         );
         const matchedNow = matchTimelineItems(groupedTimeline, resolved.effectiveQuery);
-        if (pendingJump.eventId && matchedNow.length === 0) {
+        const hasTargetEvent = pendingJump.eventId
+          ? doesTimelineContainEventId(groupedTimeline, pendingJump.eventId)
+          : true;
+        if (pendingJump.eventId && (!hasTargetEvent || matchedNow.length === 0)) {
           pendingSearchEventTargetRef.current = {
             taskId: selectedTask.id,
             rawQuery: pendingJump.query,
             eventId: pendingJump.eventId,
             snippetMatchText: pendingJump.snippetMatchText,
+            hadInitialMatch: matchedNow.length > 0,
           };
         } else {
           pendingSearchEventTargetRef.current = null;
@@ -1707,6 +1717,7 @@ export function App() {
   useEffect(() => {
     const target = pendingSearchEventTargetRef.current;
     if (!target || !chatSearchOpen || selectedTask?.id !== target.taskId) return;
+    const hasTargetEvent = doesTimelineContainEventId(groupedTimeline, target.eventId);
     const resolved = resolveTimelineSearchJump(
       groupedTimeline,
       target.rawQuery,
@@ -1714,8 +1725,16 @@ export function App() {
       target.snippetMatchText,
     );
     const matchedNow = matchTimelineItems(groupedTimeline, resolved.effectiveQuery);
-    if (matchedNow.length > 0) {
+    if (hasTargetEvent) {
       pendingSearchEventTargetRef.current = null;
+      if (matchedNow.length > 0) {
+        shouldAutoScrollRef.current = false;
+        setChatSearchQuery(resolved.effectiveQuery);
+        setChatSearchOrdinal(resolved.ordinal);
+        setSearchStepTick((v) => v + 1);
+      }
+    } else if (!target.hadInitialMatch && matchedNow.length > 0) {
+      target.hadInitialMatch = true;
       shouldAutoScrollRef.current = false;
       setChatSearchQuery(resolved.effectiveQuery);
       setChatSearchOrdinal(resolved.ordinal);
@@ -2050,7 +2069,6 @@ export function App() {
 
       if (selectedTaskIdRef.current === hit.taskId) {
         pendingSearchJumpRef.current = null;
-        pendingSearchEventTargetRef.current = null;
         setSelectedTaskId(hit.taskId);
         if (cleanQuery) {
           const targetItems = groupTimelineEvents(
@@ -2062,12 +2080,29 @@ export function App() {
             hit.eventId,
             snippetMatchText,
           );
+          const matchedNow = matchTimelineItems(targetItems, resolved.effectiveQuery);
+          const hasTargetEvent = hit.eventId
+            ? doesTimelineContainEventId(targetItems, hit.eventId)
+            : true;
+          if (hit.eventId && (!hasTargetEvent || matchedNow.length === 0)) {
+            pendingSearchEventTargetRef.current = {
+              taskId: hit.taskId,
+              rawQuery: cleanQuery,
+              eventId: hit.eventId,
+              snippetMatchText,
+              hadInitialMatch: matchedNow.length > 0,
+            };
+          } else {
+            pendingSearchEventTargetRef.current = null;
+          }
           shouldAutoScrollRef.current = false;
           setChatSearchQuery(resolved.effectiveQuery);
           setChatSearchOrdinal(resolved.ordinal);
           setChatSearchOpen(true);
           setChatSearchFocusSignal((v) => v + 1);
           setSearchStepTick((v) => v + 1);
+        } else {
+          pendingSearchEventTargetRef.current = null;
         }
       } else {
         pendingSearchJumpRef.current = cleanQuery
@@ -2483,9 +2518,29 @@ export function App() {
     [],
   );
 
+  const handleOpenCommitSha = useCallback((sha: string) => {
+    const cleanSha = sha.trim().toLowerCase();
+    if (!cleanSha) return;
+    setInspectorState(null);
+    setHasOpenedStage(true);
+    setStageOpen(true);
+    setStageTab("diff");
+    setCommitOpenRequest((prev) => ({
+      sha: cleanSha,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  }, []);
+
+  const handleConsumeCommitOpenRequest = useCallback((seq: number) => {
+    setCommitOpenRequest((curr) => (curr?.seq === seq ? null : curr));
+  }, []);
+
   const fileLinkContextValue = useMemo(
-    () => ({ onOpenFileLink: handleOpenFileLink }),
-    [handleOpenFileLink],
+    () => ({
+      onOpenFileLink: handleOpenFileLink,
+      onOpenCommitSha: handleOpenCommitSha,
+    }),
+    [handleOpenFileLink, handleOpenCommitSha],
   );
 
   const handleCiteFileInChat = useCallback((citationText: string) => {
@@ -4973,6 +5028,8 @@ export function App() {
                             : workspaceRoot
                         }
                         worktreePath={stageTask?.worktreePath}
+                        openCommitRequest={commitOpenRequest}
+                        onConsumeOpenCommitRequest={handleConsumeCommitOpenRequest}
                         onRefresh={() =>
                           void loadGitSnapshot(
                             stageTask

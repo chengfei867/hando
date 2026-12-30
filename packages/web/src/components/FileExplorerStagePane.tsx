@@ -319,7 +319,9 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   const modifiedFiles = useMemo(
     () =>
       !selectedFilePath && !parsedSearch.fileQuery.trim()
-        ? matchedFiles.filter((f) => Boolean(f.status)).slice(0, 8)
+        ? matchedFiles
+            .filter((f) => Boolean(f.status && f.status !== "D"))
+            .slice(0, 8)
         : [],
     [selectedFilePath, parsedSearch.fileQuery, matchedFiles],
   );

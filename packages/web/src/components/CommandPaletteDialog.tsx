@@ -1064,6 +1064,12 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
   }, [visualItems, query, trimmedQuery, activeIndex]);
 
   useEffect(() => {
+    const shiftedByPreservedSelection =
+      activeIndex !== effectiveActiveIndex &&
+      selectedItemIdRef.current.rawQuery === query &&
+      selectedItemIdRef.current.isNonContent &&
+      Boolean(selectedItemIdRef.current.itemId);
+
     if (activeIndex !== effectiveActiveIndex) {
       setActiveIndex(effectiveActiveIndex);
     }
@@ -1074,18 +1080,17 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       itemId: currentItem?.id ?? null,
       isNonContent: Boolean(currentItem && currentItem.group !== "content"),
     };
-  }, [query, trimmedQuery, visualItems, activeIndex, effectiveActiveIndex]);
 
-  useEffect(() => {
-    if (!keyboardNavRef.current) return;
-    keyboardNavRef.current = false;
-    const container = listRef.current;
-    if (!container) return;
-    const el = container.querySelector<HTMLElement>(
-      `[data-cmd-idx="${effectiveActiveIndex}"]`,
-    );
-    el?.scrollIntoView({ block: "nearest" });
-  }, [effectiveActiveIndex]);
+    if (keyboardNavRef.current || shiftedByPreservedSelection) {
+      keyboardNavRef.current = false;
+      const container = listRef.current;
+      if (!container) return;
+      const el = container.querySelector<HTMLElement>(
+        `[data-palette-idx="${effectiveActiveIndex}"]`,
+      );
+      el?.scrollIntoView({ block: "nearest" });
+    }
+  }, [query, trimmedQuery, visualItems, activeIndex, effectiveActiveIndex]);
 
   function selectIndexManually(nextIdx: number) {
     const nextItem = visualItems[nextIdx];
@@ -1283,6 +1288,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
                     return (
                       <Stack
                         key={item.id}
+                        data-palette-idx={flatIdx}
                         data-cmd-idx={flatIdx}
                         direction="row"
                         alignItems="center"

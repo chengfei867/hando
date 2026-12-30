@@ -417,11 +417,13 @@ async function scanWorkspaceCandidatesUncached(resolvedCwd: string): Promise<Wor
           status = "?";
         }
       }
+      if (status === "D") continue;
       candidates.push(status ? { path: p, status } : { path: p });
     }
 
-    // Include staged deletions or status entries no longer returned by ls-files --cached
+    // Include readable status entries not returned by ls-files --cached (excluding deleted files)
     for (const [dirtyPath, dirtyStatus] of statusByRelPath.entries()) {
+      if (dirtyStatus === "D") continue;
       if (!seen.has(dirtyPath) && !dirtyPath.endsWith("/")) {
         seen.add(dirtyPath);
         candidates.push({ path: dirtyPath, status: dirtyStatus });
@@ -503,17 +505,28 @@ export async function listWorkspaceFiles(options: {
     ? Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(rawLimit)))
     : DEFAULT_LIST_LIMIT;
 
-  const candidates = await getWorkspaceCandidatesCached(resolvedCwd);
+  const candidates = (await getWorkspaceCandidatesCached(resolvedCwd)).filter(
+    (entry) => entry.status !== "D",
+  );
 
-  const query = options.query?.trim() ?? "";
+  const rawQuery = options.query ?? "";
+  const cleanQuery = rawQuery.trim().replace(/^@+/, "").replace(/^\.\//, "").replace(/\\/g, "/");
   let selected: WorkspaceFileEntry[];
 
-  if (!query) {
-    selected = candidates.slice(0, limit);
+  if (!cleanQuery) {
+    const dirtyFirst = [...candidates].sort((a, b) => {
+      const aChanged = Boolean(a.status);
+      const bChanged = Boolean(b.status);
+      if (aChanged !== bChanged) {
+        return aChanged ? -1 : 1;
+      }
+      return a.path.localeCompare(b.path);
+    });
+    selected = dirtyFirst.slice(0, limit);
   } else {
     const scored: Array<{ entry: WorkspaceFileEntry; score: number }> = [];
     for (const entry of candidates) {
-      const score = scoreWorkspaceFileMatch(entry.path, query);
+      const score = scoreWorkspaceFileMatch(entry.path, rawQuery);
       if (score !== null) {
         scored.push({ entry, score });
       }

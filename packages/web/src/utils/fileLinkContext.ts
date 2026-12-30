@@ -6,8 +6,11 @@ export type OpenFileLinkHandler = (
   endLine?: number,
 ) => void;
 
+export type OpenCommitShaHandler = (sha: string) => void;
+
 export interface FileLinkContextValue {
   onOpenFileLink?: OpenFileLinkHandler;
+  onOpenCommitSha?: OpenCommitShaHandler;
 }
 
 export const FileLinkContext = createContext<FileLinkContextValue>({});

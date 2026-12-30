@@ -53,9 +53,12 @@ Hando automatically discovers and tracks parallel subagents spawned by parent se
 ### 4-Tab Right Stage (`Side` / `Wide` / `Fullscreen`)
 1. **Browser (`浏览器`)**: Persistent CDP Chromium screencast with built-in `hando-browser` MCP tools. Click **Take Over (`人工接管`)** to log in or complete complex UI interactions directly in the canvas, then **Hand Back (`交还给 Agent`)** without losing cookies or DOM state.
 2. **Terminal (`终端`)**: Keep-alive `xterm.js` PTY shell for running native agent TUIs or zsh commands without C++ addon compilation.
-3. **Diff (`代码变更`)**: Per-file dual-line-number Git Diff reviewer covering modified, staged, renamed, deleted, and untracked files, with collapsible hunks and 1-click **"Ask Agent to Review"**.
-4. **Files (`代码浏览`)**: Fast workspace code viewer with fuzzy file search and syntax-aligned line numbers:
-   - Click any **`file:///...#L10-L25`** file link pill rendered in chat replies to open the `Files` stage scrolled and highlighted directly on lines `10–25`.
+3. **Diff (`代码变更`) — 2-Mode Workbench (`未提交变更` ↔ `最近提交`)**:
+   - **Working Tree (`未提交变更`)**: Per-file dual-line-number Git Diff reviewer covering modified, staged, renamed, deleted, and untracked files, with collapsible hunks and 1-click **"Review Changes"**.
+   - **Recent Commits (`最近提交`)**: Inspect the last 20 Git commits, commit metadata/diffstat overview, and per-file dual-line diffs even after an Agent commits its changes and leaves a clean working tree — plus 1-click **"Ask Agent to Review Commit" (`请 Agent 审查此提交`)**.
+   - **Clickable Inline Commit `sha` Pills in Chat**: Click any backticked commit hash in chat (e.g. `` `302e658` ``) to open `代码变更 · 最近提交` focused directly on that commit's diff.
+4. **Files (`代码浏览`) & Clickable Inline `file:line` Pills in Chat**: Fast workspace code viewer with fuzzy file search (`:line` / `file:line` quick jump) and syntax-aligned line numbers:
+   - Click any backticked **`path/to/file.ts:120`** inline code pill or **`file:///...#L10-L25`** file link pill rendered in chat replies to open `代码浏览` (`Files`) scrolled and highlighted directly on line `120` (or lines `10–25`).
    - Click a line number (or **`Shift+Click`** a second line number to select a range) and click **Cite in Chat (`引用到对话`)** to insert `` `path/to/file.ts#L10-L25` `` straight into the composer.
 
 > **Resilient Panel Isolation**: The Right Stage, Fork Compare Arena, and Subagent Inspector Drawer are each wrapped in an isolated `PanelErrorBoundary` so an unexpected render error in any panel offers a 1-click **Reload Panel (`重新加载面板`)** recovery card without affecting your active session.

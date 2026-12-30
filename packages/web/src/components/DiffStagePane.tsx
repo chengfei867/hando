@@ -61,6 +61,8 @@ interface DiffStagePaneProps {
   git: GitSnapshotData | null;
   workspacePath?: string;
   worktreePath?: string;
+  openCommitRequest?: { sha: string; seq: number } | null;
+  onConsumeOpenCommitRequest?: (seq: number) => void;
   onRefresh: () => void;
   onRequestAgentReview?: (promptText: string) => void;
   onRequestCommitReview?: (citationPrompt: string) => void;
@@ -120,6 +122,12 @@ function getStatusBadgeMeta(
         bgDark: "rgba(253, 214, 99, 0.15)",
       };
   }
+}
+
+function fShaMatches(fullOrShortSha: string | undefined, selectedLower: string): boolean {
+  if (!fullOrShortSha) return false;
+  const lower = fullOrShortSha.toLowerCase();
+  return lower === selectedLower || lower.startsWith(selectedLower) || selectedLower.startsWith(lower);
 }
 
 export function splitFilePath(filePath: string): { dir: string; base: string } {
@@ -388,6 +396,8 @@ export function DiffStagePane({
   git,
   workspacePath,
   worktreePath,
+  openCommitRequest,
+  onConsumeOpenCommitRequest,
   onRefresh,
   onRequestAgentReview,
   onRequestCommitReview,
@@ -418,6 +428,7 @@ export function DiffStagePane({
   const [selectedCommitState, setSelectedCommitState] = useState<{
     workspacePath: string;
     sha: string;
+    explicit?: boolean;
   } | null>(null);
   const [commitDetailState, setCommitDetailState] = useState<{
     workspacePath: string;
@@ -452,6 +463,8 @@ export function DiffStagePane({
   const copyTimerRef = useRef<number | null>(null);
   const copyShaTimerRef = useRef<number | null>(null);
   const copyCommitDiffTimerRef = useRef<number | null>(null);
+  const lastHandledCommitSeqRef = useRef<number>(0);
+  const commitListScrollRef = useRef<HTMLDivElement | null>(null);
 
   const effectiveWorkspacePath = workspacePath || worktreePath || git?.repoPath || "";
   const commitReviewHandler = onRequestCommitReview ?? onRequestAgentReview;
@@ -462,22 +475,53 @@ export function DiffStagePane({
     selectedCommitState?.workspacePath === effectiveWorkspacePath
       ? selectedCommitState.sha
       : null;
-  const activeCommitDetail =
-    commitDetailState?.workspacePath === effectiveWorkspacePath &&
-    commitDetailState?.sha === selectedCommitSha
+  const activeCommitDetail = useMemo(() => {
+    if (
+      !commitDetailState ||
+      commitDetailState.workspacePath !== effectiveWorkspacePath ||
+      !selectedCommitSha
+    ) {
+      return null;
+    }
+    const selLower = selectedCommitSha.toLowerCase();
+    const stateShaLower = commitDetailState.sha.toLowerCase();
+    const detailShaLower = commitDetailState.data.sha.toLowerCase();
+    return stateShaLower === selLower ||
+      detailShaLower === selLower ||
+      detailShaLower.startsWith(selLower) ||
+      selLower.startsWith(detailShaLower)
       ? commitDetailState.data
       : null;
-  const selectedCommitFile =
-    selectedCommitFileState?.workspacePath === effectiveWorkspacePath &&
-    selectedCommitFileState?.sha === selectedCommitSha
+  }, [commitDetailState, effectiveWorkspacePath, selectedCommitSha]);
+  const selectedCommitFile = useMemo(() => {
+    if (
+      !selectedCommitFileState ||
+      selectedCommitFileState.workspacePath !== effectiveWorkspacePath ||
+      !selectedCommitSha
+    ) {
+      return null;
+    }
+    const fSha = selectedCommitFileState.sha.toLowerCase();
+    const sel = selectedCommitSha.toLowerCase();
+    return fSha === sel || sel.startsWith(fSha) || fSha.startsWith(sel)
       ? selectedCommitFileState.file
       : null;
-  const activeCommitFileDiff =
-    commitFileDiffState?.workspacePath === effectiveWorkspacePath &&
-    commitFileDiffState?.sha === selectedCommitSha &&
-    commitFileDiffState?.file === selectedCommitFile
+  }, [selectedCommitFileState, effectiveWorkspacePath, selectedCommitSha]);
+  const activeCommitFileDiff = useMemo(() => {
+    if (
+      !commitFileDiffState ||
+      commitFileDiffState.workspacePath !== effectiveWorkspacePath ||
+      !selectedCommitSha ||
+      commitFileDiffState.file !== selectedCommitFile
+    ) {
+      return null;
+    }
+    const dSha = commitFileDiffState.sha.toLowerCase();
+    const sel = selectedCommitSha.toLowerCase();
+    return dSha === sel || sel.startsWith(dSha) || fShaMatches(commitFileDiffState.data.sha, sel)
       ? commitFileDiffState.data
       : null;
+  }, [commitFileDiffState, effectiveWorkspacePath, selectedCommitSha, selectedCommitFile]);
 
   const isGitAvailable = Boolean(
     (git &&
@@ -496,6 +540,44 @@ export function DiffStagePane({
       }
     };
   }, []);
+
+  // Handle external inline commit-SHA click requests from chat messages
+  useEffect(() => {
+    if (!openCommitRequest || openCommitRequest.seq <= 0) return;
+    if (openCommitRequest.seq === lastHandledCommitSeqRef.current) return;
+    if (!effectiveWorkspacePath) return;
+    const reqSha = openCommitRequest.sha.trim().toLowerCase();
+    if (!reqSha) return;
+
+    lastHandledCommitSeqRef.current = openCommitRequest.seq;
+    setMode("commits");
+    setCommitsListCollapsed(false);
+    setSelectedCommitFileState(null);
+    setCommitFileFilter("");
+
+    const commits = commitLog?.commits ?? [];
+    const matched = commits.find((c) => fShaMatches(c.sha, reqSha));
+    setSelectedCommitState({
+      workspacePath: effectiveWorkspacePath,
+      sha: matched ? matched.sha : reqSha,
+      explicit: true,
+    });
+    onConsumeOpenCommitRequest?.(openCommitRequest.seq);
+  }, [
+    openCommitRequest,
+    effectiveWorkspacePath,
+    commitLog?.commits,
+    onConsumeOpenCommitRequest,
+  ]);
+
+  // Keep the selected commit row scrolled into view in the Recent Commits list
+  useEffect(() => {
+    if (mode !== "commits" || commitsListCollapsed || !selectedCommitSha) return;
+    const container = commitListScrollRef.current;
+    if (!container) return;
+    const activeEl = container.querySelector<HTMLElement>('[data-active="true"]');
+    activeEl?.scrollIntoView({ block: "nearest" });
+  }, [mode, commitsListCollapsed, selectedCommitSha, commitLog?.commits.length]);
 
   // Normalize file details with seamless fallback to git.changedFiles
   const normalizedFiles = useMemo<GitChangedFile[]>(() => {
@@ -644,14 +726,19 @@ export function DiffStagePane({
         if (controller.signal.aborted) return;
         setCommitLogState({ workspacePath: targetWs, data: logData });
         setSelectedCommitState((prev) => {
-          if (logData.commits.length === 0) return null;
-          if (
-            prev &&
-            prev.workspacePath === targetWs &&
-            logData.commits.some((c) => c.sha === prev.sha)
-          ) {
-            return prev;
+          if (prev && prev.workspacePath === targetWs && prev.sha) {
+            const prevLower = prev.sha.toLowerCase();
+            const matched = logData.commits.find((c) => fShaMatches(c.sha, prevLower));
+            if (matched) {
+              return matched.sha === prev.sha
+                ? prev
+                : { workspacePath: targetWs, sha: matched.sha, explicit: prev.explicit };
+            }
+            if (prev.explicit) {
+              return prev;
+            }
           }
+          if (logData.commits.length === 0) return null;
           return { workspacePath: targetWs, sha: logData.commits[0].sha };
         });
         setLoadingCommitLog(false);
@@ -717,6 +804,14 @@ export function DiffStagePane({
       .then((detail) => {
         if (controller.signal.aborted) return;
         setBoundedCacheEntry(commitDetailCacheRef.current, cacheKey, detail, 40);
+        if (detail.sha && detail.sha !== targetSha) {
+          setBoundedCacheEntry(
+            commitDetailCacheRef.current,
+            `${targetWs}::${detail.sha}`,
+            detail,
+            40,
+          );
+        }
         setCommitDetailState({ workspacePath: targetWs, sha: targetSha, data: detail });
         setLoadingCommitDetail(false);
       })
@@ -849,8 +944,15 @@ export function DiffStagePane({
 
   const selectedCommitSummary = useMemo<GitCommitSummary | null>(() => {
     if (!selectedCommitSha || !commitLog) return null;
-    return commitLog.commits.find((c) => c.sha === selectedCommitSha) ?? null;
+    const selLower = selectedCommitSha.toLowerCase();
+    return commitLog.commits.find((c) => fShaMatches(c.sha, selLower)) ?? null;
   }, [commitLog, selectedCommitSha]);
+
+  const headerCommitBadge =
+    selectedCommitSummary ??
+    (activeCommitDetail
+      ? { shortSha: activeCommitDetail.shortSha, subject: activeCommitDetail.subject }
+      : null);
 
   const commitChangedFiles = activeCommitDetail?.changedFiles ?? [];
 
@@ -1985,7 +2087,7 @@ export function DiffStagePane({
                 {isZh ? "当前尚未关联本地工作区目录" : "No workspace directory selected"}
               </Typography>
             </Paper>
-          ) : loadingCommitLog && !commitLog ? (
+          ) : loadingCommitLog || (!commitLog && !commitLogError) ? (
             <Paper
               variant="outlined"
               sx={{
@@ -2098,7 +2200,7 @@ export function DiffStagePane({
                         ? `提交记录 (${commitLog.commits.length})`
                         : `Commits (${commitLog.commits.length})`}
                     </Typography>
-                    {selectedCommitSummary && (
+                    {headerCommitBadge && (
                       <Stack
                         direction="row"
                         spacing={0.55}
@@ -2122,7 +2224,7 @@ export function DiffStagePane({
                             flexShrink: 0,
                           }}
                         >
-                          {selectedCommitSummary.shortSha}
+                          {headerCommitBadge.shortSha}
                         </Box>
                         {commitsListCollapsed && (
                           <Typography
@@ -2131,7 +2233,7 @@ export function DiffStagePane({
                             noWrap
                             sx={{ fontSize: 11.5, minWidth: 0 }}
                           >
-                            {selectedCommitSummary.subject}
+                            {headerCommitBadge.subject}
                           </Typography>
                         )}
                       </Stack>
@@ -2169,10 +2271,13 @@ export function DiffStagePane({
                 </Stack>
 
                 {!commitsListCollapsed && (
-                  <Box sx={{ maxHeight: 148, overflowY: "auto", pr: 0.25 }}>
+                  <Box ref={commitListScrollRef} sx={{ maxHeight: 148, overflowY: "auto", pr: 0.25 }}>
                     <Stack spacing={0.35}>
                       {commitLog.commits.map((commit) => {
-                        const active = commit.sha === selectedCommitSha;
+                        const active = Boolean(
+                          selectedCommitSha &&
+                            fShaMatches(commit.sha, selectedCommitSha.toLowerCase()),
+                        );
                         const conciseTime = formatConciseCommitTimestamp(commit.authoredAt);
                         return (
                           <Stack

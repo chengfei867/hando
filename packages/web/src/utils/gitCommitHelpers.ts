@@ -55,6 +55,28 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
+const INLINE_COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/;
+const HAS_ASCII_DIGIT_RE = /[0-9]/;
+const HAS_HEX_LETTER_RE = /[a-f]/;
+
+/**
+ * Parses a backticked inline-code token into a Git commit SHA reference if and only if
+ * it is strictly 7..40 lowercase hex chars containing BOTH at least one ASCII digit (`0-9`)
+ * and at least one lowercase hex letter (`a-f`) — preventing false positives on pure numbers
+ * (`12345678`) and English words composed of letters a–f (`deadbeef`, `feedback`, `facade`).
+ */
+export function parseInlineCommitShaReference(
+  rawText: string | null | undefined,
+): string | null {
+  if (!rawText) return null;
+  const trimmed = rawText.trim();
+  if (!INLINE_COMMIT_SHA_RE.test(trimmed)) return null;
+  if (!HAS_ASCII_DIGIT_RE.test(trimmed) || !HAS_HEX_LETTER_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
 export function normalizeGitStatusCode(raw: unknown): GitFileStatusCode {
   if (typeof raw !== "string" || !raw.trim()) return "M";
   const upper = raw.trim().toUpperCase();

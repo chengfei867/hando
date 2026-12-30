@@ -450,6 +450,15 @@ export function matchTimelineItems(items: TimelineRenderItem[], rawQuery: string
   return matched;
 }
 
+export function doesTimelineContainEventId(
+  items: readonly TimelineRenderItem[],
+  targetEventId: string | undefined,
+): boolean {
+  const cleanId = targetEventId?.trim();
+  if (!cleanId) return false;
+  return items.some((item) => doesTimelineItemOwnEventId(item, cleanId));
+}
+
 function doesTimelineItemOwnEventId(
   item: TimelineRenderItem,
   targetEventId: string,
