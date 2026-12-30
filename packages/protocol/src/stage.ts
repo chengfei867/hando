@@ -8,7 +8,7 @@ import type {
   UnifiedEvent,
 } from "./session.js";
 
-export type StageTab = "browser" | "terminal" | "diff";
+export type StageTab = "browser" | "terminal" | "diff" | "files";
 
 export type GitFileStatusCode = "M" | "A" | "D" | "R" | "?";
 
@@ -28,6 +28,22 @@ export interface GitFileDiffResponse {
   additions: number;
   deletions: number;
   diff: string;
+}
+
+export interface WorkspaceFileEntry {
+  path: string;
+  status?: GitFileStatusCode;
+  size?: number;
+}
+
+export interface WorkspaceFileContentResponse {
+  path: string;
+  absPath: string;
+  language: string;
+  totalLines: number;
+  truncated: boolean;
+  isBinary: boolean;
+  content: string;
 }
 
 export type BrowserTakeoverMode = "agent" | "human";

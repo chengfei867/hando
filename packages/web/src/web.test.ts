@@ -20,6 +20,7 @@ import {
   sanitizeMarkdownFilename,
 } from "./utils/exportSessionMarkdown.js";
 import {
+  filterSubagents,
   formatSubagentActivity,
   formatSubagentStatus,
   getTaskSessionWatchKey,
@@ -28,6 +29,15 @@ import {
   shouldWatchTaskSession,
   summarizeSubagents,
 } from "./utils/subagentHelpers.js";
+import {
+  applyAtFileMention,
+  detectAtFileToken,
+  formatFileCitation,
+  formatRelativeWorkspacePath,
+  parseFileLinkHref,
+  sortWorkspaceTasks,
+  splitPathHighlightSegments,
+} from "./utils/workspaceFileHelpers.js";
 
 test("i18n: localizeQuotaSnapshot translates buckets, metrics, summaries, and notes accurately", () => {
   assert.equal(localizeQuotaSnapshot(undefined, false), undefined);
@@ -572,4 +582,238 @@ test("subagentHelpers: tracks active subagent status, watch eligibility, referen
   assert.equal(formatSubagentActivity(subDone, false), "Completed");
   assert.equal(formatSubagentActivity(subRunning, false), "edit_file: SubagentActivityBar.tsx");
   assert.equal(formatSubagentActivity(subFailed, true), "子任务执行异常中断");
+
+  // Massive subagent status & keyword filtering
+  const subKilled: SubagentSummary = {
+    ...subFailed,
+    id: "sub_4",
+    role: "Cancelled Worker",
+    status: "killed",
+  };
+  const pool = [subDone, subRunning, subFailed, subKilled];
+  assert.equal(filterSubagents(pool, "all", "", true).length, 4);
+  assert.deepEqual(
+    filterSubagents(pool, "running", "", true).map((s) => s.id),
+    ["sub_2"],
+  );
+  assert.deepEqual(
+    filterSubagents(pool, "completed", "", true).map((s) => s.id),
+    ["sub_1"],
+  );
+  assert.deepEqual(
+    filterSubagents(pool, "abnormal", "", true).map((s) => s.id),
+    ["sub_3", "sub_4"],
+  );
+  assert.deepEqual(
+    filterSubagents(pool, "all", "SubagentActivityBar", false).map((s) => s.id),
+    ["sub_2"],
+  );
+  assert.deepEqual(
+    filterSubagents(pool, "abnormal", "researcher", false).map((s) => s.id),
+    ["sub_3"],
+  );
+});
+
+test("parseFileLinkHref & formatFileCitation: parses file://...#L10-L25 links, decodes UTF-8 paths, and formats citations", () => {
+  const rangeLink = parseFileLinkHref(
+    "file:///Users/chengfei08/workspace/hando/packages/web/src/App.tsx#L10-L25",
+  );
+  assert.deepEqual(rangeLink, {
+    path: "/Users/chengfei08/workspace/hando/packages/web/src/App.tsx",
+    basename: "App.tsx",
+    startLine: 10,
+    endLine: 25,
+    lineLabel: "L10-L25",
+  });
+
+  const singleLine = parseFileLinkHref(
+    "file:///Users/chengfei08/workspace/hando/packages/web/src/main.tsx#L18",
+  );
+  assert.deepEqual(singleLine, {
+    path: "/Users/chengfei08/workspace/hando/packages/web/src/main.tsx",
+    basename: "main.tsx",
+    startLine: 18,
+    endLine: undefined,
+    lineLabel: "L18",
+  });
+
+  // URL-encoded spaces & Chinese filename + reversed line/column anchor (#L35C8-L12C2 -> 12..35)
+  const encodedReversed = parseFileLinkHref(
+    "file:///Users/dev/my%20workspace/src/%E4%BB%A3%E7%A0%81%E6%B5%8F%E8%A7%88.tsx#L35C8-L12C2",
+  );
+  assert.deepEqual(encodedReversed, {
+    path: "/Users/dev/my workspace/src/代码浏览.tsx",
+    basename: "代码浏览.tsx",
+    startLine: 12,
+    endLine: 35,
+    lineLabel: "L12-L35",
+  });
+
+  // Windows drive path & plain numeric range (#15-20)
+  const winLink = parseFileLinkHref("file:///C:/Users/dev/app.ts#15-20");
+  assert.deepEqual(winLink, {
+    path: "C:/Users/dev/app.ts",
+    basename: "app.ts",
+    startLine: 15,
+    endLine: 20,
+    lineLabel: "L15-L20",
+  });
+
+  // Plain file:// without hash
+  const plainFile = parseFileLinkHref("file://localhost/workspace/hando/README.md");
+  assert.deepEqual(plainFile, {
+    path: "/workspace/hando/README.md",
+    basename: "README.md",
+    startLine: undefined,
+    endLine: undefined,
+    lineLabel: undefined,
+  });
+
+  // Non-file links must return null so normal target="_blank" behavior is preserved
+  assert.equal(
+    parseFileLinkHref("https://github.com/org/repo/blob/main/src/App.tsx#L10-L25"),
+    null,
+  );
+  assert.equal(parseFileLinkHref("mailto:dev@example.com"), null);
+  assert.equal(parseFileLinkHref(""), null);
+  assert.equal(parseFileLinkHref(null), null);
+
+  assert.equal(
+    formatRelativeWorkspacePath(
+      "/Users/chengfei08/workspace/hando/packages/web/src/App.tsx",
+      "/Users/chengfei08/workspace/hando/",
+    ),
+    "packages/web/src/App.tsx",
+  );
+  assert.equal(
+    formatFileCitation("packages/web/src/App.tsx", { startLine: 10, endLine: 25 }),
+    "`packages/web/src/App.tsx#L10-L25`",
+  );
+  assert.equal(
+    formatFileCitation("packages/web/src/App.tsx", { startLine: 14, endLine: 14 }),
+    "`packages/web/src/App.tsx#L14`",
+  );
+  assert.equal(formatFileCitation("packages/web/src/App.tsx", null), "`packages/web/src/App.tsx`");
+});
+
+test("detectAtFileToken & applyAtFileMention: extracts @file cursor tokens accurately and replaces with backticked path", () => {
+  // Leading @ at start of input
+  assert.deepEqual(detectAtFileToken("@", 1), {
+    query: "",
+    start: 0,
+    end: 1,
+  });
+  assert.deepEqual(detectAtFileToken("@App.tsx", 8), {
+    query: "App.tsx",
+    start: 0,
+    end: 8,
+  });
+
+  // After space or newline, including mid-token caret
+  const midSentence = "请检查 @subagent 的筛选逻辑";
+  assert.deepEqual(detectAtFileToken(midSentence, 13), {
+    query: "subagent",
+    start: 4,
+    end: 13,
+  });
+  assert.deepEqual(detectAtFileToken(midSentence, 9), {
+    query: "suba",
+    start: 4,
+    end: 13,
+  });
+
+  const multiLine = "第一行说明\n@server.ts";
+  assert.deepEqual(detectAtFileToken(multiLine, multiLine.length), {
+    query: "server.ts",
+    start: 6,
+    end: 16,
+  });
+
+  // Must NOT trigger on emails, backticked tokens, @@ diff headers, or caret outside @token
+  assert.equal(detectAtFileToken("contact user@example.com", 24), null);
+  assert.equal(detectAtFileToken("已引用 `@App.tsx`", 13), null);
+  assert.equal(detectAtFileToken("@@ -10,4 +10,5 @@", 2), null);
+  assert.equal(detectAtFileToken(midSentence, 2), null);
+
+  // Replacement when @<query> is at end of input -> appends trailing space for smooth continuation
+  const atEndText = "请阅读 @App";
+  const endToken = detectAtFileToken(atEndText, atEndText.length);
+  const replacedEnd = applyAtFileMention(
+    atEndText,
+    endToken,
+    "packages/web/src/App.tsx",
+  );
+  assert.equal(replacedEnd.text, "请阅读 `packages/web/src/App.tsx` ");
+  assert.equal(replacedEnd.caretPos, replacedEnd.text.length);
+
+  // Replacement when followed by an existing space -> does not double-insert spaces
+  const midToken = detectAtFileToken(midSentence, 13);
+  const replacedMid = applyAtFileMention(
+    midSentence,
+    midToken,
+    "packages/web/src/components/SubagentActivityBar.tsx",
+  );
+  assert.equal(
+    replacedMid.text,
+    "请检查 `packages/web/src/components/SubagentActivityBar.tsx` 的筛选逻辑",
+  );
+  assert.equal(
+    replacedMid.text.slice(0, replacedMid.caretPos),
+    "请检查 `packages/web/src/components/SubagentActivityBar.tsx` ",
+  );
+
+  // Path highlight segmentation prefers filename basename match
+  const segs = splitPathHighlightSegments("packages/app-shell/src/App.tsx", "app");
+  assert.deepEqual(segs, [
+    { text: "packages/app-shell/src/", matched: false },
+    { text: "App", matched: true },
+    { text: ".tsx", matched: false },
+  ]);
+});
+
+test("sortWorkspaceTasks: prioritizes pinned sessions at top of workspace folders and command palette", () => {
+  const tasks = [
+    {
+      id: "t1",
+      title: "Unpinned Newest",
+      pinned: false,
+      updatedAt: "2026-12-30T04:00:00.000Z",
+    },
+    {
+      id: "t2",
+      title: "Pinned First",
+      pinned: true,
+      updatedAt: "2026-12-30T02:00:00.000Z",
+    },
+    {
+      id: "t3",
+      title: "Unpinned Older",
+      updatedAt: "2026-12-30T01:00:00.000Z",
+    },
+    {
+      id: "t4",
+      title: "Pinned Second",
+      pinned: true,
+      updatedAt: "2026-12-30T03:00:00.000Z",
+    },
+  ];
+
+  // Sidebar folder sort: pinned tasks move to top while preserving relative order within pinned & unpinned groups
+  const folderSorted = sortWorkspaceTasks(tasks);
+  assert.deepEqual(
+    folderSorted.map((t) => t.id),
+    ["t2", "t4", "t1", "t3"],
+  );
+
+  // Command palette sort with latestTimestampByTask: pinned tasks first (newest first), then unpinned (newest first)
+  const paletteSorted = sortWorkspaceTasks(tasks, {
+    t1: "2026-12-30T04:00:00.000Z",
+    t2: "2026-12-30T02:00:00.000Z",
+    t3: "2026-12-30T05:00:00.000Z",
+    t4: "2026-12-30T03:30:00.000Z",
+  });
+  assert.deepEqual(
+    paletteSorted.map((t) => t.id),
+    ["t4", "t2", "t3", "t1"],
+  );
 });

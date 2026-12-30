@@ -48,6 +48,7 @@ import { SessionWatcher } from "./session-watcher.js";
 import { StateStore } from "./store.js";
 import { discoverTaskSubagents, getSubagentTimeline } from "./subagent-inspector.js";
 import { renderTaskArchiveMarkdown, type TaskArchivePayload } from "./task-exporter.js";
+import { listWorkspaceFiles, readWorkspaceFile } from "./workspace-files.js";
 import { createTaskWorktree, removeTaskWorktree } from "./worktree-manager.js";
 
 export interface DaemonOptions {
@@ -808,6 +809,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
             decisions?: string[];
             deadEnds?: string[];
             title?: string;
+            pinned?: boolean;
           }>(req, maxJsonBodyBytes);
 
           if (body.activeHarnessId) {
@@ -817,6 +819,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           if (Array.isArray(body.decisions)) task.decisions = body.decisions;
           if (Array.isArray(body.deadEnds)) task.deadEnds = body.deadEnds;
           if (body.title?.trim()) task.title = body.title.trim();
+          if (typeof body.pinned === "boolean") task.pinned = body.pinned;
           task.updatedAt = new Date().toISOString();
           store.markDirty();
           broadcast({ type: "task_updated", task });
@@ -1009,6 +1012,41 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           contextLines: Number.isFinite(contextParam) ? contextParam : 3,
         });
         sendJson(res, 200, { fileDiff });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/workspace/files") {
+        const targetPath = url.searchParams.get("path")?.trim() || workspaceRoot;
+        if (!isTrustedWorkspacePath(targetPath, workspaceRoot, store.getTasks())) {
+          sendJson(res, 403, { error: "Untrusted workspace path" });
+          return;
+        }
+        const query = url.searchParams.get("q") ?? "";
+        const rawLimit = Number(url.searchParams.get("limit") ?? "150");
+        const limit = Number.isFinite(rawLimit) ? rawLimit : 150;
+        const files = await listWorkspaceFiles({
+          cwd: resolve(targetPath),
+          query,
+          limit,
+        });
+        sendJson(res, 200, { files });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/workspace/file") {
+        const targetPath = url.searchParams.get("path")?.trim() || workspaceRoot;
+        if (!isTrustedWorkspacePath(targetPath, workspaceRoot, store.getTasks())) {
+          sendJson(res, 403, { error: "Untrusted workspace path" });
+          return;
+        }
+        const fileParam = url.searchParams.get("file") ?? "";
+        const file = readWorkspaceFile({
+          cwd: resolve(targetPath),
+          file: fileParam,
+          workspaceRoot,
+          tasks: store.getTasks(),
+        });
+        sendJson(res, 200, { file });
         return;
       }
 

@@ -36,6 +36,7 @@ import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import PublicRoundedIcon from "@mui/icons-material/PublicRounded";
 import TerminalRoundedIcon from "@mui/icons-material/TerminalRounded";
 import DifferenceOutlinedIcon from "@mui/icons-material/DifferenceOutlined";
+import CodeRoundedIcon from "@mui/icons-material/CodeRounded";
 import CheckCircleOutlineRoundedIcon from "@mui/icons-material/CheckCircleOutlineRounded";
 import ReportProblemOutlinedIcon from "@mui/icons-material/ReportProblemOutlined";
 import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
@@ -82,7 +83,9 @@ import { ChatComposer, type ComposerMode, type DeliveryMode } from "./components
 import { ChatSearchBar } from "./components/ChatSearchBar.js";
 import { ChatTimeline, groupTimelineEvents } from "./components/ChatTimeline.js";
 import type { GitSnapshotData } from "./components/DiffStagePane.js";
+import type { FileOpenRequest } from "./components/FileExplorerStagePane.js";
 import { QuotaPopover, getQuotaColor } from "./components/QuotaPopover.js";
+import { FileLinkContext } from "./utils/fileLinkContext.js";
 import {
   mergeWithBuiltinTemplates,
   normalizeSlashCommand,
@@ -112,6 +115,11 @@ const LazyBrowserStagePane = lazy(() =>
 );
 const LazyDiffStagePane = lazy(() =>
   import("./components/DiffStagePane.js").then((m) => ({ default: m.DiffStagePane })),
+);
+const LazyFileExplorerStagePane = lazy(() =>
+  import("./components/FileExplorerStagePane.js").then((m) => ({
+    default: m.FileExplorerStagePane,
+  })),
 );
 const LazyForkArenaView = lazy(() =>
   import("./components/ForkArenaView.js").then((m) => ({ default: m.ForkArenaView })),
@@ -341,9 +349,11 @@ export function App() {
   const [stageOpen, setStageOpen] = useState(false);
   const [hasOpenedStage, setHasOpenedStage] = useState(false);
   const [hasOpenedTerminal, setHasOpenedTerminal] = useState(false);
+  const [hasOpenedFiles, setHasOpenedFiles] = useState(false);
   const [stageSize, setStageSize] = useState<StageSizeMode>("side");
   const [stageTab, setStageTab] = useState<StageTab>("browser");
   const [terminalAutoLaunchSignal, setTerminalAutoLaunchSignal] = useState(0);
+  const [fileOpenRequest, setFileOpenRequest] = useState<FileOpenRequest | null>(null);
 
   const [harnesses, setHarnesses] = useState<HarnessDetectionResult[]>([]);
   const [harnessModels, setHarnessModels] = useState<HarnessModelConfig>({});
@@ -373,7 +383,7 @@ export function App() {
   forkGroupsRef.current = forkGroups;
   const [activeArenaGroupId, setActiveArenaGroupId] = useState<string | null>(null);
   const [composerDraftSignal, setComposerDraftSignal] = useState<
-    { seq: number; text: string } | undefined
+    { seq: number; text: string; append?: boolean } | undefined
   >(undefined);
   const [selectedTaskId, setSelectedTaskId] = useState<string>(() => readSavedTaskId());
   const [workspaceRoot, setWorkspaceRoot] = useState<string>("");
@@ -871,6 +881,12 @@ export function App() {
       setHasOpenedTerminal(true);
     }
   }, [stageOpen, stageTab, terminalAutoLaunchSignal]);
+
+  useEffect(() => {
+    if ((stageOpen && stageTab === "files") || fileOpenRequest !== null) {
+      setHasOpenedFiles(true);
+    }
+  }, [stageOpen, stageTab, fileOpenRequest]);
 
   useEffect(() => {
     if (activeArenaGroupId && forkGroups.length > 0 && !activeArenaGroup) {
@@ -1684,6 +1700,44 @@ export function App() {
     }
   }, []);
 
+  const handleTogglePinTask = useCallback(async (taskId: string) => {
+    const current = tasksRef.current.find((t) => t.id === taskId);
+    if (!current) return;
+    const prevPinned = Boolean(current.pinned);
+    const nextPinned = !prevPinned;
+    setTasks((prev) =>
+      prev.map((t) => (t.id === taskId ? { ...t, pinned: nextPinned } : t)),
+    );
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ pinned: nextPinned }),
+      });
+      if (!res.ok) {
+        throw new Error("Toggle pin failed");
+      }
+      const data = (await res.json()) as { task: TaskWorkspace };
+      setTasks((prev) => prev.map((t) => (t.id === data.task.id ? data.task : t)));
+      setToast(
+        nextPinned
+          ? isZhRef.current
+            ? "已置顶会话"
+            : "Session pinned"
+          : isZhRef.current
+            ? "已取消置顶"
+            : "Session unpinned",
+      );
+    } catch {
+      setTasks((prev) =>
+        prev.map((t) => (t.id === taskId ? { ...t, pinned: prevPinned } : t)),
+      );
+      setToast(
+        isZhRef.current ? "更新置顶状态失败" : "Failed to update pin status",
+      );
+    }
+  }, []);
+
   const handleDeleteTask = useCallback(
     async (taskId: string) => {
       const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, { method: "DELETE" });
@@ -1856,6 +1910,53 @@ export function App() {
       isZhRef.current
         ? "已填入审查指令，确认后按 Enter 即可发送"
         : "Review prompt inserted into composer — press Enter to send",
+    );
+  }, []);
+
+  const handleOpenFileLink = useCallback(
+    (targetPath: string, startLine?: number, endLine?: number) => {
+      if (!targetPath) return;
+      setInspectorState(null);
+      setHasOpenedStage(true);
+      setHasOpenedFiles(true);
+      setStageOpen(true);
+      setStageTab("files");
+      setFileOpenRequest((prev) => ({
+        seq: (prev?.seq ?? 0) + 1,
+        targetPath,
+        startLine,
+        endLine,
+      }));
+    },
+    [],
+  );
+
+  const fileLinkContextValue = useMemo(
+    () => ({ onOpenFileLink: handleOpenFileLink }),
+    [handleOpenFileLink],
+  );
+
+  const handleCiteFileInChat = useCallback((citationText: string) => {
+    setStageSize((curr) => (curr === "fullscreen" ? "side" : curr));
+    setActiveArenaGroupId((currArena) => {
+      if (currArena) {
+        const grp = forkGroupsRef.current.find((g) => g.id === currArena);
+        const preferredId = grp?.winnerTaskId || grp?.leftTaskId;
+        if (preferredId) {
+          setSelectedTaskId(preferredId);
+        }
+      }
+      return null;
+    });
+    setComposerDraftSignal((prev) => ({
+      seq: (prev?.seq ?? 0) + 1,
+      text: citationText,
+      append: true,
+    }));
+    setToast(
+      isZhRef.current
+        ? `已引用 ${citationText} 到输入框`
+        : `Cited ${citationText} in composer`,
     );
   }, []);
 
@@ -2407,6 +2508,7 @@ export function App() {
   return (
     <ThemeProvider theme={theme}>
       <CssBaseline />
+      <FileLinkContext.Provider value={fileLinkContextValue}>
 
       <Box
         sx={{
@@ -3144,6 +3246,7 @@ export function App() {
                     scanningHarnesses={scanningHarnesses}
                     expandAllSignal={expandAllSignal}
                     onSelectTask={handleSelectTask}
+                    onTogglePinTask={handleTogglePinTask}
                     onRenameTask={handleRenameTask}
                     onDeleteTask={handleDeleteTask}
                     onBatchDeleteTasks={handleBatchDeleteTasks}
@@ -3737,9 +3840,14 @@ export function App() {
                 />
               )}
 
-              {/* Isolated composer with per-session drafts, slash templates, and stable props */}
+              {/* Isolated composer with per-session drafts, slash templates, @file mentions, and stable props */}
               <ChatComposer
                 taskId={selectedTask?.id ?? ""}
+                workspacePath={
+                  selectedTask
+                    ? selectedTask.worktreePath || selectedTask.repoPath
+                    : workspaceRoot
+                }
                 disabled={!selectedTask}
                 isTaskRunning={isTaskRunning}
                 harnessLabel={
@@ -3817,33 +3925,48 @@ export function App() {
                   <Tabs
                     value={stageTab}
                     onChange={(_, v: StageTab) => setStageTab(v)}
+                    variant="scrollable"
+                    scrollButtons="auto"
+                    allowScrollButtonsMobile
                     sx={{
                       flex: 1,
+                      minWidth: 0,
                       minHeight: 46,
                       "& .MuiTab-root": {
                         minHeight: 46,
-                        fontSize: 13,
-                        px: 1.5,
+                        minWidth: 0,
+                        fontSize: 12.5,
+                        px: 1.1,
+                        whiteSpace: "nowrap",
+                      },
+                      "& .MuiTab-iconWrapper": {
+                        mr: 0.55,
                       },
                     }}
                   >
                     <Tab
                       value="browser"
-                      icon={<PublicRoundedIcon sx={{ fontSize: 16 }} />}
+                      icon={<PublicRoundedIcon sx={{ fontSize: 15.5 }} />}
                       iconPosition="start"
                       label={isZh ? "共享浏览器" : "Browser"}
                     />
                     <Tab
                       value="terminal"
-                      icon={<TerminalRoundedIcon sx={{ fontSize: 16 }} />}
+                      icon={<TerminalRoundedIcon sx={{ fontSize: 15.5 }} />}
                       iconPosition="start"
                       label={isZh ? "交互终端" : "Terminal"}
                     />
                     <Tab
                       value="diff"
-                      icon={<DifferenceOutlinedIcon sx={{ fontSize: 16 }} />}
+                      icon={<DifferenceOutlinedIcon sx={{ fontSize: 15.5 }} />}
                       iconPosition="start"
                       label={isZh ? "代码变更" : "Diff"}
+                    />
+                    <Tab
+                      value="files"
+                      icon={<CodeRoundedIcon sx={{ fontSize: 15.5 }} />}
+                      iconPosition="start"
+                      label={isZh ? "代码浏览" : "Files"}
                     />
                   </Tabs>
 
@@ -4052,6 +4175,37 @@ export function App() {
                         isZh={isZh}
                       />
                     </Suspense>
+                  )}
+
+                  {(hasOpenedFiles || stageTab === "files") && (
+                    <Box
+                      sx={{
+                        display: stageTab === "files" ? "flex" : "none",
+                        flexDirection: "column",
+                        flex: 1,
+                        minHeight: 0,
+                      }}
+                    >
+                      <Suspense
+                        fallback={
+                          <Box sx={{ flex: 1, display: "grid", placeItems: "center" }}>
+                            <CircularProgress size={22} />
+                          </Box>
+                        }
+                      >
+                        <LazyFileExplorerStagePane
+                          workspacePath={
+                            stageTask
+                              ? stageTask.worktreePath || stageTask.repoPath
+                              : workspaceRoot
+                          }
+                          openFileRequest={fileOpenRequest}
+                          onCiteInChat={handleCiteFileInChat}
+                          onCopy={(text) => void copyText(text)}
+                          isZh={isZh}
+                        />
+                      </Suspense>
+                    </Box>
                   )}
                 </Box>
               </Paper>
@@ -4272,6 +4426,7 @@ export function App() {
               isZh={isZh}
               getHarnessLabel={getHarnessLabel}
               onSelectTask={handleSelectTask}
+              onTogglePinTask={(id) => void handleTogglePinTask(id)}
               onNewTask={() => {
                 setNewTaskPreset({
                   harnessId: selectedTask?.activeHarnessId,
@@ -4390,6 +4545,7 @@ export function App() {
           </Paper>
         </Snackbar>
       </Box>
+      </FileLinkContext.Provider>
     </ThemeProvider>
   );
 }

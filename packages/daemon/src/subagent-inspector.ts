@@ -13,7 +13,7 @@ import type {
 import { reparseExternalSession } from "./session-importer.js";
 
 const ACTIVE_WINDOW_MS = 15 * 60 * 1000;
-const MAX_INSPECT_BYTES = 35 * 1024 * 1024;
+const MAX_INSPECT_BYTES = 96 * 1024 * 1024;
 const CODEX_INDEX_TTL_MS = 4000;
 
 export function cleanSubagentArgString(val: unknown): string | undefined {
@@ -92,6 +92,14 @@ function truncatePreview(raw: string, maxChars = 90): string {
 }
 
 function formatToolCallActivity(toolName: string, rawArgs: unknown): string {
+  if (toolName.toLowerCase() === "exec" && typeof rawArgs === "string") {
+    const cmdMatch = rawArgs.match(/cmd\s*:\s*"((?:\\.|[^"\\])+)"/);
+    if (cmdMatch?.[1]) {
+      const unescaped = cleanSubagentArgString(`"${cmdMatch[1]}"`) ?? cmdMatch[1];
+      return `${toolName}: ${truncatePreview(unescaped, 72)}`;
+    }
+  }
+
   const args = parseJsonObjectArg(rawArgs);
   if (!args) {
     if (typeof rawArgs === "string" && rawArgs.trim()) {
@@ -202,7 +210,10 @@ interface CodexRolloutEntry {
   threadId: string;
   sessionId: string;
   parentThreadId?: string;
+  recipient?: string;
+  taskNameHint?: string;
   roleHint?: string;
+  turnTrigger?: string;
   startedAt?: string;
 }
 
@@ -211,9 +222,47 @@ let codexCachedDirKey = "";
 let codexCachedAt = 0;
 let codexCachedList: CodexRolloutEntry[] = [];
 
-function getCodexSessionsRoots(extraDir?: string): string[] {
+function expandCodexParentSearchDirs(extraPathOrDir?: string): string[] {
+  if (!extraPathOrDir || !existsSync(extraPathOrDir)) return [];
+  let baseDir: string;
+  try {
+    const resolved = resolve(extraPathOrDir);
+    baseDir = statSync(resolved).isDirectory() ? resolved : dirname(resolved);
+  } catch {
+    return [];
+  }
+
+  const dirs: string[] = [baseDir];
+  // If parent rollout lives inside a YYYY/MM/DD folder, include adjacent date folders
+  // (cross-midnight / cross-month / cross-year) as well as the sessions root ancestor.
+  const dateMatch = baseDir.match(/^(.*)[\\/](\d{4})[\\/](\d{2})[\\/](\d{2})$/);
+  if (dateMatch) {
+    const sessionsRoot = dateMatch[1];
+    const year = Number(dateMatch[2]);
+    const month = Number(dateMatch[3]);
+    const day = Number(dateMatch[4]);
+    for (const offset of [-1, 0, 1, 2, 3]) {
+      const dt = new Date(Date.UTC(year, month - 1, day + offset));
+      const yyyy = String(dt.getUTCFullYear()).padStart(4, "0");
+      const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+      const dd = String(dt.getUTCDate()).padStart(2, "0");
+      const candidate = join(sessionsRoot, yyyy, mm, dd);
+      if (existsSync(candidate)) {
+        dirs.push(candidate);
+      }
+    }
+    if (sessionsRoot && existsSync(sessionsRoot)) {
+      dirs.push(sessionsRoot);
+    }
+  }
+  return dirs;
+}
+
+function getCodexSessionsRoots(extraPathOrDir?: string): string[] {
   const roots: string[] = [];
-  if (extraDir && existsSync(extraDir)) roots.push(resolve(extraDir));
+  for (const d of expandCodexParentSearchDirs(extraPathOrDir)) {
+    roots.push(resolve(d));
+  }
   const envDir = process.env.HANDO_CODEX_SESSIONS_DIR?.trim();
   if (envDir && existsSync(envDir)) roots.push(resolve(envDir));
   const defaultDir = join(homedir(), ".codex", "sessions");
@@ -221,7 +270,12 @@ function getCodexSessionsRoots(extraDir?: string): string[] {
   return Array.from(new Set(roots));
 }
 
-function collectRecentJsonlFiles(dir: string, maxDepth = 4, depth = 0): string[] {
+function collectRecentJsonlFiles(
+  dir: string,
+  maxDepth = 4,
+  depth = 0,
+  maxFiles = 450,
+): string[] {
   if (depth > maxDepth || !existsSync(dir)) return [];
   const results: string[] = [];
   let names: string[];
@@ -237,19 +291,21 @@ function collectRecentJsonlFiles(dir: string, maxDepth = 4, depth = 0): string[]
     try {
       const st = statSync(full);
       if (st.isDirectory()) {
-        results.push(...collectRecentJsonlFiles(full, maxDepth, depth + 1));
+        const remaining = maxFiles - results.length;
+        if (remaining <= 0) break;
+        results.push(...collectRecentJsonlFiles(full, maxDepth, depth + 1, remaining));
       } else if (name.endsWith(".jsonl")) {
         results.push(full);
       }
     } catch {
       // ignore
     }
-    if (results.length >= 160) break;
+    if (results.length >= maxFiles) break;
   }
   return results;
 }
 
-function readHeadChunk(filePath: string, maxBytes = 8192): string {
+function readHeadChunk(filePath: string, maxBytes = 24576): string {
   let fd: number | undefined;
   try {
     fd = openSync(filePath, "r");
@@ -269,6 +325,28 @@ function readHeadChunk(filePath: string, maxBytes = 8192): string {
   }
 }
 
+function extractRecipientFromAgentMessagePayload(
+  payload: Record<string, unknown>,
+): string | undefined {
+  if (typeof payload.recipient === "string" && payload.recipient.trim()) {
+    const rec = payload.recipient.trim();
+    if (rec !== "/root") return rec;
+  }
+  if (Array.isArray(payload.content)) {
+    for (const block of payload.content) {
+      if (!block || typeof block !== "object") continue;
+      const text = (block as { text?: unknown }).text;
+      if (typeof text === "string") {
+        const m = text.match(/^Task name:\s*(\S+)/m);
+        if (m?.[1] && m[1].trim() !== "/root") {
+          return m[1].trim();
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 function inspectCodexRolloutHeader(filePath: string): CodexRolloutEntry | null {
   let st;
   try {
@@ -281,45 +359,98 @@ function inspectCodexRolloutHeader(filePath: string): CodexRolloutEntry | null {
     return prev;
   }
 
-  const head = readHeadChunk(filePath, 10240);
+  const INITIAL_HEAD_BYTES = 24 * 1024;
+  const CHILD_EXTENDED_HEAD_BYTES = 384 * 1024;
+  let head = readHeadChunk(filePath, Math.min(st.size || INITIAL_HEAD_BYTES, INITIAL_HEAD_BYTES));
   if (!head) return null;
 
   let threadId = basename(filePath, ".jsonl");
   let sessionId = threadId;
   let parentThreadId: string | undefined;
+  let recipient: string | undefined;
+  let taskNameHint: string | undefined;
   let roleHint: string | undefined;
+  let turnTrigger: string | undefined;
   let startedAt: string | undefined;
 
-  const lines = head.split(/\r?\n/);
-  for (let i = 0; i < Math.min(lines.length, 10); i++) {
-    const line = lines[i].trim();
-    if (!line) continue;
-    try {
-      const obj = JSON.parse(line) as Record<string, unknown>;
-      if (obj.type === "session_meta" && obj.payload && typeof obj.payload === "object") {
-        const p = obj.payload as Record<string, unknown>;
-        if (typeof p.id === "string" && p.id.trim()) threadId = p.id.trim();
-        if (typeof p.session_id === "string" && p.session_id.trim()) sessionId = p.session_id.trim();
-        if (typeof p.parent_thread_id === "string" && p.parent_thread_id.trim()) {
-          parentThreadId = p.parent_thread_id.trim();
+  let sawSessionMeta = false;
+  const parseHeadLines = (chunk: string, maxLines: number) => {
+    const lines = chunk.split(/\r?\n/);
+    for (let i = 0; i < Math.min(lines.length, maxLines); i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      try {
+        const obj = JSON.parse(line) as Record<string, unknown>;
+        const p =
+          obj.payload && typeof obj.payload === "object"
+            ? (obj.payload as Record<string, unknown>)
+            : undefined;
+        if (obj.type === "session_meta" && p) {
+          // Forked Codex subagent rollouts place the child's own session_meta on line 0
+          // followed by the inherited parent's session_meta on line 1 — never let line 1 overwrite line 0!
+          if (!sawSessionMeta) {
+            sawSessionMeta = true;
+            if (typeof p.id === "string" && p.id.trim()) threadId = p.id.trim();
+            if (typeof p.session_id === "string" && p.session_id.trim()) sessionId = p.session_id.trim();
+            if (typeof p.parent_thread_id === "string" && p.parent_thread_id.trim()) {
+              parentThreadId = p.parent_thread_id.trim();
+            }
+            if (typeof p.agent_nickname === "string" && p.agent_nickname.trim()) {
+              roleHint = p.agent_nickname.trim();
+            } else if (typeof p.agent_role === "string" && p.agent_role.trim()) {
+              roleHint = p.agent_role.trim();
+            }
+            if (typeof p.timestamp === "string" && p.timestamp.trim()) {
+              startedAt = p.timestamp.trim();
+            } else if (typeof obj.timestamp === "string" && obj.timestamp.trim()) {
+              startedAt = obj.timestamp.trim();
+            }
+          }
+        } else if (obj.type === "event_msg" && p && p.type === "task_started") {
+          const attr =
+            p.turn_attribution && typeof p.turn_attribution === "object"
+              ? (p.turn_attribution as Record<string, unknown>)
+              : undefined;
+          if (!turnTrigger && typeof attr?.turn_trigger === "string" && attr.turn_trigger.trim()) {
+            turnTrigger = attr.turn_trigger.trim();
+          }
+        } else if (obj.type === "response_item" && p && p.type === "agent_message") {
+          if (!recipient) {
+            const extracted = extractRecipientFromAgentMessagePayload(p);
+            if (extracted) {
+              recipient = extracted;
+              taskNameHint = extracted.replace(/^\/root\//, "");
+              if (!roleHint) roleHint = extracted;
+            }
+          }
+        } else if (!roleHint && line.includes("<multi_agent_role>")) {
+          const m = line.match(/<multi_agent_role>You are `([^`]+)`/);
+          if (m?.[1]) roleHint = m[1].trim();
         }
-        if (typeof p.agent_nickname === "string" && p.agent_nickname.trim()) {
-          roleHint = p.agent_nickname.trim();
-        } else if (typeof p.agent_role === "string" && p.agent_role.trim()) {
-          roleHint = p.agent_role.trim();
-        }
-        if (typeof p.timestamp === "string" && p.timestamp.trim()) {
-          startedAt = p.timestamp.trim();
-        } else if (typeof obj.timestamp === "string" && obj.timestamp.trim()) {
-          startedAt = obj.timestamp.trim();
-        }
-      } else if (!roleHint && line.includes("<multi_agent_role>")) {
-        const m = line.match(/<multi_agent_role>You are `([^`]+)`/);
-        if (m?.[1]) roleHint = m[1].trim();
+      } catch {
+        // ignore truncated line at boundary of head chunk
       }
-    } catch {
-      // ignore truncated line at boundary of head chunk
     }
+  };
+
+  parseHeadLines(head, 30);
+
+  // Real Codex collaboration child rollouts carry ~100KB-280KB of developer preamble / tool definitions
+  // in lines 2-10 before the first `agent_message` (line ~12-30). Expand head scan ONLY for child files
+  // with parent_thread_id that haven't resolved their recipient yet; result is cached by (mtimeMs, size).
+  if (parentThreadId && !recipient && st.size > INITIAL_HEAD_BYTES) {
+    sawSessionMeta = false;
+    head = readHeadChunk(filePath, Math.min(st.size, CHILD_EXTENDED_HEAD_BYTES));
+    if (head) {
+      parseHeadLines(head, 65);
+    }
+  }
+
+  if (!taskNameHint && roleHint) {
+    taskNameHint = roleHint.replace(/^\/root\//, "");
+  }
+  if (!roleHint && turnTrigger) {
+    roleHint = turnTrigger;
   }
 
   const entry: CodexRolloutEntry = {
@@ -329,16 +460,19 @@ function inspectCodexRolloutHeader(filePath: string): CodexRolloutEntry | null {
     threadId,
     sessionId,
     parentThreadId,
+    recipient,
+    taskNameHint,
     roleHint,
+    turnTrigger,
     startedAt,
   };
   codexHeaderByFile.set(filePath, entry);
   return entry;
 }
 
-function getIndexedCodexRollouts(extraDir?: string): CodexRolloutEntry[] {
-  const roots = getCodexSessionsRoots(extraDir);
-  const key = roots.join(delimiter);
+function getIndexedCodexRollouts(extraPathOrDir?: string): CodexRolloutEntry[] {
+  const roots = getCodexSessionsRoots(extraPathOrDir);
+  const key = [...roots].sort().join(delimiter);
   const now = Date.now();
   if (key === codexCachedDirKey && now - codexCachedAt < CODEX_INDEX_TTL_MS) {
     return codexCachedList;
@@ -347,7 +481,7 @@ function getIndexedCodexRollouts(extraDir?: string): CodexRolloutEntry[] {
   const files = new Set<string>();
   for (const root of roots) {
     for (const f of collectRecentJsonlFiles(root, 4)) {
-      files.add(f);
+      files.add(resolve(f));
     }
   }
 
@@ -356,7 +490,11 @@ function getIndexedCodexRollouts(extraDir?: string): CodexRolloutEntry[] {
     const parsed = inspectCodexRolloutHeader(f);
     if (parsed) entries.push(parsed);
   }
-  entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  entries.sort((a, b) => {
+    const ta = a.startedAt ? Date.parse(a.startedAt) || a.mtimeMs : a.mtimeMs;
+    const tb = b.startedAt ? Date.parse(b.startedAt) || b.mtimeMs : b.mtimeMs;
+    return ta - tb;
+  });
   codexCachedDirKey = key;
   codexCachedAt = now;
   codexCachedList = entries;
@@ -416,9 +554,16 @@ export function resolveTaskSessionOrigins(task: TaskWorkspace): ImportedSessionO
 
   const codexSid = task.harnessSessions?.codex;
   if (codexSid) {
-    const found = getIndexedCodexRollouts().find(
-      (e) => e.threadId === codexSid || e.sessionId === codexSid || e.filePath.includes(codexSid),
-    );
+    const rollouts = getIndexedCodexRollouts();
+    const found =
+      rollouts.find(
+        (e) =>
+          !e.parentThreadId &&
+          (e.threadId === codexSid || e.sessionId === codexSid || e.filePath.includes(codexSid)),
+      ) ??
+      rollouts.find(
+        (e) => e.threadId === codexSid || e.filePath.includes(codexSid),
+      );
     pushOrigin("codex", codexSid, found?.filePath);
   }
 
@@ -1114,6 +1259,47 @@ interface CodexChildInspection {
   currentActivity?: string;
 }
 
+function extractPlainAgentMessagePayloadText(payload: Record<string, unknown>): {
+  isInbound: boolean;
+  body: string;
+} {
+  const author = typeof payload.author === "string" ? payload.author.trim() : "";
+  const recipient = typeof payload.recipient === "string" ? payload.recipient.trim() : "";
+  let rawText = "";
+  if (typeof payload.message === "string") {
+    rawText = payload.message.trim();
+  } else if (Array.isArray(payload.content)) {
+    rawText = payload.content
+      .map((b) =>
+        b && typeof b === "object" && typeof (b as { text?: unknown }).text === "string"
+          ? (b as { text: string }).text.trim()
+          : "",
+      )
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+  } else if (typeof payload.content === "string") {
+    rawText = payload.content.trim();
+  }
+
+  const msgTypeMatch = rawText.match(/^Message Type:\s*([^\r\n]+)/m);
+  const msgType =
+    msgTypeMatch?.[1]?.trim() ||
+    (typeof payload.message_type === "string" ? payload.message_type.trim() : "");
+  const payloadIdx = rawText.indexOf("Payload:");
+  let body = payloadIdx >= 0 ? rawText.slice(payloadIdx + "Payload:".length).trim() : rawText;
+  if (body.startsWith("gAAAAAB") && !body.includes(" ")) {
+    body = "";
+  }
+
+  const isInbound =
+    msgType === "NEW_TASK" ||
+    (msgType !== "FINAL_ANSWER" &&
+      ((author === "/root" && recipient !== "/root") || (!author && Boolean(recipient) && recipient !== "/root")));
+
+  return { isInbound, body };
+}
+
 function inspectCodexChildRollout(filePath: string): CodexChildInspection {
   let st;
   let raw: string;
@@ -1137,7 +1323,10 @@ function inspectCodexChildRollout(filePath: string): CodexChildInspection {
     };
   }
 
-  let stepCount = 0;
+  let parsedLineCount = 0;
+  let eventTurnSteps = 0;
+  let responseTurnSteps = 0;
+  let toolAndReasoningSteps = 0;
   let model: string | undefined;
   let lastLifecycle: "started" | "completed" | "aborted" | undefined;
   let pendingToolName: string | undefined;
@@ -1153,7 +1342,7 @@ function inspectCodexChildRollout(filePath: string): CodexChildInspection {
     } catch {
       continue;
     }
-    stepCount++;
+    parsedLineCount++;
 
     const payload = (obj.payload && typeof obj.payload === "object"
       ? obj.payload
@@ -1162,27 +1351,70 @@ function inspectCodexChildRollout(filePath: string): CodexChildInspection {
     if (obj.type === "turn_context" && typeof payload.model === "string" && payload.model.trim()) {
       model = payload.model.trim();
     } else if (obj.type === "event_msg") {
-      if (payload.type === "task_started") {
+      if (payload.type === "thread_settings_applied") {
+        const ts =
+          payload.thread_settings && typeof payload.thread_settings === "object"
+            ? (payload.thread_settings as Record<string, unknown>)
+            : undefined;
+        if (typeof ts?.model === "string" && ts.model.trim()) {
+          model = ts.model.trim();
+        }
+      } else if (payload.type === "task_started") {
         lastLifecycle = "started";
       } else if (payload.type === "task_complete") {
         lastLifecycle = "completed";
         pendingToolName = undefined;
+        if (typeof payload.last_agent_message === "string" && payload.last_agent_message.trim()) {
+          lastAssistantMessage = payload.last_agent_message.trim();
+        }
       } else if (payload.type === "turn_aborted") {
         lastLifecycle = "aborted";
+      } else if (
+        payload.type === "user_message" &&
+        typeof payload.message === "string" &&
+        payload.message.trim()
+      ) {
+        eventTurnSteps++;
+      } else if (
+        payload.type === "agent_reasoning" &&
+        typeof payload.text === "string" &&
+        payload.text.trim()
+      ) {
+        toolAndReasoningSteps++;
       } else if (
         payload.type === "agent_message" &&
         typeof payload.message === "string" &&
         payload.message.trim()
       ) {
+        eventTurnSteps++;
         lastAssistantMessage = payload.message.trim();
       }
     } else if (obj.type === "response_item") {
       if (payload.type === "function_call" && typeof payload.name === "string") {
+        toolAndReasoningSteps++;
         pendingToolName = payload.name;
         pendingToolSummary = formatToolCallActivity(payload.name, payload.arguments);
       } else if (payload.type === "function_call_output") {
         pendingToolName = undefined;
-      } else if (payload.type === "message" && payload.role === "assistant") {
+      } else if (payload.type === "custom_tool_call" && typeof payload.name === "string") {
+        toolAndReasoningSteps++;
+        pendingToolName = payload.name;
+        pendingToolSummary = formatToolCallActivity(
+          payload.name,
+          payload.input ?? payload.arguments,
+        );
+      } else if (payload.type === "custom_tool_call_output") {
+        pendingToolName = undefined;
+      } else if (payload.type === "reasoning") {
+        toolAndReasoningSteps++;
+      } else if (payload.type === "agent_message") {
+        const extracted = extractPlainAgentMessagePayloadText(payload);
+        responseTurnSteps++;
+        if (!extracted.isInbound && extracted.body) {
+          lastAssistantMessage = extracted.body;
+          pendingToolName = undefined;
+        }
+      } else if (payload.type === "message") {
         const content = Array.isArray(payload.content)
           ? payload.content
               .map((b) =>
@@ -1195,13 +1427,29 @@ function inspectCodexChildRollout(filePath: string): CodexChildInspection {
           : typeof payload.content === "string"
             ? payload.content
             : "";
-        if (content.trim()) {
-          lastAssistantMessage = content.trim();
+        const trimmedContent = content.trim();
+        if (payload.role === "assistant" && trimmedContent) {
+          responseTurnSteps++;
+          lastAssistantMessage = trimmedContent;
           pendingToolName = undefined;
+        } else if (
+          payload.role === "user" &&
+          trimmedContent &&
+          !trimmedContent.startsWith("<environment_context>") &&
+          !trimmedContent.startsWith("<permissions instructions>") &&
+          !trimmedContent.startsWith("<collaboration_mode>") &&
+          !trimmedContent.startsWith("# AGENTS.md instructions") &&
+          !trimmedContent.startsWith("<INSTRUCTIONS>")
+        ) {
+          responseTurnSteps++;
         }
       }
     }
   }
+
+  const meaningfulStepCount =
+    (eventTurnSteps > 0 ? eventTurnSteps : responseTurnSteps) + toolAndReasoningSteps;
+  const stepCount = meaningfulStepCount > 0 ? meaningfulStepCount : parsedLineCount;
 
   const isFresh = Date.now() - st.mtimeMs < ACTIVE_WINDOW_MS;
   let status: SubagentStatus;
@@ -1252,10 +1500,20 @@ function discoverCodexSubagents(
     return [];
   }
 
-  let parentThreadId = basename(parentSourcePath, ".jsonl");
+  const parentBaseName = basename(parentSourcePath, ".jsonl");
+  const parentThreadIds = new Set<string>([parentBaseName]);
+  const trailingUuidMatch = parentBaseName.match(
+    /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i,
+  );
+  if (trailingUuidMatch?.[1]) {
+    parentThreadIds.add(trailingUuidMatch[1]);
+  }
+
   const spawns: Array<{
     callId?: string;
+    itemId?: string;
     taskName: string;
+    shortTaskName: string;
     agentType?: string;
     prompt?: string;
     timestamp?: string;
@@ -1264,6 +1522,7 @@ function discoverCodexSubagents(
   }> = [];
   const spawnByCallId = new Map<string, (typeof spawns)[number]>();
 
+  let sawParentSessionMeta = false;
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -1279,33 +1538,47 @@ function discoverCodexSubagents(
       : {}) as Record<string, unknown>;
 
     if (obj.type === "session_meta") {
-      if (typeof payload.id === "string" && payload.id.trim()) {
-        parentThreadId = payload.id.trim();
-      } else if (typeof payload.session_id === "string" && payload.session_id.trim()) {
-        parentThreadId = payload.session_id.trim();
+      if (!sawParentSessionMeta) {
+        sawParentSessionMeta = true;
+        if (typeof payload.id === "string" && payload.id.trim()) {
+          parentThreadIds.add(payload.id.trim());
+        }
+        if (typeof payload.session_id === "string" && payload.session_id.trim()) {
+          parentThreadIds.add(payload.session_id.trim());
+        }
       }
       continue;
     }
 
-    if (obj.type === "response_item" && payload.type === "function_call" && payload.name === "spawn_agent") {
+    const fnName = typeof payload.name === "string" ? payload.name.trim() : "";
+    const isSpawnAgent =
+      fnName === "spawn_agent" || fnName === "collaboration.spawn_agent" || fnName.endsWith(".spawn_agent");
+
+    if (obj.type === "response_item" && payload.type === "function_call" && isSpawnAgent) {
       const args = parseJsonObjectArg(payload.arguments);
       const taskName =
         cleanSubagentArgString(args?.task_name) ??
         cleanSubagentArgString(args?.role) ??
         `subagent_${spawns.length + 1}`;
+      const shortTaskName = taskName.replace(/^\/root\//, "");
       const agentType = cleanSubagentArgString(args?.agent_type);
       const rawMsg = cleanSubagentArgString(args?.message) ?? cleanSubagentArgString(args?.prompt);
       // Skip encrypted opaque blobs (gAAAAAB...) when displaying prompt preview
       const prompt = rawMsg && !rawMsg.startsWith("gAAAAAB") ? rawMsg : undefined;
-      const callId =
-        typeof payload.call_id === "string"
-          ? payload.call_id
-          : typeof payload.id === "string"
-            ? payload.id
-            : undefined;
-      const item = { callId, taskName, agentType, prompt, timestamp: ts };
+      const callId = typeof payload.call_id === "string" ? payload.call_id : undefined;
+      const itemId = typeof payload.id === "string" ? payload.id : undefined;
+      const item = {
+        callId,
+        itemId,
+        taskName,
+        shortTaskName,
+        agentType,
+        prompt,
+        timestamp: ts,
+      };
       spawns.push(item);
       if (callId) spawnByCallId.set(callId, item);
+      if (itemId) spawnByCallId.set(itemId, item);
       continue;
     }
 
@@ -1317,15 +1590,22 @@ function discoverCodexSubagents(
         (callId ? spawnByCallId.get(callId) : undefined) ??
         spawns.find((s) => !s.outputTaskPath && !s.outputAgentId);
       if (target) {
-        if (typeof outObj.agent_id === "string") target.outputAgentId = outObj.agent_id.trim();
-        if (typeof outObj.task_name === "string") target.outputTaskPath = outObj.task_name.trim();
+        if (typeof outObj.agent_id === "string" && outObj.agent_id.trim()) {
+          target.outputAgentId = outObj.agent_id.trim();
+        }
+        if (typeof outObj.task_name === "string" && outObj.task_name.trim()) {
+          target.outputTaskPath = outObj.task_name.trim();
+        }
       }
     }
   }
 
-  const allRollouts = getIndexedCodexRollouts(dirname(parentSourcePath));
+  const resolvedParentPath = resolve(parentSourcePath);
+  const allRollouts = getIndexedCodexRollouts(parentSourcePath);
   const childRollouts = allRollouts.filter(
-    (e) => e.filePath !== resolve(parentSourcePath) && e.parentThreadId === parentThreadId,
+    (e) =>
+      resolve(e.filePath) !== resolvedParentPath &&
+      Boolean(e.parentThreadId && parentThreadIds.has(e.parentThreadId)),
   );
 
   if (spawns.length === 0 && childRollouts.length === 0) {
@@ -1333,28 +1613,84 @@ function discoverCodexSubagents(
   }
 
   const usedChildFiles = new Set<string>();
+  const matchedChildBySpawnIdx = new Map<number, CodexRolloutEntry>();
+  const allSpawnShortNames = new Set(spawns.map((s) => s.shortTaskName));
+
+  // Pass 1: Exact matching via outputAgentId or recipient / task_name (chronological 1-to-1)
+  for (let idx = 0; idx < spawns.length; idx++) {
+    const sp = spawns[idx];
+    const outputShort = sp.outputTaskPath?.replace(/^\/root\//, "");
+    const exactMatch = childRollouts.find((c) => {
+      if (usedChildFiles.has(c.filePath)) return false;
+      if (sp.outputAgentId && (c.threadId === sp.outputAgentId || c.filePath.includes(sp.outputAgentId))) {
+        return true;
+      }
+      if (sp.outputTaskPath && (c.recipient === sp.outputTaskPath || c.roleHint === sp.outputTaskPath)) {
+        return true;
+      }
+      if (
+        c.recipient &&
+        (c.recipient === `/root/${sp.shortTaskName}` ||
+          c.recipient === sp.taskName ||
+          c.recipient.endsWith(`/${sp.shortTaskName}`))
+      ) {
+        return true;
+      }
+      if (
+        c.taskNameHint &&
+        (c.taskNameHint === sp.shortTaskName || (outputShort && c.taskNameHint === outputShort))
+      ) {
+        return true;
+      }
+      if (
+        c.roleHint &&
+        (c.roleHint === sp.shortTaskName ||
+          c.roleHint === sp.taskName ||
+          c.roleHint.endsWith(`/${sp.shortTaskName}`))
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    if (exactMatch) {
+      usedChildFiles.add(exactMatch.filePath);
+      matchedChildBySpawnIdx.set(idx, exactMatch);
+    }
+  }
+
+  // Pass 2: Positional fallback only for spawns without exact match, skipping internal guardian_review
+  // or child files explicitly named for a different spawn.
+  for (let idx = 0; idx < spawns.length; idx++) {
+    if (matchedChildBySpawnIdx.has(idx)) continue;
+    const sp = spawns[idx];
+    const fallbackMatch = childRollouts.find((c) => {
+      if (usedChildFiles.has(c.filePath)) return false;
+      if (c.turnTrigger === "guardian_review" && !c.recipient) return false;
+      if (c.taskNameHint && c.taskNameHint !== sp.shortTaskName && allSpawnShortNames.has(c.taskNameHint)) {
+        return false;
+      }
+      return true;
+    });
+    if (fallbackMatch) {
+      usedChildFiles.add(fallbackMatch.filePath);
+      matchedChildBySpawnIdx.set(idx, fallbackMatch);
+    }
+  }
+
   const summaries: SubagentSummary[] = [];
 
   for (let idx = 0; idx < spawns.length; idx++) {
     const sp = spawns[idx];
-    const matchedChild =
-      childRollouts.find(
-        (c) =>
-          !usedChildFiles.has(c.filePath) &&
-          ((sp.outputAgentId && c.threadId === sp.outputAgentId) ||
-            (sp.outputTaskPath && c.roleHint === sp.outputTaskPath) ||
-            (c.roleHint &&
-              (c.roleHint === sp.taskName || c.roleHint.endsWith(`/${sp.taskName}`)))),
-      ) ?? childRollouts.find((c) => !usedChildFiles.has(c.filePath));
+    const matchedChild = matchedChildBySpawnIdx.get(idx);
 
     if (matchedChild) {
-      usedChildFiles.add(matchedChild.filePath);
       const inspected = inspectCodexChildRollout(matchedChild.filePath);
       summaries.push({
         id: matchedChild.threadId,
         parentTaskId,
         harnessId: "codex",
-        role: sp.taskName,
+        role: sp.shortTaskName || sp.taskName,
         typeName: sp.agentType,
         prompt: sp.prompt,
         status: inspected.status,
@@ -1368,10 +1704,10 @@ function discoverCodexSubagents(
     } else {
       const isFresh = Date.now() - parentMtimeMs < ACTIVE_WINDOW_MS;
       summaries.push({
-        id: sp.outputAgentId ?? `codex_sub_${idx + 1}_${sp.taskName}`,
+        id: sp.outputAgentId ?? `codex_sub_${idx + 1}_${sp.shortTaskName || sp.taskName}`,
         parentTaskId,
         harnessId: "codex",
-        role: sp.taskName,
+        role: sp.shortTaskName || sp.taskName,
         typeName: sp.agentType,
         prompt: sp.prompt,
         status: isFresh ? "running" : "completed",
@@ -1383,7 +1719,7 @@ function discoverCodexSubagents(
     }
   }
 
-  // Include any remaining child rollouts linked via parent_thread_id
+  // Include any remaining child rollouts linked via parent_thread_id (even if not explicitly matched above)
   for (const extra of childRollouts) {
     if (usedChildFiles.has(extra.filePath)) continue;
     const inspected = inspectCodexChildRollout(extra.filePath);
@@ -1391,7 +1727,10 @@ function discoverCodexSubagents(
       id: extra.threadId,
       parentTaskId,
       harnessId: "codex",
-      role: extra.roleHint?.replace(/^\/root\//, "") || `subagent_${extra.threadId.slice(0, 8)}`,
+      role:
+        extra.taskNameHint ||
+        extra.roleHint?.replace(/^\/root\//, "") ||
+        `subagent_${extra.threadId.slice(0, 8)}`,
       status: inspected.status,
       currentActivity: inspected.currentActivity,
       stepCount: inspected.stepCount,
@@ -1744,6 +2083,13 @@ export function getSubagentTimeline(
           type: "user_message",
           content: subagent.prompt,
         });
+      } else if (
+        subagent.prompt &&
+        events[0]?.type === "user_message" &&
+        events[0].content.startsWith("[") &&
+        events[0].content.includes("父会话委派子任务")
+      ) {
+        events[0] = { ...events[0], content: subagent.prompt };
       }
       return { subagent, events };
     }

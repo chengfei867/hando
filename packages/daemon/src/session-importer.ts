@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import type {
   ChatAttachment,
   DiscoveredExternalSession,
@@ -13,7 +13,7 @@ import type {
 } from "@hando/protocol";
 
 export const MAX_SYNCED_EVENTS = 160;
-const MAX_TRANSCRIPT_BYTES = 35 * 1024 * 1024;
+const MAX_TRANSCRIPT_BYTES = 96 * 1024 * 1024;
 const EXT_TO_MIME: Record<string, string> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -319,6 +319,115 @@ function isBoilerplateUserPrompt(text: string): boolean {
   );
 }
 
+function isCodexSubagentRolloutFast(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(8192);
+    const bytesRead = readSync(fd, buf, 0, 8192, 0);
+    if (bytesRead <= 0) return false;
+    const head = buf.subarray(0, bytesRead).toString("utf-8");
+    const firstLine = head.split(/\r?\n/)[0]?.trim();
+    if (!firstLine) return false;
+    const obj = JSON.parse(firstLine) as Record<string, unknown>;
+    if (obj.type === "session_meta" && obj.payload && typeof obj.payload === "object") {
+      const p = obj.payload as Record<string, unknown>;
+      return typeof p.parent_thread_id === "string" && p.parent_thread_id.trim().length > 0;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function isClaudeSubagentPath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, "/");
+  const parts = normalized.split("/");
+  const fileName = parts[parts.length - 1] ?? "";
+  const inSubagentsDir = parts.slice(0, -1).includes("subagents");
+  return inSubagentsDir && (fileName.startsWith("agent-") || fileName.endsWith(".jsonl"));
+}
+
+function parseCodexCollaborationAgentMessage(payload: Record<string, unknown>): {
+  direction: "inbound" | "outbound";
+  msgType?: string;
+  author: string;
+  recipient: string;
+  body: string;
+  hasEncryptedContent: boolean;
+} {
+  const author = typeof payload.author === "string" ? payload.author.trim() : "";
+  const recipient = typeof payload.recipient === "string" ? payload.recipient.trim() : "";
+  const hasEncryptedContent =
+    Array.isArray(payload.content) &&
+    payload.content.some(
+      (b) =>
+        Boolean(b && typeof b === "object") &&
+        ((b as Record<string, unknown>).type === "encrypted_content" ||
+          typeof (b as Record<string, unknown>).encrypted_content === "string"),
+    );
+
+  const rawText =
+    extractResponseItemText(payload.content) ||
+    (typeof payload.message === "string" ? payload.message.trim() : "");
+
+  const msgTypeMatch = rawText.match(/^Message Type:\s*([^\r\n]+)/m);
+  const msgType =
+    msgTypeMatch?.[1]?.trim() ||
+    (typeof payload.message_type === "string" ? payload.message_type.trim() : undefined);
+
+  const payloadIdx = rawText.indexOf("Payload:");
+  let body = payloadIdx >= 0 ? rawText.slice(payloadIdx + "Payload:".length).trim() : rawText.trim();
+  if (body.startsWith("gAAAAAB") && !body.includes(" ")) {
+    body = "";
+  }
+
+  let direction: "inbound" | "outbound";
+  if (msgType === "FINAL_ANSWER") {
+    direction = "outbound";
+  } else if (msgType === "NEW_TASK") {
+    direction = "inbound";
+  } else if (author === "/root" && recipient !== "/root") {
+    direction = "inbound";
+  } else if (author && author !== "/root") {
+    direction = "outbound";
+  } else if (recipient && recipient !== "/root") {
+    direction = "inbound";
+  } else {
+    direction = "outbound";
+  }
+
+  return {
+    direction,
+    msgType,
+    author,
+    recipient,
+    body,
+    hasEncryptedContent,
+  };
+}
+
+function summarizeCustomToolInput(toolName: string, rawInput: unknown): string {
+  if (toolName.toLowerCase() === "exec" && typeof rawInput === "string") {
+    const cmdMatch = rawInput.match(/cmd\s*:\s*"((?:\\.|[^"\\])+)"/);
+    if (cmdMatch?.[1]) {
+      const unescaped = unquoteJsonishString(`"${cmdMatch[1]}"`).replace(/\s+/g, " ").trim();
+      if (unescaped) {
+        return unescaped.length > 220 ? `${unescaped.slice(0, 220)}…` : unescaped;
+      }
+    }
+  }
+  return summarizeToolArgs(rawInput);
+}
+
 function parseCodexSessionFile(
   filePath: string,
   importedKeys: Set<string>,
@@ -350,12 +459,29 @@ function parseCodexSessionFile(
   const responseMsgList: UnifiedEvent[] = [];
   let pendingEventReasoning = "";
   let pendingResponseReasoning = "";
+  let sawSessionMeta = false;
 
   try {
     updatedAt = statSync(filePath).mtime.toISOString();
   } catch {
     // keep default
   }
+
+  const flushPendingResponseReasoningBeforeTool = (ts: string) => {
+    if (!isSubagent || !includeEvents || !pendingResponseReasoning) return;
+    responseMsgList.push({
+      id: `evt_sync_codex_r_${responseSeq++}`,
+      taskId: "",
+      harnessId: "codex",
+      timestamp: ts,
+      type: "assistant_message",
+      content: "",
+      thinking: pendingResponseReasoning,
+      model,
+      streaming: false,
+    });
+    pendingResponseReasoning = "";
+  };
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -374,11 +500,31 @@ function parseCodexSessionFile(
       : {}) as Record<string, unknown>;
 
     if (type === "session_meta") {
-      if (typeof payload.session_id === "string") externalId = payload.session_id;
-      else if (typeof payload.id === "string") externalId = payload.id;
-      if (typeof payload.cwd === "string" && payload.cwd.trim()) repoPath = payload.cwd.trim();
-      const git = payload.git as { branch?: unknown } | undefined;
-      if (git && typeof git.branch === "string") branch = git.branch;
+      if (!sawSessionMeta) {
+        sawSessionMeta = true;
+        if (
+          !isSubagent &&
+          typeof payload.parent_thread_id === "string" &&
+          payload.parent_thread_id.trim().length > 0
+        ) {
+          return null;
+        }
+        if (isSubagent) {
+          if (typeof payload.id === "string" && payload.id.trim()) externalId = payload.id.trim();
+          else if (typeof payload.session_id === "string" && payload.session_id.trim()) {
+            externalId = payload.session_id.trim();
+          }
+        } else {
+          if (typeof payload.session_id === "string" && payload.session_id.trim()) {
+            externalId = payload.session_id.trim();
+          } else if (typeof payload.id === "string" && payload.id.trim()) {
+            externalId = payload.id.trim();
+          }
+        }
+        if (typeof payload.cwd === "string" && payload.cwd.trim()) repoPath = payload.cwd.trim();
+        const git = payload.git as { branch?: unknown } | undefined;
+        if (git && typeof git.branch === "string") branch = git.branch;
+      }
       continue;
     }
 
@@ -390,7 +536,15 @@ function parseCodexSessionFile(
 
     if (type === "event_msg") {
       const pt = payload.type;
-      if (pt === "user_message" && typeof payload.message === "string" && payload.message.trim()) {
+      if (pt === "thread_settings_applied") {
+        const tsSettings =
+          payload.thread_settings && typeof payload.thread_settings === "object"
+            ? (payload.thread_settings as Record<string, unknown>)
+            : undefined;
+        if (typeof tsSettings?.model === "string" && tsSettings.model.trim()) {
+          model = tsSettings.model.trim();
+        }
+      } else if (pt === "user_message" && typeof payload.message === "string" && payload.message.trim()) {
         const text = payload.message.trim();
         if (!firstEventUserText) firstEventUserText = text;
         eventMsgCount++;
@@ -436,6 +590,7 @@ function parseCodexSessionFile(
       if (payload.type === "function_call" && typeof payload.name === "string") {
         const planSteps = extractPlanStepsFromTool(payload.name, payload.arguments);
         if (planSteps && includeEvents) {
+          flushPendingResponseReasoningBeforeTool(ts);
           const stepEvt: UnifiedEvent = {
             id: `evt_sync_codex_p_${eventSeq++}`,
             taskId: "",
@@ -447,6 +602,7 @@ function parseCodexSessionFile(
           eventMsgList.push(stepEvt);
           responseMsgList.push({ ...stepEvt, id: `evt_sync_codex_rp_${responseSeq++}` });
         } else if (isSubagent && includeEvents) {
+          flushPendingResponseReasoningBeforeTool(ts);
           const toolEvt: UnifiedEvent = {
             id: `evt_sync_codex_tc_${eventSeq++}`,
             taskId: "",
@@ -461,13 +617,78 @@ function parseCodexSessionFile(
         }
         continue;
       }
+
+      if (payload.type === "custom_tool_call" && typeof payload.name === "string") {
+        if (isSubagent && includeEvents) {
+          flushPendingResponseReasoningBeforeTool(ts);
+          const rawInput = payload.input ?? payload.arguments ?? payload.code;
+          const toolEvt: UnifiedEvent = {
+            id: `evt_sync_codex_ctc_${eventSeq++}`,
+            taskId: "",
+            harnessId: "codex",
+            timestamp: ts,
+            type: "tool_call",
+            toolName: payload.name,
+            inputSummary: summarizeCustomToolInput(payload.name, rawInput),
+          };
+          eventMsgList.push(toolEvt);
+          responseMsgList.push({ ...toolEvt, id: `evt_sync_codex_rctc_${responseSeq++}` });
+        }
+        continue;
+      }
+
+      if (isSubagent && payload.type === "agent_message") {
+        const parsedAgentMsg = parseCodexCollaborationAgentMessage(payload);
+        if (parsedAgentMsg.direction === "inbound") {
+          const text =
+            parsedAgentMsg.body ||
+            (parsedAgentMsg.hasEncryptedContent
+              ? `[${parsedAgentMsg.msgType ?? "NEW_TASK"}] 父会话委派子任务 (${parsedAgentMsg.recipient || "subagent"})`
+              : "");
+          if (text) {
+            if (!firstResponseUserText) firstResponseUserText = text;
+            responseMsgCount++;
+            pendingResponseReasoning = "";
+            if (includeEvents) {
+              responseMsgList.push({
+                id: `evt_sync_codex_r_${responseSeq++}`,
+                taskId: "",
+                harnessId: "codex",
+                timestamp: ts,
+                type: "user_message",
+                content: text,
+              });
+            }
+          }
+        } else if (parsedAgentMsg.body) {
+          responseMsgCount++;
+          if (includeEvents) {
+            responseMsgList.push({
+              id: `evt_sync_codex_r_${responseSeq++}`,
+              taskId: "",
+              harnessId: "codex",
+              timestamp: ts,
+              type: "assistant_message",
+              content: parsedAgentMsg.body,
+              thinking: pendingResponseReasoning || undefined,
+              model,
+              streaming: false,
+            });
+          }
+          pendingResponseReasoning = "";
+        }
+        continue;
+      }
+
       if (payload.type === "reasoning") {
         const summary = Array.isArray(payload.summary)
           ? payload.summary
               .map((s) => (s && typeof s === "object" && typeof (s as { text?: unknown }).text === "string" ? (s as { text: string }).text : ""))
               .filter(Boolean)
               .join("\n")
-          : "";
+          : typeof payload.text === "string"
+            ? payload.text.trim()
+            : "";
         if (summary) {
           pendingResponseReasoning = appendThinking(pendingResponseReasoning, summary);
         }
@@ -571,6 +792,10 @@ function parseClaudeSessionFile(
   includeEvents: boolean,
   isSubagent = false,
 ): ParsedExternalSession | null {
+  if (!isSubagent && isClaudeSubagentPath(filePath)) {
+    return null;
+  }
+
   let raw: string;
   try {
     const st = statSync(filePath);
@@ -810,6 +1035,7 @@ function parseAgyTranscriptFile(
   let repoPath: string | undefined;
   let model: string | undefined;
   let firstUserText = "";
+  let hasUserSourceRecord = false;
   let messageCount = 0;
   let seq = 0;
   let pendingThinking = "";
@@ -827,13 +1053,31 @@ function parseAgyTranscriptFile(
 
     const ts = typeof obj.created_at === "string" ? obj.created_at : updatedAt;
     const type = obj.type;
+    const source = typeof obj.source === "string" ? obj.source.trim() : undefined;
+
+    if (source !== undefined) {
+      if (source === "USER" || source.startsWith("USER_")) {
+        hasUserSourceRecord = true;
+      }
+    } else if (
+      type === "USER_INPUT" &&
+      typeof obj.content === "string" &&
+      !extractAgySubagentDispatchPrompt(obj.content)
+    ) {
+      hasUserSourceRecord = true;
+    }
 
     if (!repoPath) {
       const probe = JSON.stringify(obj).slice(0, 2000);
       repoPath = inferWorkspaceFromText(probe);
     }
 
-    if (type === "USER_INPUT" && typeof obj.content === "string" && obj.content.trim()) {
+    if (
+      type === "USER_INPUT" &&
+      typeof obj.content === "string" &&
+      obj.content.trim() &&
+      (isSubagent || source === undefined || source === "USER" || source.startsWith("USER_"))
+    ) {
       const stripped = stripPromptXmlWrappers(obj.content);
       const { cleanText, attachments } = stripInjectedImageNote(stripped);
       const displayText =
@@ -965,7 +1209,7 @@ function parseAgyTranscriptFile(
     }
   }
 
-  if (!isSubagent && (messageCount === 0 || !firstUserText)) return null;
+  if (!isSubagent && (!hasUserSourceRecord || messageCount === 0 || !firstUserText)) return null;
   if (isSubagent && messageCount === 0 && events.length === 0) return null;
 
   return {
@@ -1050,9 +1294,48 @@ export function reparseExternalSession(
   };
 }
 
+function collectClaudeProjectTopLevelJsonls(
+  projectDir: string,
+  projectFolderName: string,
+  maxDepth = 3,
+  depth = 0,
+): Array<{ path: string; folder: string; mtime: number }> {
+  if (depth > maxDepth || !existsSync(projectDir)) return [];
+  const results: Array<{ path: string; folder: string; mtime: number }> = [];
+  let names: string[];
+  try {
+    names = readdirSync(projectDir);
+  } catch {
+    return [];
+  }
+  for (const name of names) {
+    if (name === "subagents") continue;
+    const full = join(projectDir, name);
+    try {
+      const st = statSync(full);
+      if (st.isDirectory()) {
+        results.push(
+          ...collectClaudeProjectTopLevelJsonls(full, projectFolderName, maxDepth, depth + 1),
+        );
+      } else if (name.endsWith(".jsonl") && !isClaudeSubagentPath(full)) {
+        results.push({ path: full, folder: projectFolderName, mtime: st.mtimeMs });
+      }
+    } catch {
+      // ignore unreadable entry
+    }
+  }
+  return results;
+}
+
 export function scanExternalSessions(
   existingTasks: TaskWorkspace[],
-  options?: { maxPerHarness?: number; includeEvents?: boolean },
+  options?: {
+    maxPerHarness?: number;
+    includeEvents?: boolean;
+    codexSessionsDir?: string;
+    claudeProjectsDir?: string;
+    agyBrainDirs?: string[];
+  },
 ): ParsedExternalSession[] {
   const maxPerHarness = options?.maxPerHarness ?? 30;
   const includeEvents = options?.includeEvents ?? false;
@@ -1082,36 +1365,47 @@ export function scanExternalSessions(
     return true;
   };
 
-  // 1. Codex CLI (~/.codex/sessions/**/*.jsonl)
-  const codexDir = join(home, ".codex", "sessions");
+  // 1. Codex CLI (~/.codex/sessions/**/*.jsonl) — skip child subagent rollouts (parent_thread_id)
+  const envCodexDir = process.env.HANDO_CODEX_SESSIONS_DIR?.trim();
+  const codexDir = options?.codexSessionsDir
+    ? resolve(options.codexSessionsDir)
+    : envCodexDir
+      ? resolve(envCodexDir)
+      : join(home, ".codex", "sessions");
+
   const codexFiles = collectFilesRecursive(codexDir, ".jsonl", 5)
     .map((path) => ({ path, mtime: safeMtime(path) }))
-    .sort((a, b) => b.mtime - a.mtime)
-    .slice(0, maxPerHarness * 4);
+    .sort((a, b) => b.mtime - a.mtime);
 
   let codexCount = 0;
+  let codexNonSubagentExamined = 0;
   for (const entry of codexFiles) {
-    if (codexCount >= maxPerHarness) break;
-    const parsed = parseCodexSessionFile(entry.path, importedKeys, includeEvents);
+    if (codexCount >= maxPerHarness || codexNonSubagentExamined >= maxPerHarness * 4) break;
+    if (isCodexSubagentRolloutFast(entry.path)) continue;
+    codexNonSubagentExamined++;
+    const parsed = parseCodexSessionFile(entry.path, importedKeys, includeEvents, false);
     if (pushUnique(parsed)) {
       codexCount++;
     }
   }
 
-  // 2. Claude Code (~/.claude/projects/*/*.jsonl)
-  const claudeProjectsDir = join(home, ".claude", "projects");
+  // 2. Claude Code (~/.claude/projects/*/*.jsonl) — skip subagents/agent-*.jsonl
+  const envClaudeDir = process.env.HANDO_CLAUDE_PROJECTS_DIR?.trim();
+  const claudeProjectsDir = options?.claudeProjectsDir
+    ? resolve(options.claudeProjectsDir)
+    : envClaudeDir
+      ? resolve(envClaudeDir)
+      : join(home, ".claude", "projects");
+
   if (existsSync(claudeProjectsDir)) {
     const claudeFiles: Array<{ path: string; folder: string; mtime: number }> = [];
     try {
       for (const folder of readdirSync(claudeProjectsDir)) {
+        if (folder === "subagents") continue;
         const folderPath = join(claudeProjectsDir, folder);
         try {
           if (!statSync(folderPath).isDirectory()) continue;
-          for (const file of readdirSync(folderPath)) {
-            if (!file.endsWith(".jsonl")) continue;
-            const full = join(folderPath, file);
-            claudeFiles.push({ path: full, folder, mtime: safeMtime(full) });
-          }
+          claudeFiles.push(...collectClaudeProjectTopLevelJsonls(folderPath, folder, 3));
         } catch {
           // ignore
         }
@@ -1124,18 +1418,35 @@ export function scanExternalSessions(
     let claudeCount = 0;
     for (const entry of claudeFiles) {
       if (claudeCount >= maxPerHarness) break;
-      const parsed = parseClaudeSessionFile(entry.path, entry.folder, importedKeys, includeEvents);
+      if (isClaudeSubagentPath(entry.path)) continue;
+      const parsed = parseClaudeSessionFile(
+        entry.path,
+        entry.folder,
+        importedKeys,
+        includeEvents,
+        false,
+      );
       if (pushUnique(parsed)) {
         claudeCount++;
       }
     }
   }
 
-  // 3. Antigravity (agy / duagy)
-  const agyRoots = [
-    join(home, ".duagy", "gemini", "antigravity-cli", "brain"),
-    join(home, ".gemini", "antigravity", "brain"),
-  ];
+  // 3. Antigravity (agy / duagy) — parseAgyTranscriptFile skips transcripts without USER source records
+  const envAgyDirs = process.env.HANDO_AGY_BRAIN_DIRS?.trim();
+  const agyRoots = options?.agyBrainDirs
+    ? options.agyBrainDirs.map((d) => resolve(d))
+    : envAgyDirs
+      ? envAgyDirs
+          .split(new RegExp(`[${delimiter},]`))
+          .map((d) => d.trim())
+          .filter(Boolean)
+          .map((d) => resolve(d))
+      : [
+          join(home, ".duagy", "gemini", "antigravity-cli", "brain"),
+          join(home, ".gemini", "antigravity", "brain"),
+        ];
+
   const agyDirs: Array<{ dir: string; mtime: number }> = [];
   for (const root of agyRoots) {
     if (!existsSync(root)) continue;

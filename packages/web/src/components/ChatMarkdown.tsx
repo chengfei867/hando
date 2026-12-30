@@ -1,10 +1,21 @@
 import { memo, useMemo } from "react";
 import { Box, IconButton, Tooltip, Typography } from "@mui/material";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
-import ReactMarkdown, { type Components } from "react-markdown";
+import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
+import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { useFileLinkContext } from "../utils/fileLinkContext.js";
+import { parseFileLinkHref } from "../utils/workspaceFileHelpers.js";
 
 const REMARK_PLUGINS = [remarkGfm];
+
+function allowSafeAndFileUrlTransform(url: string): string {
+  const trimmed = url.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return defaultUrlTransform(url);
+}
 
 interface ChatMarkdownProps {
   content: string;
@@ -13,15 +24,117 @@ interface ChatMarkdownProps {
   subtle?: boolean;
 }
 
+function flattenTextChildren(children: React.ReactNode): string {
+  if (typeof children === "string" || typeof children === "number") {
+    return String(children);
+  }
+  if (Array.isArray(children)) {
+    return children.map(flattenTextChildren).join("");
+  }
+  return "";
+}
+
 export const ChatMarkdown = memo(function ChatMarkdown({
   content,
   onCopy,
   isZh = true,
   subtle = false,
 }: ChatMarkdownProps) {
+  const { onOpenFileLink } = useFileLinkContext();
+
   const components = useMemo<Components>(
     () => ({
       a({ children, href, ...props }) {
+        const parsedFile = href ? parseFileLinkHref(href) : null;
+        if (parsedFile) {
+          const visibleText = flattenTextChildren(children);
+          const alreadyHasLineHint =
+            !parsedFile.lineLabel ||
+            (parsedFile.startLine !== undefined &&
+              new RegExp(`(?:#L?|[:\\s(]L?)${parsedFile.startLine}\\b`, "i").test(
+                visibleText,
+              ));
+
+          const tooltipTitle = isZh
+            ? `点击在右侧「代码浏览」打开${parsedFile.lineLabel ? ` (${parsedFile.lineLabel})` : ""}\n${parsedFile.path}`
+            : `Click to open in Code Browser${parsedFile.lineLabel ? ` (${parsedFile.lineLabel})` : ""}\n${parsedFile.path}`;
+
+          return (
+            <Tooltip
+              title={<Box sx={{ whiteSpace: "pre-line", fontSize: 11.5 }}>{tooltipTitle}</Box>}
+              enterDelay={350}
+            >
+              <Box
+                component="a"
+                href={href}
+                data-hando-file-link="true"
+                onClick={(e: React.MouseEvent<HTMLAnchorElement>) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onOpenFileLink?.(
+                    parsedFile.path,
+                    parsedFile.startLine,
+                    parsedFile.endLine,
+                  );
+                }}
+                sx={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 0.4,
+                  px: 0.7,
+                  py: "1px",
+                  mx: "1px",
+                  borderRadius: "6px",
+                  fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+                  fontSize: "0.86em",
+                  fontWeight: 500,
+                  lineHeight: 1.45,
+                  verticalAlign: "baseline",
+                  textDecoration: "none !important",
+                  cursor: "pointer",
+                  color: "primary.main",
+                  border: "1px solid",
+                  borderColor: (t) =>
+                    t.palette.mode === "dark"
+                      ? "rgba(138, 180, 248, 0.28)"
+                      : "rgba(26, 115, 232, 0.22)",
+                  bgcolor: (t) =>
+                    t.palette.mode === "dark"
+                      ? "rgba(138, 180, 248, 0.11)"
+                      : "rgba(26, 115, 232, 0.065)",
+                  transition:
+                    "background-color 140ms ease, border-color 140ms ease",
+                  "&:hover": {
+                    textDecoration: "none !important",
+                    borderColor: "primary.main",
+                    bgcolor: (t) =>
+                      t.palette.mode === "dark"
+                        ? "rgba(138, 180, 248, 0.20)"
+                        : "rgba(26, 115, 232, 0.12)",
+                  },
+                }}
+              >
+                <DescriptionOutlinedIcon
+                  sx={{ fontSize: "1.02em", opacity: 0.85, flexShrink: 0 }}
+                />
+                <span>{children}</span>
+                {!alreadyHasLineHint && parsedFile.lineLabel && (
+                  <Box
+                    component="span"
+                    sx={{
+                      fontSize: "0.88em",
+                      fontWeight: 600,
+                      opacity: 0.78,
+                    }}
+                  >
+                    #{parsedFile.lineLabel}
+                  </Box>
+                )}
+              </Box>
+            </Tooltip>
+          );
+        }
+
         return (
           <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
             {children}
@@ -124,7 +237,7 @@ export const ChatMarkdown = memo(function ChatMarkdown({
         );
       },
     }),
-    [onCopy, isZh],
+    [onCopy, isZh, onOpenFileLink],
   );
 
   return (
@@ -185,7 +298,11 @@ export const ChatMarkdown = memo(function ChatMarkdown({
         },
       }}
     >
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        urlTransform={allowSafeAndFileUrlTransform}
+        components={components}
+      >
         {content}
       </ReactMarkdown>
     </Box>

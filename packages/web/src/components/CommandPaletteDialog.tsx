@@ -33,6 +33,9 @@ import HelpOutlineRoundedIcon from "@mui/icons-material/HelpOutlineRounded";
 import KeyboardReturnRoundedIcon from "@mui/icons-material/KeyboardReturnRounded";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import EmojiEventsRoundedIcon from "@mui/icons-material/EmojiEventsRounded";
+import PushPinRoundedIcon from "@mui/icons-material/PushPinRounded";
+import PushPinOutlinedIcon from "@mui/icons-material/PushPinOutlined";
+import CodeRoundedIcon from "@mui/icons-material/CodeRounded";
 import type {
   ForkCompareGroup,
   HarnessDetectionResult,
@@ -42,6 +45,7 @@ import type {
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
 import type { EffectiveTaskStatus } from "./AgentWorkspaceTree.js";
+import { sortWorkspaceTasks } from "../utils/workspaceFileHelpers.js";
 
 type CommandGroupKey = "sessions" | "agent" | "conversation" | "workbench";
 
@@ -73,6 +77,7 @@ interface CommandPaletteDialogProps {
   isZh: boolean;
   getHarnessLabel: (id: string) => string;
   onSelectTask: (taskId: string) => void;
+  onTogglePinTask?: (taskId: string) => void;
   onNewTask: () => void;
   onImportSessions: () => void;
   onOpenHandoff: () => void;
@@ -142,6 +147,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
   isZh,
   getHarnessLabel,
   onSelectTask,
+  onTogglePinTask,
   onNewTask,
   onImportSessions,
   onOpenHandoff,
@@ -175,13 +181,10 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     }
   }, [open]);
 
-  const sortedTasks = useMemo(() => {
-    return [...tasks].sort((a, b) => {
-      const ta = Date.parse(latestTimestampByTask[a.id] || a.updatedAt || a.createdAt) || 0;
-      const tb = Date.parse(latestTimestampByTask[b.id] || b.updatedAt || b.createdAt) || 0;
-      return tb - ta;
-    });
-  }, [tasks, latestTimestampByTask]);
+  const sortedTasks = useMemo(
+    () => sortWorkspaceTasks(tasks, latestTimestampByTask),
+    [tasks, latestTimestampByTask],
+  );
 
   const installedHarnesses = useMemo(
     () => harnesses.filter((h) => h.installed),
@@ -232,6 +235,15 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
         ),
         badge: (
           <Stack direction="row" spacing={0.75} alignItems="center">
+            {task.pinned && (
+              <PushPinRoundedIcon
+                sx={{
+                  fontSize: 13,
+                  color: "primary.main",
+                  transform: "rotate(32deg)",
+                }}
+              />
+            )}
             {effStatus === "running" && <CircularProgress size={11} thickness={5} />}
             {effStatus === "unread_completed" && (
               <Box
@@ -297,6 +309,38 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     });
 
     if (selectedTask) {
+      if (onTogglePinTask) {
+        items.push({
+          id: "act:toggle-pin",
+          group: "agent",
+          title: selectedTask.pinned
+            ? isZh
+              ? "取消置顶当前会话"
+              : "Unpin Current Session"
+            : isZh
+              ? "置顶当前会话"
+              : "Pin Current Session",
+          subtitle: selectedTask.pinned
+            ? isZh
+              ? `取消「${selectedTask.title}」在工作区目录顶部的固定`
+              : `Unpin "${selectedTask.title}" from the top of its folder`
+            : isZh
+              ? `将「${selectedTask.title}」固定在工作区目录最上方`
+              : `Keep "${selectedTask.title}" pinned at the top of its folder`,
+          searchText: "pin unpin top star stick 置顶 取消置顶 固定 会话 顶部",
+          icon: selectedTask.pinned ? (
+            <PushPinOutlinedIcon fontSize="small" />
+          ) : (
+            <PushPinRoundedIcon
+              fontSize="small"
+              color="primary"
+              sx={{ transform: "rotate(32deg)" }}
+            />
+          ),
+          onExecute: () => onTogglePinTask(selectedTask.id),
+        });
+      }
+
       items.push({
         id: "act:handoff",
         group: "agent",
@@ -518,6 +562,18 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     });
 
     items.push({
+      id: "view:files",
+      group: "workbench",
+      title: isZh ? "打开代码浏览舞台 (Files)" : "Open Code Browser (Files)",
+      subtitle: isZh
+        ? "模糊搜索工作区文件、高亮行区间并一键引用到对话"
+        : "Fuzzy search workspace files, inspect code lines, and cite in chat",
+      searchText: "files code browser explorer source 代码浏览 源码 文件 检索 查看",
+      icon: <CodeRoundedIcon fontSize="small" />,
+      onExecute: () => onOpenStageTab("files"),
+    });
+
+    items.push({
       id: "view:theme",
       group: "workbench",
       title:
@@ -575,6 +631,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     isZh,
     getHarnessLabel,
     onSelectTask,
+    onTogglePinTask,
     onNewTask,
     onImportSessions,
     onOpenHandoff,

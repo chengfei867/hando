@@ -1,0 +1,1270 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Alert,
+  Box,
+  Button,
+  Chip,
+  CircularProgress,
+  IconButton,
+  InputBase,
+  Paper,
+  Stack,
+  Tooltip,
+  Typography,
+} from "@mui/material";
+import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
+import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
+import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
+import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
+import ReplyRoundedIcon from "@mui/icons-material/ReplyRounded";
+import MemoryRoundedIcon from "@mui/icons-material/MemoryRounded";
+import type { WorkspaceFileContentResponse, WorkspaceFileEntry } from "@hando/protocol";
+import {
+  GitStatusMicroBadge,
+  HighlightedFilePath,
+  useWorkspaceFilesSearch,
+  WorkspaceFileTypeIcon,
+} from "./AtFileMenu.js";
+import {
+  formatFileCitation,
+  formatRelativeWorkspacePath,
+} from "../utils/workspaceFileHelpers.js";
+
+export interface FileOpenRequest {
+  seq: number;
+  targetPath: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+export interface LineRange {
+  startLine: number;
+  endLine: number;
+}
+
+interface FileExplorerStagePaneProps {
+  workspacePath: string;
+  openFileRequest?: FileOpenRequest | null;
+  onCiteInChat: (citationText: string) => void;
+  onCopy: (text: string) => void;
+  isZh: boolean;
+}
+
+interface CodeTokenSpan {
+  text: string;
+  kind: "plain" | "comment" | "string" | "keyword" | "number";
+}
+
+const CODE_TOKEN_RE =
+  /(\/\/.*$|#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:import|export|from|const|let|var|function|async|await|return|if|else|for|while|switch|case|break|continue|try|catch|finally|throw|new|class|interface|type|extends|implements|true|false|null|undefined|void|typeof|instanceof|in|of|def|struct|enum|pub|fn|match|impl|use|package|func|go|defer)\b|\b\d+(?:\.\d+)?\b)/g;
+
+function tokenizeCodeLine(line: string, enableHighlight: boolean): CodeTokenSpan[] {
+  if (!enableHighlight || !line || line.length > 360) {
+    return [{ text: line || " ", kind: "plain" }];
+  }
+
+  const tokens: CodeTokenSpan[] = [];
+  let lastIdx = 0;
+  CODE_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = CODE_TOKEN_RE.exec(line)) !== null) {
+    if (m.index > lastIdx) {
+      tokens.push({ text: line.slice(lastIdx, m.index), kind: "plain" });
+    }
+    const val = m[0];
+    let kind: CodeTokenSpan["kind"] = "keyword";
+    if (val.startsWith("//") || val.startsWith("#")) {
+      kind = "comment";
+    } else if (val.startsWith('"') || val.startsWith("'") || val.startsWith("`")) {
+      kind = "string";
+    } else if (/^\d/.test(val)) {
+      kind = "number";
+    }
+    tokens.push({ text: val, kind });
+    lastIdx = m.index + val.length;
+    if (kind === "comment") break;
+  }
+
+  if (lastIdx < line.length) {
+    tokens.push({ text: line.slice(lastIdx), kind: "plain" });
+  }
+
+  return tokens.length > 0 ? tokens : [{ text: line || " ", kind: "plain" }];
+}
+
+export const FileExplorerStagePane = memo(function FileExplorerStagePane({
+  workspacePath,
+  openFileRequest,
+  onCiteInChat,
+  onCopy,
+  isZh,
+}: FileExplorerStagePaneProps) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerActiveIdx, setPickerActiveIdx] = useState(0);
+  const [filesRefreshNonce, setFilesRefreshNonce] = useState(0);
+
+  const [selectedFilePath, setSelectedFilePath] = useState<string>("");
+  const [fileState, setFileState] = useState<{
+    requestedPath: string;
+    file: WorkspaceFileContentResponse;
+  } | null>(null);
+  const [loadingFile, setLoadingFile] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [fileRefreshNonce, setFileRefreshNonce] = useState(0);
+
+  const fileData =
+    fileState && fileState.requestedPath === selectedFilePath ? fileState.file : null;
+
+  const [highlightRange, setHighlightRange] = useState<LineRange | null>(null);
+  const [pendingScrollRange, setPendingScrollRange] = useState<{
+    seq: number;
+    startLine: number;
+    endLine: number;
+  } | null>(null);
+
+  const [copiedKind, setCopiedKind] = useState<"path" | "code" | null>(null);
+
+  const searchBoxRootRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const pickerListRef = useRef<HTMLDivElement | null>(null);
+  const codeScrollRef = useRef<HTMLDivElement | null>(null);
+  const selectionAnchorRef = useRef<number | null>(null);
+  const prevWorkspaceRef = useRef<string>(workspacePath);
+  const lastHandledOpenSeqRef = useRef<number>(0);
+
+  // Reset open file when switching to a different workspace repo/worktree (unless driven by openFileRequest)
+  useEffect(() => {
+    if (prevWorkspaceRef.current !== workspacePath) {
+      prevWorkspaceRef.current = workspacePath;
+      if (!openFileRequest || openFileRequest.seq === lastHandledOpenSeqRef.current) {
+        setSelectedFilePath("");
+        setFileState(null);
+        setFileError(null);
+        setHighlightRange(null);
+      }
+    }
+  }, [workspacePath, openFileRequest]);
+
+  // Handle external `file://...#L10-L25` open requests
+  useEffect(() => {
+    if (!openFileRequest || openFileRequest.seq <= 0) return;
+    if (openFileRequest.seq === lastHandledOpenSeqRef.current) return;
+    lastHandledOpenSeqRef.current = openFileRequest.seq;
+
+    setPickerOpen(false);
+    setSelectedFilePath(openFileRequest.targetPath);
+
+    if (openFileRequest.startLine && openFileRequest.startLine >= 1) {
+      const start = openFileRequest.startLine;
+      const end =
+        openFileRequest.endLine && openFileRequest.endLine >= start
+          ? openFileRequest.endLine
+          : start;
+      selectionAnchorRef.current = start;
+      setHighlightRange({ startLine: start, endLine: end });
+      setPendingScrollRange({
+        seq: openFileRequest.seq,
+        startLine: start,
+        endLine: end,
+      });
+    } else {
+      selectionAnchorRef.current = null;
+      setHighlightRange(null);
+      setPendingScrollRange({
+        seq: openFileRequest.seq,
+        startLine: 1,
+        endLine: 1,
+      });
+    }
+  }, [openFileRequest]);
+
+  // Search workspace files whenever the dropdown picker is open OR no file is open yet
+  const shouldFetchFileList = pickerOpen || !selectedFilePath;
+  const { files: matchedFiles, loading: loadingFiles } = useWorkspaceFilesSearch(
+    shouldFetchFileList,
+    workspacePath,
+    searchQuery,
+    70,
+    120,
+    filesRefreshNonce,
+  );
+
+  useEffect(() => {
+    setPickerActiveIdx(0);
+  }, [searchQuery, pickerOpen]);
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const container = pickerListRef.current;
+    if (!container) return;
+    const el = container.querySelector<HTMLElement>(
+      `[data-explorer-file-idx="${pickerActiveIdx}"]`,
+    );
+    el?.scrollIntoView({ block: "nearest" });
+  }, [pickerOpen, pickerActiveIdx]);
+
+  // Close floating picker dropdown when clicking outside search area
+  useEffect(() => {
+    if (!pickerOpen) return;
+    function onDocMouseDown(e: MouseEvent) {
+      const root = searchBoxRootRef.current;
+      if (root && e.target instanceof Node && !root.contains(e.target)) {
+        setPickerOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [pickerOpen]);
+
+  // Fetch file content whenever `selectedFilePath` or `fileRefreshNonce` changes
+  useEffect(() => {
+    if (!selectedFilePath) {
+      setFileState(null);
+      setLoadingFile(false);
+      setFileError(null);
+      return;
+    }
+
+    const targetReqPath = selectedFilePath;
+    const controller = new AbortController();
+    let startedFetch = false;
+    setLoadingFile(true);
+    setFileError(null);
+
+    const initTimer = window.setTimeout(() => {
+      startedFetch = true;
+      const params = new URLSearchParams();
+      if (workspacePath) params.set("path", workspacePath);
+      params.set("file", targetReqPath);
+
+      fetch(`/api/workspace/file?${params.toString()}`, {
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          if (!res.ok) {
+            const err = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new Error(err.error || `HTTP ${res.status}`);
+          }
+          return (await res.json()) as { file: WorkspaceFileContentResponse };
+        })
+        .then((data) => {
+          if (controller.signal.aborted) return;
+          setFileState({ requestedPath: targetReqPath, file: data.file });
+          setFileError(null);
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted) return;
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          setFileError(
+            err instanceof Error
+              ? err.message
+              : isZh
+                ? "读取源码文件失败"
+                : "Failed to read file",
+          );
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setLoadingFile(false);
+          }
+        });
+    }, 0);
+
+    return () => {
+      window.clearTimeout(initTimer);
+      if (startedFetch) {
+        controller.abort();
+      }
+    };
+  }, [selectedFilePath, workspacePath, fileRefreshNonce, isZh]);
+
+  const codeLines = useMemo<string[]>(() => {
+    if (!fileData || fileData.isBinary) return [];
+    const split = fileData.content.split(/\r?\n/);
+    if (
+      split.length > 1 &&
+      split[split.length - 1] === "" &&
+      split.length > fileData.totalLines
+    ) {
+      split.pop();
+    }
+    return split;
+  }, [fileData]);
+
+  // Smoothly scroll target line range to center after file content renders
+  useEffect(() => {
+    if (!pendingScrollRange || loadingFile || !fileData || fileData.isBinary) return;
+    // Ensure loaded file corresponds to current selectedFilePath
+    const targetSpan = pendingScrollRange.endLine - pendingScrollRange.startLine;
+    const focusLine =
+      targetSpan <= 18
+        ? Math.floor((pendingScrollRange.startLine + pendingScrollRange.endLine) / 2)
+        : pendingScrollRange.startLine;
+    const clampedLine = Math.max(1, Math.min(codeLines.length || 1, focusLine));
+
+    const raf = window.requestAnimationFrame(() => {
+      const container = codeScrollRef.current;
+      if (!container) return;
+      if (clampedLine === 1 && !highlightRange) {
+        container.scrollTop = 0;
+      } else {
+        const lineEl = container.querySelector<HTMLElement>(
+          `[data-code-line="${clampedLine}"]`,
+        );
+        lineEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      setPendingScrollRange(null);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [pendingScrollRange, loadingFile, fileData, codeLines.length, highlightRange]);
+
+  const handlePickFile = useCallback((entry: WorkspaceFileEntry) => {
+    setSelectedFilePath(entry.path);
+    setPickerOpen(false);
+    setHighlightRange(null);
+    selectionAnchorRef.current = null;
+    setPendingScrollRange({ seq: Date.now(), startLine: 1, endLine: 1 });
+  }, []);
+
+  const handleLineNumberClick = useCallback(
+    (lineNum: number, shiftKey: boolean) => {
+      if (shiftKey) {
+        const anchor =
+          selectionAnchorRef.current ?? highlightRange?.startLine ?? lineNum;
+        setHighlightRange({
+          startLine: Math.min(anchor, lineNum),
+          endLine: Math.max(anchor, lineNum),
+        });
+        return;
+      }
+
+      selectionAnchorRef.current = lineNum;
+      setHighlightRange((prev) => {
+        if (prev && prev.startLine === lineNum && prev.endLine === lineNum) {
+          return null;
+        }
+        return { startLine: lineNum, endLine: lineNum };
+      });
+    },
+    [highlightRange],
+  );
+
+  const displayRelativePath = useMemo(() => {
+    if (fileData?.path) {
+      return formatRelativeWorkspacePath(fileData.path, workspacePath);
+    }
+    if (selectedFilePath) {
+      return formatRelativeWorkspacePath(selectedFilePath, workspacePath);
+    }
+    return "";
+  }, [fileData, selectedFilePath, workspacePath]);
+
+  const breadcrumbSegments = useMemo(
+    () => (displayRelativePath ? displayRelativePath.split("/").filter(Boolean) : []),
+    [displayRelativePath],
+  );
+
+  const triggerCopyFeedback = useCallback((kind: "path" | "code", value: string) => {
+    onCopy(value);
+    setCopiedKind(kind);
+    window.setTimeout(() => {
+      setCopiedKind((curr) => (curr === kind ? null : curr));
+    }, 1500);
+  }, [onCopy]);
+
+  const handleCiteCurrent = useCallback(() => {
+    const pathToCite = displayRelativePath || fileData?.absPath || selectedFilePath;
+    if (!pathToCite) return;
+    const citation = formatFileCitation(pathToCite, highlightRange);
+    onCiteInChat(citation);
+  }, [displayRelativePath, fileData, selectedFilePath, highlightRange, onCiteInChat]);
+
+  const enableSyntaxTint = useMemo(() => {
+    if (!fileData || codeLines.length > 2600) return false;
+    const lang = (fileData.language || "").toLowerCase();
+    return lang !== "plaintext" && lang !== "text";
+  }, [fileData, codeLines.length]);
+
+  const gutterDigits = Math.max(3, String(codeLines.length || 1).length);
+
+  return (
+    <Box
+      sx={{
+        flex: 1,
+        minHeight: 0,
+        display: "flex",
+        flexDirection: "column",
+        gap: 1.1,
+      }}
+    >
+      {/* Top Fuzzy File Search Bar + Floating Quick-Switcher Dropdown */}
+      <Box ref={searchBoxRootRef} sx={{ position: "relative", flexShrink: 0 }}>
+        <Stack direction="row" spacing={0.75} alignItems="center">
+          <Box
+            sx={{
+              flex: 1,
+              minWidth: 0,
+              display: "flex",
+              alignItems: "center",
+              gap: 0.75,
+              px: 1.25,
+              height: 34,
+              borderRadius: "10px",
+              border: "1px solid",
+              borderColor: pickerOpen ? "primary.main" : "divider",
+              bgcolor: (t) =>
+                t.palette.mode === "dark"
+                  ? "rgba(255,255,255,0.03)"
+                  : "rgba(248,250,253,0.95)",
+              transition: "border-color 150ms ease, background-color 150ms ease",
+            }}
+          >
+            <SearchRoundedIcon sx={{ fontSize: 16, color: "text.secondary", flexShrink: 0 }} />
+            <InputBase
+              inputRef={searchInputRef}
+              fullWidth
+              value={searchQuery}
+              onFocus={() => {
+                if (selectedFilePath) setPickerOpen(true);
+              }}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                if (selectedFilePath && !pickerOpen) {
+                  setPickerOpen(true);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === "Escape") {
+                  if (pickerOpen) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setPickerOpen(false);
+                  } else if (searchQuery) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSearchQuery("");
+                  }
+                  return;
+                }
+                if (matchedFiles.length > 0 && (pickerOpen || !selectedFilePath)) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setPickerActiveIdx((prev) => (prev + 1) % matchedFiles.length);
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setPickerActiveIdx(
+                      (prev) => (prev - 1 + matchedFiles.length) % matchedFiles.length,
+                    );
+                  } else if (e.key === "Enter") {
+                    e.preventDefault();
+                    const picked =
+                      matchedFiles[Math.min(pickerActiveIdx, matchedFiles.length - 1)];
+                    if (picked) {
+                      handlePickFile(picked);
+                    }
+                  }
+                }
+              }}
+              placeholder={
+                isZh
+                  ? "快速模糊搜索工作区文件 (输入文件名或路径)…"
+                  : "Quick fuzzy search workspace files…"
+              }
+              sx={{ fontSize: 12.5 }}
+            />
+            {loadingFiles && <CircularProgress size={12} thickness={5} sx={{ flexShrink: 0 }} />}
+            {searchQuery && (
+              <IconButton
+                size="small"
+                onClick={() => {
+                  setSearchQuery("");
+                  searchInputRef.current?.focus();
+                }}
+                sx={{ p: 0.25 }}
+              >
+                <CloseRoundedIcon sx={{ fontSize: 14 }} />
+              </IconButton>
+            )}
+          </Box>
+
+          <Tooltip title={isZh ? "刷新文件与目录索引" : "Refresh file & workspace index"}>
+            <span>
+              <IconButton
+                size="small"
+                disabled={loadingFile}
+                onClick={() => {
+                  setFilesRefreshNonce((v) => v + 1);
+                  if (selectedFilePath) {
+                    setFileRefreshNonce((v) => v + 1);
+                  }
+                }}
+                sx={{
+                  width: 34,
+                  height: 34,
+                  borderRadius: "10px",
+                  border: "1px solid",
+                  borderColor: "divider",
+                }}
+              >
+                <RefreshRoundedIcon sx={{ fontSize: 16 }} />
+              </IconButton>
+            </span>
+          </Tooltip>
+        </Stack>
+
+        {/* Floating Quick-Pick Dropdown when switching from an already-open file */}
+        {pickerOpen && selectedFilePath && (
+          <Paper
+            elevation={0}
+            onMouseDown={(e) => e.preventDefault()}
+            sx={{
+              position: "absolute",
+              top: "calc(100% + 6px)",
+              left: 0,
+              right: 0,
+              zIndex: 30,
+              maxHeight: 280,
+              overflowY: "auto",
+              p: 0.65,
+              borderRadius: "13px",
+              border: "1px solid",
+              borderColor: (t) =>
+                t.palette.mode === "dark"
+                  ? "rgba(255,255,255,0.14)"
+                  : "rgba(15,23,42,0.12)",
+              bgcolor: (t) =>
+                t.palette.mode === "dark"
+                  ? "rgba(24, 27, 34, 0.98)"
+                  : "rgba(255, 255, 255, 0.98)",
+              backdropFilter: "blur(14px)",
+              boxShadow: (t) =>
+                t.palette.mode === "dark"
+                  ? "0 16px 40px rgba(0,0,0,0.65)"
+                  : "0 12px 32px rgba(15,23,42,0.14)",
+            }}
+            ref={pickerListRef}
+          >
+            {matchedFiles.length === 0 ? (
+              <Box sx={{ px: 1.5, py: 2, textAlign: "center" }}>
+                <Typography variant="caption" color="text.secondary">
+                  {loadingFiles
+                    ? isZh
+                      ? "正在搜索工作区文件…"
+                      : "Searching workspace files…"
+                    : isZh
+                      ? "没有匹配的文件"
+                      : "No matching files"}
+                </Typography>
+              </Box>
+            ) : (
+              <Stack spacing={0.2}>
+                {matchedFiles.map((entry, idx) => {
+                  const active = idx === pickerActiveIdx;
+                  return (
+                    <Stack
+                      key={entry.path}
+                      data-explorer-file-idx={idx}
+                      direction="row"
+                      alignItems="center"
+                      spacing={0.9}
+                      onMouseEnter={() => setPickerActiveIdx(idx)}
+                      onClick={() => handlePickFile(entry)}
+                      sx={{
+                        px: 1,
+                        py: 0.55,
+                        borderRadius: "8px",
+                        cursor: "pointer",
+                        bgcolor: active
+                          ? (t) =>
+                              t.palette.mode === "dark"
+                                ? "rgba(138,180,248,0.15)"
+                                : "rgba(26,115,232,0.08)"
+                          : "transparent",
+                      }}
+                    >
+                      <WorkspaceFileTypeIcon filePath={entry.path} fontSize={15} />
+                      <Box sx={{ flex: 1, minWidth: 0 }}>
+                        <HighlightedFilePath
+                          filePath={entry.path}
+                          query={searchQuery}
+                          selected={active}
+                        />
+                      </Box>
+                      {entry.status && (
+                        <GitStatusMicroBadge status={entry.status} isZh={isZh} />
+                      )}
+                    </Stack>
+                  );
+                })}
+              </Stack>
+            )}
+          </Paper>
+        )}
+      </Box>
+
+      {/* Initial Workspace File List when no file is open yet */}
+      {!selectedFilePath ? (
+        <Paper
+          variant="outlined"
+          sx={{
+            flex: 1,
+            minHeight: 0,
+            borderRadius: "13px",
+            display: "flex",
+            flexDirection: "column",
+            overflow: "hidden",
+          }}
+        >
+          <Stack
+            direction="row"
+            alignItems="center"
+            justifyContent="space-between"
+            sx={{
+              px: 1.5,
+              py: 0.9,
+              borderBottom: "1px solid",
+              borderColor: "divider",
+              bgcolor: (t) =>
+                t.palette.mode === "dark"
+                  ? "rgba(255,255,255,0.02)"
+                  : "rgba(248,250,253,0.85)",
+            }}
+          >
+            <Stack direction="row" spacing={0.75} alignItems="center" sx={{ minWidth: 0 }}>
+              <FolderOpenRoundedIcon sx={{ fontSize: 15, color: "primary.main" }} />
+              <Typography variant="caption" fontWeight={600} color="text.secondary" noWrap>
+                {isZh
+                  ? "选择文件浏览源码（或点击对话中的代码文件链接直达目标行）"
+                  : "Pick a file to inspect (or click file links in chat to jump to lines)"}
+              </Typography>
+            </Stack>
+            {matchedFiles.length > 0 && (
+              <Typography
+                variant="caption"
+                color="text.disabled"
+                sx={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 10.5, flexShrink: 0 }}
+              >
+                {matchedFiles.length}
+              </Typography>
+            )}
+          </Stack>
+
+          <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto", p: 0.75 }}>
+            {!workspacePath ? (
+              <Box sx={{ py: 6, px: 2, textAlign: "center" }}>
+                <Typography variant="body2" color="text.secondary">
+                  {isZh ? "当前尚未关联本地工作区目录" : "No workspace directory selected"}
+                </Typography>
+              </Box>
+            ) : matchedFiles.length === 0 ? (
+              <Box sx={{ py: 6, px: 2, textAlign: "center" }}>
+                {loadingFiles ? (
+                  <Stack alignItems="center" spacing={1}>
+                    <CircularProgress size={20} />
+                    <Typography variant="caption" color="text.secondary">
+                      {isZh ? "正在扫描工作区文件…" : "Indexing workspace files…"}
+                    </Typography>
+                  </Stack>
+                ) : (
+                  <Typography variant="body2" color="text.secondary" fontSize={13}>
+                    {searchQuery
+                      ? isZh
+                        ? `未找到匹配「${searchQuery}」的文件`
+                        : `No files matching "${searchQuery}"`
+                      : isZh
+                        ? "当前工作区暂无可展示文件"
+                        : "No files found in workspace"}
+                  </Typography>
+                )}
+              </Box>
+            ) : (
+              <Stack spacing={0.25}>
+                {matchedFiles.map((entry, idx) => {
+                  const active = idx === pickerActiveIdx;
+                  return (
+                    <Stack
+                      key={entry.path}
+                      direction="row"
+                      alignItems="center"
+                      spacing={1}
+                      onMouseEnter={() => setPickerActiveIdx(idx)}
+                      onClick={() => handlePickFile(entry)}
+                      sx={{
+                        px: 1.15,
+                        py: 0.65,
+                        borderRadius: "9px",
+                        cursor: "pointer",
+                        bgcolor: active
+                          ? (t) =>
+                              t.palette.mode === "dark"
+                                ? "rgba(138,180,248,0.12)"
+                                : "rgba(26,115,232,0.065)"
+                          : "transparent",
+                        "&:hover": {
+                          bgcolor: (t) =>
+                            t.palette.mode === "dark"
+                              ? "rgba(138,180,248,0.14)"
+                              : "rgba(26,115,232,0.08)",
+                        },
+                      }}
+                    >
+                      <WorkspaceFileTypeIcon filePath={entry.path} fontSize={15.5} />
+                      <Box sx={{ flex: 1, minWidth: 0 }}>
+                        <HighlightedFilePath
+                          filePath={entry.path}
+                          query={searchQuery}
+                          selected={active}
+                        />
+                      </Box>
+                      {entry.status && (
+                        <GitStatusMicroBadge status={entry.status} isZh={isZh} />
+                      )}
+                    </Stack>
+                  );
+                })}
+              </Stack>
+            )}
+          </Box>
+        </Paper>
+      ) : (
+        /* Active File Viewer Card */
+        <Paper
+          variant="outlined"
+          sx={{
+            flex: 1,
+            minHeight: 0,
+            borderRadius: "13px",
+            display: "flex",
+            flexDirection: "column",
+            overflow: "hidden",
+          }}
+        >
+          {/* Breadcrumb + Metadata Badges + Copy / Cite Action Bar */}
+          <Box
+            sx={{
+              px: 1.35,
+              py: 0.9,
+              borderBottom: "1px solid",
+              borderColor: "divider",
+              flexShrink: 0,
+              bgcolor: (t) =>
+                t.palette.mode === "dark"
+                  ? "rgba(255,255,255,0.02)"
+                  : "rgba(248,250,253,0.9)",
+            }}
+          >
+            {/* Row 1: Clickable File Path Breadcrumb */}
+            <Stack
+              direction="row"
+              alignItems="center"
+              spacing={0.25}
+              sx={{
+                overflowX: "auto",
+                scrollbarWidth: "none",
+                "&::-webkit-scrollbar": { display: "none" },
+                mb: 0.75,
+              }}
+            >
+              <Tooltip title={isZh ? "返回工作区文件列表" : "Back to workspace file list"}>
+                <IconButton
+                  size="small"
+                  onClick={() => {
+                    setSelectedFilePath("");
+                    setFileState(null);
+                    setHighlightRange(null);
+                  }}
+                  sx={{ p: 0.35, mr: 0.25 }}
+                >
+                  <FolderOpenRoundedIcon sx={{ fontSize: 15, color: "primary.main" }} />
+                </IconButton>
+              </Tooltip>
+
+              {breadcrumbSegments.map((seg, idx) => {
+                const isLast = idx === breadcrumbSegments.length - 1;
+                const folderPrefix = `${breadcrumbSegments.slice(0, idx + 1).join("/")}/`;
+                return (
+                  <Stack
+                    key={`${idx}-${seg}`}
+                    direction="row"
+                    alignItems="center"
+                    spacing={0.25}
+                    sx={{ flexShrink: 0 }}
+                  >
+                    {idx > 0 && (
+                      <ChevronRightRoundedIcon
+                        sx={{ fontSize: 14, color: "text.disabled" }}
+                      />
+                    )}
+                    {isLast ? (
+                      <Stack direction="row" spacing={0.55} alignItems="center">
+                        <WorkspaceFileTypeIcon filePath={seg} fontSize={14.5} />
+                        <Typography
+                          variant="caption"
+                          fontWeight={700}
+                          sx={{
+                            fontSize: 12,
+                            color: "text.primary",
+                            fontFamily: '"JetBrains Mono", monospace',
+                          }}
+                        >
+                          {seg}
+                        </Typography>
+                      </Stack>
+                    ) : (
+                      <Typography
+                        variant="caption"
+                        onClick={() => {
+                          setSearchQuery(folderPrefix);
+                          setPickerOpen(true);
+                          searchInputRef.current?.focus();
+                        }}
+                        sx={{
+                          fontSize: 11.5,
+                          color: "text.secondary",
+                          fontFamily: '"JetBrains Mono", monospace',
+                          cursor: "pointer",
+                          px: 0.35,
+                          borderRadius: "4px",
+                          "&:hover": {
+                            color: "primary.main",
+                            bgcolor: "action.hover",
+                          },
+                        }}
+                      >
+                        {seg}
+                      </Typography>
+                    )}
+                  </Stack>
+                );
+              })}
+            </Stack>
+
+            {/* Row 2: Language / Lines / Selection Badges + Copy Path / Copy Code / Cite in Chat */}
+            <Stack
+              direction="row"
+              alignItems="center"
+              justifyContent="space-between"
+              spacing={0.75}
+              flexWrap="wrap"
+              useFlexGap
+            >
+              <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" useFlexGap>
+                {fileData?.language && (
+                  <Chip
+                    size="small"
+                    variant="outlined"
+                    label={fileData.language}
+                    sx={{
+                      height: 20,
+                      fontSize: 10.5,
+                      fontFamily: '"JetBrains Mono", monospace',
+                      "& .MuiChip-label": { px: 0.7 },
+                    }}
+                  />
+                )}
+                {fileData && !fileData.isBinary && (
+                  <Chip
+                    size="small"
+                    label={
+                      isZh ? `${fileData.totalLines} 行` : `${fileData.totalLines} lines`
+                    }
+                    sx={{
+                      height: 20,
+                      fontSize: 10.5,
+                      fontFamily: '"JetBrains Mono", monospace',
+                      bgcolor: "action.hover",
+                      color: "text.secondary",
+                      "& .MuiChip-label": { px: 0.7 },
+                    }}
+                  />
+                )}
+                {fileData?.truncated && (
+                  <Chip
+                    size="small"
+                    color="warning"
+                    variant="outlined"
+                    label={isZh ? "大文件已截断预览" : "Truncated"}
+                    sx={{ height: 20, fontSize: 10.5, "& .MuiChip-label": { px: 0.7 } }}
+                  />
+                )}
+                {highlightRange && (
+                  <Chip
+                    size="small"
+                    color="warning"
+                    label={
+                      highlightRange.startLine === highlightRange.endLine
+                        ? `L${highlightRange.startLine}`
+                        : `L${highlightRange.startLine}–L${highlightRange.endLine}`
+                    }
+                    onDelete={() => {
+                      setHighlightRange(null);
+                      selectionAnchorRef.current = null;
+                    }}
+                    sx={{
+                      height: 20,
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      fontFamily: '"JetBrains Mono", monospace',
+                      bgcolor: (t) =>
+                        t.palette.mode === "dark"
+                          ? "rgba(251, 191, 36, 0.18)"
+                          : "rgba(245, 158, 11, 0.15)",
+                      color: (t) => (t.palette.mode === "dark" ? "#FCD34D" : "#B45309"),
+                      "& .MuiChip-label": { px: 0.75 },
+                      "& .MuiChip-deleteIcon": {
+                        fontSize: 13,
+                        color: "inherit",
+                        opacity: 0.75,
+                      },
+                    }}
+                  />
+                )}
+              </Stack>
+
+              <Stack direction="row" spacing={0.5} alignItems="center">
+                <Tooltip title={isZh ? "复制相对路径" : "Copy file path"}>
+                  <span>
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      disabled={!displayRelativePath}
+                      startIcon={
+                        copiedKind === "path" ? (
+                          <CheckRoundedIcon sx={{ fontSize: "13px !important" }} />
+                        ) : (
+                          <ContentCopyRoundedIcon sx={{ fontSize: "13px !important" }} />
+                        )
+                      }
+                      onClick={() =>
+                        triggerCopyFeedback("path", displayRelativePath || selectedFilePath)
+                      }
+                      sx={{
+                        height: 24,
+                        minWidth: 0,
+                        px: 0.9,
+                        borderRadius: "7px",
+                        fontSize: 11,
+                        borderColor: "divider",
+                        color: copiedKind === "path" ? "success.main" : "text.secondary",
+                      }}
+                    >
+                      {isZh ? "复制路径" : "Copy Path"}
+                    </Button>
+                  </span>
+                </Tooltip>
+
+                <Tooltip
+                  title={
+                    highlightRange
+                      ? isZh
+                        ? `复制高亮区间代码 (L${highlightRange.startLine}${
+                            highlightRange.endLine !== highlightRange.startLine
+                              ? `-L${highlightRange.endLine}`
+                              : ""
+                          })`
+                        : `Copy highlighted lines (L${highlightRange.startLine}${
+                            highlightRange.endLine !== highlightRange.startLine
+                              ? `-L${highlightRange.endLine}`
+                              : ""
+                          })`
+                      : isZh
+                        ? "复制完整文件源码"
+                        : "Copy file code"
+                  }
+                >
+                  <span>
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      disabled={!fileData || fileData.isBinary}
+                      startIcon={
+                        copiedKind === "code" ? (
+                          <CheckRoundedIcon sx={{ fontSize: "13px !important" }} />
+                        ) : (
+                          <ContentCopyRoundedIcon sx={{ fontSize: "13px !important" }} />
+                        )
+                      }
+                      onClick={() => {
+                        if (!fileData) return;
+                        if (highlightRange && codeLines.length > 0) {
+                          const snippet = codeLines
+                            .slice(
+                              Math.max(0, highlightRange.startLine - 1),
+                              highlightRange.endLine,
+                            )
+                            .join("\n");
+                          triggerCopyFeedback("code", snippet);
+                        } else {
+                          triggerCopyFeedback("code", fileData.content);
+                        }
+                      }}
+                      sx={{
+                        height: 24,
+                        minWidth: 0,
+                        px: 0.9,
+                        borderRadius: "7px",
+                        fontSize: 11,
+                        borderColor: "divider",
+                        color: copiedKind === "code" ? "success.main" : "text.secondary",
+                      }}
+                    >
+                      {isZh ? "复制代码" : "Copy Code"}
+                    </Button>
+                  </span>
+                </Tooltip>
+
+                <Tooltip
+                  title={
+                    highlightRange
+                      ? isZh
+                        ? `将 \`${displayRelativePath}#L${highlightRange.startLine}${
+                            highlightRange.endLine !== highlightRange.startLine
+                              ? `-L${highlightRange.endLine}`
+                              : ""
+                          }\` 注入底部对话输入框`
+                        : "Insert file & line range citation into chat composer"
+                      : isZh
+                        ? `将 \`${displayRelativePath}\` 注入底部对话输入框（点击行号可单选/Shift连选行区间）`
+                        : "Insert file citation into chat composer (click line # to select lines)"
+                  }
+                >
+                  <span>
+                    <Button
+                      size="small"
+                      variant="contained"
+                      disableElevation
+                      disabled={!displayRelativePath && !selectedFilePath}
+                      startIcon={<ReplyRoundedIcon sx={{ fontSize: "14px !important" }} />}
+                      onClick={handleCiteCurrent}
+                      sx={{
+                        height: 24,
+                        minWidth: 0,
+                        px: 1,
+                        borderRadius: "7px",
+                        fontSize: 11,
+                        fontWeight: 600,
+                      }}
+                    >
+                      {isZh ? "引用到对话" : "Cite in Chat"}
+                    </Button>
+                  </span>
+                </Tooltip>
+              </Stack>
+            </Stack>
+          </Box>
+
+          {/* Monospace Source Reader Area */}
+          <Box
+            ref={codeScrollRef}
+            sx={{
+              flex: 1,
+              minHeight: 0,
+              overflow: "auto",
+              bgcolor: (t) => (t.palette.mode === "dark" ? "#12141A" : "#FFFFFF"),
+            }}
+          >
+            {loadingFile && !fileData ? (
+              <Stack
+                alignItems="center"
+                justifyContent="center"
+                spacing={1.25}
+                sx={{ py: 8, color: "text.secondary" }}
+              >
+                <CircularProgress size={22} />
+                <Typography variant="caption" fontSize={12.5}>
+                  {isZh ? "正在读取源码内容…" : "Loading file contents…"}
+                </Typography>
+              </Stack>
+            ) : fileError ? (
+              <Box sx={{ p: 2 }}>
+                <Alert
+                  severity="error"
+                  variant="outlined"
+                  sx={{ borderRadius: "10px" }}
+                  action={
+                    <Button
+                      size="small"
+                      color="inherit"
+                      onClick={() => setFileRefreshNonce((v) => v + 1)}
+                    >
+                      {isZh ? "重试" : "Retry"}
+                    </Button>
+                  }
+                >
+                  {fileError}
+                </Alert>
+              </Box>
+            ) : fileData?.isBinary ? (
+              <Stack
+                alignItems="center"
+                justifyContent="center"
+                spacing={1}
+                sx={{ py: 8, px: 3, textAlign: "center", color: "text.secondary" }}
+              >
+                <MemoryRoundedIcon sx={{ fontSize: 28, opacity: 0.6 }} />
+                <Typography variant="body2" fontWeight={600}>
+                  {isZh ? "二进制文件暂不支持文本源码预览" : "Binary file cannot be displayed as text"}
+                </Typography>
+                <Typography
+                  variant="caption"
+                  color="text.disabled"
+                  sx={{ fontFamily: '"JetBrains Mono", monospace' }}
+                >
+                  {fileData.path}
+                </Typography>
+              </Stack>
+            ) : (
+              <Box
+                sx={{
+                  minWidth: "100%",
+                  width: "max-content",
+                  py: 0.75,
+                  fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+                  fontSize: 12,
+                  lineHeight: 1.62,
+                }}
+              >
+                {codeLines.map((lineText, idx) => {
+                  const lineNum = idx + 1;
+                  const isHighlighted =
+                    highlightRange !== null &&
+                    lineNum >= highlightRange.startLine &&
+                    lineNum <= highlightRange.endLine;
+                  const spans = tokenizeCodeLine(lineText, enableSyntaxTint);
+
+                  return (
+                    <Box
+                      key={lineNum}
+                      data-code-line={lineNum}
+                      sx={{
+                        display: "grid",
+                        gridTemplateColumns: `${Math.max(46, gutterDigits * 9 + 20)}px minmax(0, 1fr)`,
+                        alignItems: "stretch",
+                        borderLeft: "3px solid",
+                        borderLeftColor: isHighlighted ? "#F59E0B" : "transparent",
+                        bgcolor: (t) => {
+                          if (!isHighlighted) return "transparent";
+                          return t.palette.mode === "dark"
+                            ? "rgba(251, 191, 36, 0.13)"
+                            : "rgba(245, 158, 11, 0.12)";
+                        },
+                        "&:hover": {
+                          bgcolor: (t) => {
+                            if (isHighlighted) {
+                              return t.palette.mode === "dark"
+                                ? "rgba(251, 191, 36, 0.18)"
+                                : "rgba(245, 158, 11, 0.17)";
+                            }
+                            return t.palette.mode === "dark"
+                              ? "rgba(255,255,255,0.025)"
+                              : "rgba(15,23,42,0.022)";
+                          },
+                        },
+                      }}
+                    >
+                      {/* Clickable Line Number Gutter (Click single, Shift+Click range) */}
+                      <Tooltip
+                        title={
+                          isZh
+                            ? "点击选择该行 · Shift+点击连选区间"
+                            : "Click to select line · Shift+click for range"
+                        }
+                        placement="left"
+                        enterDelay={700}
+                      >
+                        <Box
+                          component="span"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            handleLineNumberClick(lineNum, e.shiftKey);
+                          }}
+                          sx={{
+                            px: 1,
+                            textAlign: "right",
+                            userSelect: "none",
+                            cursor: "pointer",
+                            fontSize: 11,
+                            fontWeight: isHighlighted ? 700 : 400,
+                            color: (t) =>
+                              isHighlighted
+                                ? t.palette.mode === "dark"
+                                  ? "#FCD34D"
+                                  : "#B45309"
+                                : "text.disabled",
+                            borderRight: "1px solid",
+                            borderColor: "divider",
+                            bgcolor: (t) =>
+                              isHighlighted
+                                ? t.palette.mode === "dark"
+                                  ? "rgba(251, 191, 36, 0.18)"
+                                  : "rgba(245, 158, 11, 0.16)"
+                                : t.palette.mode === "dark"
+                                  ? "rgba(255,255,255,0.014)"
+                                  : "rgba(15,23,42,0.015)",
+                            "&:hover": {
+                              color: "primary.main",
+                            },
+                          }}
+                        >
+                          {lineNum}
+                        </Box>
+                      </Tooltip>
+
+                      {/* Monospace Code Content */}
+                      <Box
+                        component="span"
+                        sx={{
+                          px: 1.5,
+                          whiteSpace: "pre",
+                          color: "text.primary",
+                        }}
+                      >
+                        {spans.map((sp, sIdx) => {
+                          if (sp.kind === "plain") {
+                            return <span key={sIdx}>{sp.text}</span>;
+                          }
+                          return (
+                            <Box
+                              key={sIdx}
+                              component="span"
+                              sx={{
+                                color: (t) => {
+                                  const dark = t.palette.mode === "dark";
+                                  switch (sp.kind) {
+                                    case "comment":
+                                      return dark ? "#6B7280" : "#64748B";
+                                    case "string":
+                                      return dark ? "#86EFAC" : "#15803D";
+                                    case "keyword":
+                                      return dark ? "#93C5FD" : "#1D4ED8";
+                                    case "number":
+                                      return dark ? "#FDBA74" : "#C2410C";
+                                    default:
+                                      return t.palette.text.primary;
+                                  }
+                                },
+                                fontStyle: sp.kind === "comment" ? "italic" : "normal",
+                              }}
+                            >
+                              {sp.text}
+                            </Box>
+                          );
+                        })}
+                      </Box>
+                    </Box>
+                  );
+                })}
+              </Box>
+            )}
+          </Box>
+        </Paper>
+      )}
+    </Box>
+  );
+});

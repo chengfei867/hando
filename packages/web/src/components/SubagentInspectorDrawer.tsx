@@ -8,6 +8,7 @@ import {
   CircularProgress,
   Drawer,
   IconButton,
+  InputBase,
   LinearProgress,
   Paper,
   Stack,
@@ -23,6 +24,7 @@ import StopCircleOutlinedIcon from "@mui/icons-material/StopCircleOutlined";
 import ArrowDownwardRoundedIcon from "@mui/icons-material/ArrowDownwardRounded";
 import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
 import TerminalOutlinedIcon from "@mui/icons-material/TerminalOutlined";
+import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import type {
   HarnessModelConfig,
   SubagentStatus,
@@ -33,8 +35,11 @@ import type {
 import { HARNESS_ACCENTS } from "../theme.js";
 import { ChatTimeline, groupTimelineEvents } from "./ChatTimeline.js";
 import {
+  filterSubagents,
   formatSubagentActivity,
   formatSubagentStatus,
+  summarizeSubagents,
+  type SubagentStatusFilter,
 } from "../utils/subagentHelpers.js";
 
 export interface SubagentSyncedPayload {
@@ -112,13 +117,50 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
   const [lastSyncedAt, setLastSyncedAt] = useState<string>("");
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [siblingStatusFilter, setSiblingStatusFilter] =
+    useState<SubagentStatusFilter>("all");
+  const [siblingSearchQuery, setSiblingSearchQuery] = useState("");
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const pillsScrollRef = useRef<HTMLDivElement | null>(null);
+  const pillElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const shouldAutoScrollRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const scrollRafRef = useRef(0);
   const isZhRef = useRef(isZh);
   isZhRef.current = isZh;
+
+  useEffect(() => {
+    setSiblingStatusFilter("all");
+    setSiblingSearchQuery("");
+  }, [taskId]);
+
+  const siblingSummary = useMemo(() => summarizeSubagents(subagents), [subagents]);
+  const showSiblingFilters = subagents.length > 5;
+  const filteredSiblings = useMemo(
+    () =>
+      showSiblingFilters
+        ? filterSubagents(subagents, siblingStatusFilter, siblingSearchQuery, isZh)
+        : subagents,
+    [showSiblingFilters, subagents, siblingStatusFilter, siblingSearchQuery, isZh],
+  );
+
+  // Smoothly auto-center the active sibling pill inside the horizontal switcher strip
+  useEffect(() => {
+    if (!open || subagents.length <= 1) return;
+    const raf = window.requestAnimationFrame(() => {
+      const container = pillsScrollRef.current;
+      const pill = pillElsRef.current.get(subagentId);
+      if (!container || !pill) return;
+      const targetLeft =
+        pill.offsetLeft - container.clientWidth / 2 + pill.offsetWidth / 2;
+      container.scrollTo({
+        left: Math.max(0, targetLeft),
+        behavior: "smooth",
+      });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [open, subagentId, filteredSiblings.length, subagents.length]);
 
   const listMatchSubagent = useMemo(
     () => subagents.find((s) => s.id === subagentId) ?? null,
@@ -468,49 +510,208 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
           </Stack>
         </Stack>
 
-        {/* Horizontal Sibling Subagent Switcher Pills */}
+        {/* Compact Filter + Horizontal Sibling Subagent Switcher Pills */}
         {subagents.length > 1 && (
-          <Stack
-            direction="row"
-            spacing={0.65}
-            alignItems="center"
-            sx={{
-              mt: 1.1,
-              pb: 0.25,
-              overflowX: "auto",
-              scrollbarWidth: "none",
-              "&::-webkit-scrollbar": { display: "none" },
-            }}
-          >
-            {subagents.map((sibling) => {
-              const active = sibling.id === subagentId;
-              return (
-                <Chip
-                  key={sibling.id}
-                  size="small"
-                  clickable
-                  onClick={() => onSelectSubagent(sibling.id)}
-                  icon={
-                    <Box sx={{ display: "inline-flex", alignItems: "center", ml: 0.75 }}>
-                      <StatusBadgeIcon status={sibling.status} />
-                    </Box>
-                  }
-                  label={`${sibling.role || (isZh ? "子 Agent" : "Subagent")} · Step ${
-                    sibling.stepCount
-                  }`}
-                  variant={active ? "filled" : "outlined"}
-                  color={active ? "primary" : "default"}
+          <Box sx={{ mt: 1.05 }}>
+            {showSiblingFilters && (
+              <Stack
+                direction="row"
+                spacing={0.65}
+                alignItems="center"
+                justifyContent="space-between"
+                sx={{ mb: 0.75, flexWrap: "wrap", rowGap: 0.6 }}
+              >
+                <Stack
+                  direction="row"
+                  spacing={0.45}
+                  alignItems="center"
                   sx={{
-                    height: 25,
-                    fontSize: 11.5,
-                    fontWeight: active ? 600 : 500,
-                    flexShrink: 0,
-                    maxWidth: 230,
+                    overflowX: "auto",
+                    scrollbarWidth: "none",
+                    "&::-webkit-scrollbar": { display: "none" },
                   }}
-                />
-              );
-            })}
-          </Stack>
+                >
+                  {(
+                    [
+                      {
+                        key: "all" as const,
+                        label: isZh ? "全部" : "All",
+                        count: siblingSummary.total,
+                      },
+                      {
+                        key: "running" as const,
+                        label: isZh ? "运行中" : "Running",
+                        count: siblingSummary.runningCount,
+                      },
+                      {
+                        key: "completed" as const,
+                        label: isZh ? "已完成" : "Done",
+                        count: siblingSummary.completedCount,
+                      },
+                      {
+                        key: "abnormal" as const,
+                        label: isZh ? "异常" : "Failed",
+                        count: siblingSummary.failedCount + siblingSummary.killedCount,
+                      },
+                    ]
+                  ).map((cap) => {
+                    const active = siblingStatusFilter === cap.key;
+                    return (
+                      <Chip
+                        key={cap.key}
+                        size="small"
+                        clickable
+                        onClick={() => setSiblingStatusFilter(cap.key)}
+                        label={`${cap.label} ${cap.count}`}
+                        variant={active ? "filled" : "outlined"}
+                        color={
+                          active
+                            ? cap.key === "abnormal"
+                              ? "error"
+                              : cap.key === "completed"
+                                ? "success"
+                                : "primary"
+                            : "default"
+                        }
+                        sx={{
+                          height: 21,
+                          fontSize: 10.5,
+                          fontWeight: active ? 600 : 500,
+                          opacity: !active && cap.count === 0 ? 0.55 : 1,
+                          "& .MuiChip-label": { px: 0.75 },
+                        }}
+                      />
+                    );
+                  })}
+                </Stack>
+
+                <Box
+                  sx={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 0.5,
+                    px: 0.9,
+                    height: 24,
+                    flex: "1 1 160px",
+                    maxWidth: 230,
+                    borderRadius: "8px",
+                    border: "1px solid",
+                    borderColor: siblingSearchQuery ? "primary.main" : "divider",
+                    bgcolor: "background.paper",
+                    transition: "border-color 150ms ease",
+                  }}
+                >
+                  <SearchRoundedIcon
+                    sx={{ fontSize: 13.5, color: "text.secondary", flexShrink: 0 }}
+                  />
+                  <InputBase
+                    fullWidth
+                    value={siblingSearchQuery}
+                    onChange={(e) => setSiblingSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape" && siblingSearchQuery) {
+                        e.stopPropagation();
+                        setSiblingSearchQuery("");
+                      } else if (
+                        e.key === "Enter" &&
+                        filteredSiblings.length > 0 &&
+                        !e.nativeEvent.isComposing
+                      ) {
+                        e.preventDefault();
+                        onSelectSubagent(filteredSiblings[0].id);
+                      }
+                    }}
+                    placeholder={
+                      isZh ? "秒搜子 Agent 角色 / 动作…" : "Search role or activity…"
+                    }
+                    sx={{ fontSize: 11.5 }}
+                  />
+                  {siblingSearchQuery && (
+                    <IconButton
+                      size="small"
+                      onClick={() => setSiblingSearchQuery("")}
+                      sx={{ p: 0.15 }}
+                    >
+                      <CloseRoundedIcon sx={{ fontSize: 12.5 }} />
+                    </IconButton>
+                  )}
+                </Box>
+              </Stack>
+            )}
+
+            {filteredSiblings.length === 0 ? (
+              <Stack
+                direction="row"
+                spacing={0.75}
+                alignItems="center"
+                sx={{ py: 0.3 }}
+              >
+                <Typography variant="caption" color="text.secondary" fontSize={11.5}>
+                  {isZh ? "无匹配子 Agent" : "No matching subagents"}
+                </Typography>
+                <Button
+                  size="small"
+                  onClick={() => {
+                    setSiblingStatusFilter("all");
+                    setSiblingSearchQuery("");
+                  }}
+                  sx={{ minWidth: 0, px: 0.75, py: 0.1, fontSize: 11, borderRadius: "999px" }}
+                >
+                  {isZh ? "重置筛选" : "Reset"}
+                </Button>
+              </Stack>
+            ) : (
+              <Stack
+                ref={pillsScrollRef}
+                direction="row"
+                spacing={0.65}
+                alignItems="center"
+                sx={{
+                  position: "relative",
+                  pb: 0.25,
+                  overflowX: "auto",
+                  scrollbarWidth: "none",
+                  "&::-webkit-scrollbar": { display: "none" },
+                }}
+              >
+                {filteredSiblings.map((sibling) => {
+                  const active = sibling.id === subagentId;
+                  return (
+                    <Chip
+                      key={sibling.id}
+                      ref={(node) => {
+                        if (node) {
+                          pillElsRef.current.set(sibling.id, node);
+                        } else {
+                          pillElsRef.current.delete(sibling.id);
+                        }
+                      }}
+                      size="small"
+                      clickable
+                      onClick={() => onSelectSubagent(sibling.id)}
+                      icon={
+                        <Box sx={{ display: "inline-flex", alignItems: "center", ml: 0.75 }}>
+                          <StatusBadgeIcon status={sibling.status} />
+                        </Box>
+                      }
+                      label={`${sibling.role || (isZh ? "子 Agent" : "Subagent")} · Step ${
+                        sibling.stepCount
+                      }`}
+                      variant={active ? "filled" : "outlined"}
+                      color={active ? "primary" : "default"}
+                      sx={{
+                        height: 25,
+                        fontSize: 11.5,
+                        fontWeight: active ? 600 : 500,
+                        flexShrink: 0,
+                        maxWidth: 230,
+                      }}
+                    />
+                  );
+                })}
+              </Stack>
+            )}
+          </Box>
         )}
       </Box>
 

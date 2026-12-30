@@ -1,0 +1,318 @@
+export interface ParsedFileLink {
+  path: string;
+  basename: string;
+  startLine?: number;
+  endLine?: number;
+  lineLabel?: string;
+}
+
+export interface DetectedAtFileToken {
+  query: string;
+  start: number;
+  end: number;
+}
+
+export interface PathHighlightSegment {
+  text: string;
+  matched: boolean;
+}
+
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Parses `file:///...` links emitted in Markdown (with optional `#L12`, `#L12-L35`,
+ * `#L12C4-L35C8`, or `#12-35` anchors) into decoded local filesystem paths and line ranges.
+ */
+export function parseFileLinkHref(href: string | null | undefined): ParsedFileLink | null {
+  if (!href) return null;
+  const trimmed = href.trim();
+  if (!/^file:\/\//i.test(trimmed)) return null;
+
+  const hashIdx = trimmed.indexOf("#");
+  const urlWithoutHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const rawHash = hashIdx >= 0 ? trimmed.slice(hashIdx + 1).trim() : "";
+
+  const qIdx = urlWithoutHash.indexOf("?");
+  const cleanUrlPart = qIdx >= 0 ? urlWithoutHash.slice(0, qIdx) : urlWithoutHash;
+
+  let rawPathname = "";
+  try {
+    const parsedUrl = new URL(cleanUrlPart);
+    if (parsedUrl.protocol.toLowerCase() !== "file:") return null;
+    if (parsedUrl.hostname && parsedUrl.hostname.toLowerCase() !== "localhost") {
+      rawPathname = `//${parsedUrl.hostname}${parsedUrl.pathname}`;
+    } else {
+      rawPathname = parsedUrl.pathname;
+    }
+  } catch {
+    rawPathname = cleanUrlPart.replace(/^file:\/\/(?:localhost)?/i, "");
+  }
+
+  let decodedPath = safeDecodeUriComponent(rawPathname);
+  if (/^\/[A-Za-z]:\//.test(decodedPath)) {
+    decodedPath = decodedPath.slice(1);
+  }
+  if (!decodedPath) return null;
+
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+
+  if (rawHash) {
+    const lineMatch = /^L?(\d+)(?:[:C]\d+)?(?:-L?(\d+)(?:[:C]\d+)?)?$/i.exec(rawHash);
+    if (lineMatch) {
+      const first = Number.parseInt(lineMatch[1], 10);
+      const second = lineMatch[2] ? Number.parseInt(lineMatch[2], 10) : undefined;
+      if (Number.isFinite(first) && first >= 1) {
+        if (second !== undefined && Number.isFinite(second) && second >= 1) {
+          startLine = Math.min(first, second);
+          endLine = Math.max(first, second);
+        } else {
+          startLine = first;
+        }
+      }
+    }
+  }
+
+  const normalizedSlashes = decodedPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const parts = normalizedSlashes.split("/");
+  const basename = parts[parts.length - 1] || decodedPath;
+
+  const lineLabel =
+    startLine !== undefined
+      ? endLine !== undefined && endLine !== startLine
+        ? `L${startLine}-L${endLine}`
+        : `L${startLine}`
+      : undefined;
+
+  return {
+    path: decodedPath,
+    basename,
+    startLine,
+    endLine,
+    lineLabel,
+  };
+}
+
+/**
+ * Extracts an active `@<query>` workspace file mention token at the caret position.
+ * Triggers only when `@` is at index 0 or immediately preceded by whitespace/newline,
+ * avoiding false positives on emails (`user@domain.com`), backticks, or diff headers (`@@`).
+ */
+export function detectAtFileToken(
+  text: string,
+  caretPos: number | null | undefined,
+): DetectedAtFileToken | null {
+  if (!text) return null;
+  const pos = Math.max(0, Math.min(text.length, caretPos ?? text.length));
+
+  let start = pos;
+  while (start > 0 && !/\s/.test(text[start - 1])) {
+    start -= 1;
+  }
+
+  if (text[start] !== "@") return null;
+  if (start > 0 && !/\s/.test(text[start - 1])) return null;
+
+  const queryBeforeCaret = text.slice(start + 1, pos);
+  if (queryBeforeCaret.startsWith("@") || queryBeforeCaret.includes("`")) {
+    return null;
+  }
+
+  let end = pos;
+  while (end < text.length && !/\s/.test(text[end]) && text[end] !== "`") {
+    end += 1;
+  }
+
+  return {
+    query: queryBeforeCaret,
+    start,
+    end,
+  };
+}
+
+/**
+ * Replaces an `@<query>` token (or inserts at `fallbackCaretPos`) with `` `relative/path` ``
+ * and positions the caret smoothly after a trailing space for uninterrupted typing.
+ */
+export function applyAtFileMention(
+  text: string,
+  token: DetectedAtFileToken | null,
+  relativePath: string,
+  fallbackCaretPos?: number | null,
+): { text: string; caretPos: number } {
+  const cleanRel = relativePath.trim().replace(/^`+|`+$/g, "");
+  const backticked = `\`${cleanRel}\``;
+
+  if (token) {
+    const before = text.slice(0, token.start);
+    const after = text.slice(token.end);
+    if (after.startsWith(" ")) {
+      const nextText = `${before}${backticked}${after}`;
+      return {
+        text: nextText,
+        caretPos: before.length + backticked.length + 1,
+      };
+    }
+    const inserted = `${backticked} `;
+    return {
+      text: `${before}${inserted}${after}`,
+      caretPos: before.length + inserted.length,
+    };
+  }
+
+  const pos = Math.max(0, Math.min(text.length, fallbackCaretPos ?? text.length));
+  const before = text.slice(0, pos);
+  const after = text.slice(pos);
+  const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
+  const prefix = needsLeadingSpace ? " " : "";
+  const suffix = after.startsWith(" ") ? "" : " ";
+  const nextText = `${before}${prefix}${backticked}${suffix}${after}`;
+  const nextCaret = before.length + prefix.length + backticked.length + 1;
+  return {
+    text: nextText,
+    caretPos: Math.min(nextText.length, nextCaret),
+  };
+}
+
+/**
+ * Splits a relative file path into highlighted vs normal text segments for `@file` and fuzzy file pickers.
+ */
+export function splitPathHighlightSegments(
+  filePath: string,
+  query: string,
+): PathHighlightSegment[] {
+  const q = query.trim().toLowerCase();
+  if (!filePath) return [];
+  if (!q) return [{ text: filePath, matched: false }];
+
+  const lowerPath = filePath.toLowerCase();
+  const lastSlash = lowerPath.lastIndexOf("/");
+  const baseStart = lastSlash + 1;
+
+  // Prefer contiguous match inside the filename basename first, then anywhere in path
+  let matchIdx = lowerPath.indexOf(q, baseStart);
+  if (matchIdx === -1) {
+    matchIdx = lowerPath.indexOf(q);
+  }
+
+  if (matchIdx !== -1) {
+    const segments: PathHighlightSegment[] = [];
+    if (matchIdx > 0) {
+      segments.push({ text: filePath.slice(0, matchIdx), matched: false });
+    }
+    segments.push({
+      text: filePath.slice(matchIdx, matchIdx + q.length),
+      matched: true,
+    });
+    if (matchIdx + q.length < filePath.length) {
+      segments.push({ text: filePath.slice(matchIdx + q.length), matched: false });
+    }
+    return segments;
+  }
+
+  // Fallback: ordered fuzzy subsequence highlight
+  const matchedIndices = new Set<number>();
+  let qi = 0;
+  for (let i = 0; i < lowerPath.length && qi < q.length; i++) {
+    if (lowerPath[i] === q[qi]) {
+      matchedIndices.add(i);
+      qi += 1;
+    }
+  }
+
+  if (qi < q.length || matchedIndices.size === 0) {
+    return [{ text: filePath, matched: false }];
+  }
+
+  const segments: PathHighlightSegment[] = [];
+  let runStart = 0;
+  let runMatched = matchedIndices.has(0);
+
+  for (let i = 1; i < filePath.length; i++) {
+    const isMatched = matchedIndices.has(i);
+    if (isMatched !== runMatched) {
+      segments.push({ text: filePath.slice(runStart, i), matched: runMatched });
+      runStart = i;
+      runMatched = isMatched;
+    }
+  }
+  segments.push({ text: filePath.slice(runStart), matched: runMatched });
+  return segments;
+}
+
+/**
+ * Converts an absolute file path inside `workspacePath` to a clean workspace-relative path.
+ */
+export function formatRelativeWorkspacePath(
+  targetPath: string,
+  workspacePath?: string,
+): string {
+  const cleanTarget = targetPath.trim();
+  if (!workspacePath) return cleanTarget;
+  const cleanWs = workspacePath.trim().replace(/\/+$/, "");
+  if (!cleanWs) return cleanTarget;
+  if (cleanTarget === cleanWs) return ".";
+  const prefix = `${cleanWs}/`;
+  if (cleanTarget.startsWith(prefix)) {
+    return cleanTarget.slice(prefix.length);
+  }
+  return cleanTarget;
+}
+
+/**
+ * Formats a code citation token for ChatComposer: `` `path#L10-L25` ``, `` `path#L10` ``, or `` `path` ``.
+ */
+export function formatFileCitation(
+  filePath: string,
+  range?: { startLine: number; endLine: number } | null,
+): string {
+  const clean = filePath.trim().replace(/^`+|`+$/g, "");
+  if (!range || range.startLine < 1) {
+    return `\`${clean}\``;
+  }
+  const start = Math.min(range.startLine, range.endLine);
+  const end = Math.max(range.startLine, range.endLine);
+  if (start === end) {
+    return `\`${clean}#L${start}\``;
+  }
+  return `\`${clean}#L${start}-L${end}\``;
+}
+
+/**
+ * Sorts tasks so `pinned: true` sessions always appear first.
+ * - Without `latestTimestampByTask`: stably partitions pinned tasks ahead of unpinned tasks
+ *   while preserving relative order within each group (zero sidebar jumpiness during live streaming).
+ * - With `latestTimestampByTask`: sorts pinned tasks first, then orders by latest activity descending.
+ */
+export function sortWorkspaceTasks<
+  T extends { id: string; pinned?: boolean; updatedAt?: string; createdAt?: string },
+>(tasks: readonly T[], latestTimestampByTask?: Record<string, string>): T[] {
+  if (tasks.length <= 1) return [...tasks];
+
+  if (!latestTimestampByTask) {
+    const pinned: T[] = [];
+    const unpinned: T[] = [];
+    for (const task of tasks) {
+      if (task.pinned) {
+        pinned.push(task);
+      } else {
+        unpinned.push(task);
+      }
+    }
+    return [...pinned, ...unpinned];
+  }
+
+  return [...tasks].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    const ta = Date.parse(latestTimestampByTask[a.id] || a.updatedAt || a.createdAt || "") || 0;
+    const tb = Date.parse(latestTimestampByTask[b.id] || b.updatedAt || b.createdAt || "") || 0;
+    return tb - ta;
+  });
+}

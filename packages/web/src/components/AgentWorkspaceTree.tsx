@@ -32,6 +32,8 @@ import CallSplitRoundedIcon from "@mui/icons-material/CallSplitRounded";
 import EmojiEventsRoundedIcon from "@mui/icons-material/EmojiEventsRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
+import PushPinRoundedIcon from "@mui/icons-material/PushPinRounded";
+import PushPinOutlinedIcon from "@mui/icons-material/PushPinOutlined";
 import type {
   ForkCompareGroup,
   HarnessDetectionResult,
@@ -42,6 +44,7 @@ import type {
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
 import { localizeQuotaSnapshot } from "../i18n.js";
+import { sortWorkspaceTasks } from "../utils/workspaceFileHelpers.js";
 
 export type EffectiveTaskStatus = "running" | "unread_completed" | "failed" | "idle";
 
@@ -58,6 +61,7 @@ interface AgentWorkspaceTreeProps {
   scanningHarnesses: boolean;
   expandAllSignal: number;
   onSelectTask: (taskId: string) => void;
+  onTogglePinTask?: (taskId: string) => void | Promise<void>;
   onRenameTask: (taskId: string, title: string) => void | Promise<void>;
   onDeleteTask: (taskId: string) => void;
   onBatchDeleteTasks: (taskIds: string[]) => void | Promise<void>;
@@ -111,6 +115,7 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
   scanningHarnesses,
   expandAllSignal,
   onSelectTask,
+  onTogglePinTask,
   onRenameTask,
   onDeleteTask,
   onBatchDeleteTasks,
@@ -239,6 +244,14 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
         wsMap.set(task.repoPath, []);
       }
       wsMap.get(task.repoPath)!.push(task);
+    }
+
+    for (const wsMap of map.values()) {
+      for (const [repoPath, list] of wsMap.entries()) {
+        if (list.length > 1) {
+          wsMap.set(repoPath, sortWorkspaceTasks(list));
+        }
+      }
     }
 
     return map;
@@ -776,6 +789,9 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                                         "&:hover .sess-date": {
                                           display: "none",
                                         },
+                                        "&:hover .sess-pin-static": {
+                                          display: "none",
+                                        },
                                       }}
                                     >
                                       {batchMode ? (
@@ -954,6 +970,31 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                                             />
                                           )}
 
+                                          {task.pinned && (
+                                            <Tooltip title={isZh ? "已置顶会话" : "Pinned session"}>
+                                              <Box
+                                                component="span"
+                                                className={
+                                                  batchMode ? undefined : "sess-pin-static"
+                                                }
+                                                sx={{
+                                                  display: "inline-flex",
+                                                  alignItems: "center",
+                                                  color: "primary.main",
+                                                  opacity: 0.88,
+                                                  flexShrink: 0,
+                                                }}
+                                              >
+                                                <PushPinRoundedIcon
+                                                  sx={{
+                                                    fontSize: 12,
+                                                    transform: "rotate(32deg)",
+                                                  }}
+                                                />
+                                              </Box>
+                                            </Tooltip>
+                                          )}
+
                                           {shortDate && (
                                             <Typography
                                               className={batchMode ? undefined : "sess-date"}
@@ -971,6 +1012,51 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
 
                                           {!batchMode && (
                                             <>
+                                              {onTogglePinTask && (
+                                                <Tooltip
+                                                  title={
+                                                    task.pinned
+                                                      ? isZh
+                                                        ? "取消置顶"
+                                                        : "Unpin session"
+                                                      : isZh
+                                                        ? "置顶会话"
+                                                        : "Pin session"
+                                                  }
+                                                >
+                                                  <IconButton
+                                                    className="sess-action"
+                                                    size="small"
+                                                    sx={{
+                                                      p: 0.15,
+                                                      color: task.pinned
+                                                        ? "primary.main"
+                                                        : undefined,
+                                                    }}
+                                                    onClick={(e) => {
+                                                      e.stopPropagation();
+                                                      void onTogglePinTask(task.id);
+                                                    }}
+                                                  >
+                                                    {task.pinned ? (
+                                                      <PushPinRoundedIcon
+                                                        sx={{
+                                                          fontSize: 13.5,
+                                                          transform: "rotate(32deg)",
+                                                        }}
+                                                      />
+                                                    ) : (
+                                                      <PushPinOutlinedIcon
+                                                        sx={{
+                                                          fontSize: 13.5,
+                                                          transform: "rotate(32deg)",
+                                                        }}
+                                                      />
+                                                    )}
+                                                  </IconButton>
+                                                </Tooltip>
+                                              )}
+
                                               <Tooltip
                                                 title={
                                                   isZh

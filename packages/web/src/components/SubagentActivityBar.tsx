@@ -1,9 +1,12 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Box,
+  Button,
   Chip,
   CircularProgress,
   Collapse,
+  IconButton,
+  InputBase,
   Paper,
   Stack,
   Tooltip,
@@ -16,11 +19,14 @@ import StopCircleOutlinedIcon from "@mui/icons-material/StopCircleOutlined";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
-import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
+import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import type { SubagentStatus, SubagentSummary } from "@hando/protocol";
 import {
+  filterSubagents,
   formatSubagentActivity,
   summarizeSubagents,
+  type SubagentStatusFilter,
 } from "../utils/subagentHelpers.js";
 
 interface SubagentActivityBarProps {
@@ -67,19 +73,23 @@ export const SubagentActivityBar = memo(function SubagentActivityBar({
 }: SubagentActivityBarProps) {
   const summary = useMemo(() => summarizeSubagents(subagents), [subagents]);
   const [expanded, setExpanded] = useState<boolean>(() => summary.hasRunning);
+  const [statusFilter, setStatusFilter] = useState<SubagentStatusFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
 
   const prevTaskIdRef = useRef<string>(taskId);
   const prevHasRunningRef = useRef<boolean>(summary.hasRunning);
   const userToggledWhileIdleRef = useRef<boolean>(false);
   const lastExpandSignalRef = useRef<number>(expandSignal);
 
-  // Reset auto-expand behavior when switching parent session
+  // Reset auto-expand and filter state when switching parent session
   useEffect(() => {
     if (prevTaskIdRef.current !== taskId) {
       prevTaskIdRef.current = taskId;
       prevHasRunningRef.current = summary.hasRunning;
       userToggledWhileIdleRef.current = false;
       setExpanded(summary.hasRunning);
+      setStatusFilter("all");
+      setSearchQuery("");
       return;
     }
 
@@ -102,6 +112,17 @@ export const SubagentActivityBar = memo(function SubagentActivityBar({
     }
   }, [expandSignal]);
 
+  const showFilterToolbar = subagents.length > 5;
+  const abnormalCount = summary.failedCount + summary.killedCount;
+
+  const filteredSubagents = useMemo(
+    () =>
+      showFilterToolbar
+        ? filterSubagents(subagents, statusFilter, searchQuery, isZh)
+        : subagents,
+    [showFilterToolbar, subagents, statusFilter, searchQuery, isZh],
+  );
+
   if (subagents.length === 0) {
     return null;
   }
@@ -112,6 +133,17 @@ export const SubagentActivityBar = memo(function SubagentActivityBar({
     }
     setExpanded((v) => !v);
   };
+
+  const filterCapsules: Array<{
+    key: SubagentStatusFilter;
+    label: string;
+    count: number;
+  }> = [
+    { key: "all", label: isZh ? "全部" : "All", count: summary.total },
+    { key: "running", label: isZh ? "运行中" : "Running", count: summary.runningCount },
+    { key: "completed", label: isZh ? "已完成" : "Done", count: summary.completedCount },
+    { key: "abnormal", label: isZh ? "异常" : "Failed", count: abnormalCount },
+  ];
 
   return (
     <Box sx={{ px: { xs: 1.5, sm: 2.5, lg: 4 }, pt: 0.5, pb: 0.25, flexShrink: 0 }}>
@@ -242,191 +274,327 @@ export const SubagentActivityBar = memo(function SubagentActivityBar({
           </Stack>
         </Stack>
 
-        {/* Collapsible Subagent Cards Grid */}
+        {/* Collapsible Subagent Filter Bar + Cards Grid */}
         <Collapse in={expanded} timeout={180} unmountOnExit>
           <Box
             sx={{
-              px: 1.25,
-              pb: 1.15,
-              pt: 0.35,
               borderTop: "1px solid",
               borderColor: "divider",
-              maxHeight: 224,
-              overflowY: "auto",
             }}
           >
-            <Box
-              sx={{
-                display: "grid",
-                gridTemplateColumns: {
-                  xs: "1fr",
-                  sm: subagents.length === 1 ? "1fr" : "1fr 1fr",
-                },
-                gap: 0.85,
-              }}
-            >
-              {subagents.map((sub) => {
-                const isSelected = activeSubagentId === sub.id;
-                const activityText = formatSubagentActivity(sub, isZh);
+            {showFilterToolbar && (
+              <Stack
+                direction={{ xs: "column", sm: "row" }}
+                alignItems={{ xs: "stretch", sm: "center" }}
+                justifyContent="space-between"
+                spacing={0.75}
+                sx={{
+                  px: 1.25,
+                  py: 0.7,
+                  borderBottom: "1px solid",
+                  borderColor: "divider",
+                  bgcolor: (t) =>
+                    t.palette.mode === "dark"
+                      ? "rgba(255,255,255,0.018)"
+                      : "rgba(15,23,42,0.018)",
+                }}
+              >
+                {/* Status Filter Capsules */}
+                <Stack
+                  direction="row"
+                  spacing={0.5}
+                  alignItems="center"
+                  sx={{
+                    overflowX: "auto",
+                    scrollbarWidth: "none",
+                    "&::-webkit-scrollbar": { display: "none" },
+                    flexShrink: 0,
+                  }}
+                >
+                  {filterCapsules.map((cap) => {
+                    const active = statusFilter === cap.key;
+                    return (
+                      <Chip
+                        key={cap.key}
+                        size="small"
+                        clickable
+                        onClick={() => setStatusFilter(cap.key)}
+                        label={`${cap.label} ${cap.count}`}
+                        variant={active ? "filled" : "outlined"}
+                        color={
+                          active
+                            ? cap.key === "abnormal"
+                              ? "error"
+                              : cap.key === "completed"
+                                ? "success"
+                                : "primary"
+                            : "default"
+                        }
+                        sx={{
+                          height: 22,
+                          fontSize: 11,
+                          fontWeight: active ? 600 : 500,
+                          opacity: !active && cap.count === 0 ? 0.55 : 1,
+                          "& .MuiChip-label": { px: 0.85 },
+                        }}
+                      />
+                    );
+                  })}
+                </Stack>
 
-                return (
-                  <Paper
-                    key={sub.id}
-                    variant="outlined"
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => onInspectSubagent(sub.id)}
+                {/* Quick Search Input */}
+                <Box
+                  sx={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 0.5,
+                    px: 1,
+                    height: 25,
+                    minWidth: { sm: 190, md: 230 },
+                    borderRadius: "8px",
+                    border: "1px solid",
+                    borderColor: searchQuery ? "primary.main" : "divider",
+                    bgcolor: "background.paper",
+                    transition: "border-color 150ms ease",
+                  }}
+                >
+                  <SearchRoundedIcon sx={{ fontSize: 14, color: "text.secondary", flexShrink: 0 }} />
+                  <InputBase
+                    fullWidth
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onInspectSubagent(sub.id);
+                      if (e.key === "Escape" && searchQuery) {
+                        e.stopPropagation();
+                        setSearchQuery("");
                       }
                     }}
-                    sx={{
-                      px: 1.25,
-                      py: 0.9,
-                      borderRadius: "10px",
-                      cursor: "pointer",
-                      outline: "none",
-                      borderColor: isSelected
-                        ? "primary.main"
-                        : sub.status === "running"
-                          ? (t) =>
-                              t.palette.mode === "dark"
-                                ? "rgba(138, 180, 248, 0.28)"
-                                : "rgba(26, 115, 232, 0.22)"
-                          : "divider",
-                      bgcolor: isSelected
-                        ? (t) =>
-                            t.palette.mode === "dark"
-                              ? "rgba(138, 180, 248, 0.12)"
-                              : "rgba(26, 115, 232, 0.06)"
-                        : "background.paper",
-                      transition:
-                        "border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease",
-                      "& .sub-inspect-hint": {
-                        opacity: isSelected ? 1 : 0.72,
-                        transform: "translateX(0)",
-                        transition: "opacity 150ms ease, transform 150ms ease, color 150ms ease",
-                      },
-                      "&:hover, &:focus-visible": {
-                        borderColor: "primary.main",
-                        boxShadow: (t) =>
-                          t.palette.mode === "dark"
-                            ? "0 4px 14px rgba(0,0,0,0.32)"
-                            : "0 3px 10px rgba(26,115,232,0.08)",
-                        "& .sub-inspect-hint": {
-                          opacity: 1,
-                          color: "primary.main",
-                          transform: "translateX(2px)",
-                        },
-                      },
-                    }}
-                  >
-                    {/* Top Row: Status Icon + Role + TypeName + Step Count + Inspect CTA */}
-                    <Stack
-                      direction="row"
-                      alignItems="center"
-                      justifyContent="space-between"
-                      spacing={0.75}
-                      sx={{ mb: 0.4 }}
+                    placeholder={
+                      isZh ? "搜索角色名或当前动作…" : "Filter by role or activity…"
+                    }
+                    sx={{ fontSize: 11.5 }}
+                  />
+                  {searchQuery && (
+                    <IconButton
+                      size="small"
+                      onClick={() => setSearchQuery("")}
+                      sx={{ p: 0.15 }}
                     >
-                      <Stack
-                        direction="row"
-                        spacing={0.75}
-                        alignItems="center"
-                        sx={{ minWidth: 0, flex: 1 }}
-                      >
-                        <SubagentStatusIcon status={sub.status} />
+                      <CloseRoundedIcon sx={{ fontSize: 13 }} />
+                    </IconButton>
+                  )}
+                </Box>
+              </Stack>
+            )}
 
-                        <Tooltip title={sub.role}>
-                          <Typography
-                            variant="body2"
-                            fontWeight={600}
-                            noWrap
-                            sx={{ fontSize: 12.5, minWidth: 0 }}
+            {/* Scrollable Subagent Cards Container (strictly capped at maxHeight: 230) */}
+            <Box
+              sx={{
+                px: 1.25,
+                pb: 1.15,
+                pt: 0.75,
+                maxHeight: 230,
+                overflowY: "auto",
+              }}
+            >
+              {filteredSubagents.length === 0 ? (
+                <Stack
+                  direction="row"
+                  spacing={1}
+                  alignItems="center"
+                  justifyContent="center"
+                  sx={{ py: 2.25 }}
+                >
+                  <Typography variant="caption" color="text.secondary" fontSize={12}>
+                    {isZh ? "没有匹配当前筛选条件的子 Agent" : "No subagents match current filter"}
+                  </Typography>
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      setStatusFilter("all");
+                      setSearchQuery("");
+                    }}
+                    sx={{ minWidth: 0, px: 0.9, py: 0.15, fontSize: 11.5, borderRadius: "999px" }}
+                  >
+                    {isZh ? "重置筛选" : "Reset"}
+                  </Button>
+                </Stack>
+              ) : (
+                <Box
+                  sx={{
+                    display: "grid",
+                    gridTemplateColumns: {
+                      xs: "1fr",
+                      sm: filteredSubagents.length === 1 ? "1fr" : "1fr 1fr",
+                    },
+                    gap: 0.85,
+                  }}
+                >
+                  {filteredSubagents.map((sub) => {
+                    const isSelected = activeSubagentId === sub.id;
+                    const activityText = formatSubagentActivity(sub, isZh);
+
+                    return (
+                      <Paper
+                        key={sub.id}
+                        variant="outlined"
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => onInspectSubagent(sub.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            onInspectSubagent(sub.id);
+                          }
+                        }}
+                        sx={{
+                          px: 1.25,
+                          py: 0.9,
+                          borderRadius: "10px",
+                          cursor: "pointer",
+                          outline: "none",
+                          borderColor: isSelected
+                            ? "primary.main"
+                            : sub.status === "running"
+                              ? (t) =>
+                                  t.palette.mode === "dark"
+                                    ? "rgba(138, 180, 248, 0.28)"
+                                    : "rgba(26, 115, 232, 0.22)"
+                              : "divider",
+                          bgcolor: isSelected
+                            ? (t) =>
+                                t.palette.mode === "dark"
+                                  ? "rgba(138, 180, 248, 0.12)"
+                                  : "rgba(26, 115, 232, 0.06)"
+                            : "background.paper",
+                          transition:
+                            "border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease",
+                          "& .sub-inspect-hint": {
+                            opacity: isSelected ? 1 : 0.72,
+                            transform: "translateX(0)",
+                            transition:
+                              "opacity 150ms ease, transform 150ms ease, color 150ms ease",
+                          },
+                          "&:hover, &:focus-visible": {
+                            borderColor: "primary.main",
+                            boxShadow: (t) =>
+                              t.palette.mode === "dark"
+                                ? "0 4px 14px rgba(0,0,0,0.32)"
+                                : "0 3px 10px rgba(26,115,232,0.08)",
+                            "& .sub-inspect-hint": {
+                              opacity: 1,
+                              color: "primary.main",
+                              transform: "translateX(2px)",
+                            },
+                          },
+                        }}
+                      >
+                        {/* Top Row: Status Icon + Role + TypeName + Step Count + Inspect CTA */}
+                        <Stack
+                          direction="row"
+                          alignItems="center"
+                          justifyContent="space-between"
+                          spacing={0.75}
+                          sx={{ mb: 0.4 }}
+                        >
+                          <Stack
+                            direction="row"
+                            spacing={0.75}
+                            alignItems="center"
+                            sx={{ minWidth: 0, flex: 1 }}
                           >
-                            {sub.role || (isZh ? "子 Agent" : "Subagent")}
+                            <SubagentStatusIcon status={sub.status} />
+
+                            <Tooltip title={sub.role}>
+                              <Typography
+                                variant="body2"
+                                fontWeight={600}
+                                noWrap
+                                sx={{ fontSize: 12.5, minWidth: 0 }}
+                              >
+                                {sub.role || (isZh ? "子 Agent" : "Subagent")}
+                              </Typography>
+                            </Tooltip>
+
+                            {sub.typeName && (
+                              <Chip
+                                size="small"
+                                label={sub.typeName}
+                                variant="outlined"
+                                sx={{
+                                  height: 18,
+                                  fontSize: 10,
+                                  flexShrink: 0,
+                                  fontFamily: '"JetBrains Mono", monospace',
+                                  color: "text.secondary",
+                                  "& .MuiChip-label": { px: 0.65 },
+                                }}
+                              />
+                            )}
+
+                            <Chip
+                              size="small"
+                              label={`Step ${sub.stepCount}`}
+                              sx={{
+                                height: 18,
+                                fontSize: 10,
+                                flexShrink: 0,
+                                fontFamily: '"JetBrains Mono", monospace',
+                                bgcolor: "action.hover",
+                                color: "text.secondary",
+                                "& .MuiChip-label": { px: 0.6 },
+                              }}
+                            />
+                          </Stack>
+
+                          <Stack
+                            className="sub-inspect-hint"
+                            direction="row"
+                            spacing={0.25}
+                            alignItems="center"
+                            sx={{
+                              flexShrink: 0,
+                              color: isSelected ? "primary.main" : "text.secondary",
+                            }}
+                          >
+                            <Typography
+                              variant="caption"
+                              fontWeight={600}
+                              sx={{ fontSize: 11, whiteSpace: "nowrap" }}
+                            >
+                              {isZh ? "查看进展" : "Inspect"}
+                            </Typography>
+                            <ArrowForwardRoundedIcon sx={{ fontSize: 12 }} />
+                          </Stack>
+                        </Stack>
+
+                        {/* Bottom Row: Current Live Tool / Thinking Activity */}
+                        <Tooltip title={activityText} enterDelay={500}>
+                          <Typography
+                            variant="caption"
+                            noWrap
+                            sx={{
+                              display: "block",
+                              pl: 2.7,
+                              fontSize: 11.5,
+                              fontFamily: '"JetBrains Mono", "PingFang SC", monospace',
+                              color:
+                                sub.status === "running"
+                                  ? "text.primary"
+                                  : sub.status === "failed"
+                                    ? "error.main"
+                                    : "text.secondary",
+                              opacity: sub.status === "running" ? 0.92 : 0.78,
+                            }}
+                          >
+                            {activityText}
                           </Typography>
                         </Tooltip>
-
-                        {sub.typeName && (
-                          <Chip
-                            size="small"
-                            label={sub.typeName}
-                            variant="outlined"
-                            sx={{
-                              height: 18,
-                              fontSize: 10,
-                              flexShrink: 0,
-                              fontFamily: '"JetBrains Mono", monospace',
-                              color: "text.secondary",
-                              "& .MuiChip-label": { px: 0.65 },
-                            }}
-                          />
-                        )}
-
-                        <Chip
-                          size="small"
-                          label={`Step ${sub.stepCount}`}
-                          sx={{
-                            height: 18,
-                            fontSize: 10,
-                            flexShrink: 0,
-                            fontFamily: '"JetBrains Mono", monospace',
-                            bgcolor: "action.hover",
-                            color: "text.secondary",
-                            "& .MuiChip-label": { px: 0.6 },
-                          }}
-                        />
-                      </Stack>
-
-                      <Stack
-                        className="sub-inspect-hint"
-                        direction="row"
-                        spacing={0.25}
-                        alignItems="center"
-                        sx={{
-                          flexShrink: 0,
-                          color: isSelected ? "primary.main" : "text.secondary",
-                        }}
-                      >
-                        <Typography
-                          variant="caption"
-                          fontWeight={600}
-                          sx={{ fontSize: 11, whiteSpace: "nowrap" }}
-                        >
-                          {isZh ? "查看进展" : "Inspect"}
-                        </Typography>
-                        <ArrowForwardRoundedIcon sx={{ fontSize: 12 }} />
-                      </Stack>
-                    </Stack>
-
-                    {/* Bottom Row: Current Live Tool / Thinking Activity */}
-                    <Tooltip title={activityText} enterDelay={500}>
-                      <Typography
-                        variant="caption"
-                        noWrap
-                        sx={{
-                          display: "block",
-                          pl: 2.7,
-                          fontSize: 11.5,
-                          fontFamily: '"JetBrains Mono", "PingFang SC", monospace',
-                          color:
-                            sub.status === "running"
-                              ? "text.primary"
-                              : sub.status === "failed"
-                                ? "error.main"
-                                : "text.secondary",
-                          opacity: sub.status === "running" ? 0.92 : 0.78,
-                        }}
-                      >
-                        {activityText}
-                      </Typography>
-                    </Tooltip>
-                  </Paper>
-                );
-              })}
+                      </Paper>
+                    );
+                  })}
+                </Box>
+              )}
             </Box>
           </Box>
         </Collapse>

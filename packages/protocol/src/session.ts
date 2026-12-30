@@ -40,6 +40,7 @@ export interface TaskWorkspace {
   harnessSessions?: Partial<Record<HarnessId, string>>;
   decisions: string[];
   deadEnds: string[];
+  pinned?: boolean;
   parentTaskId?: string;
   forkGroupId?: string;
   handoffOrigin?: {

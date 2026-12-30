@@ -1,5 +1,7 @@
 import type { SubagentStatus, SubagentSummary, TaskWorkspace } from "@hando/protocol";
 
+export type SubagentStatusFilter = "all" | "running" | "completed" | "abnormal";
+
 export interface SubagentGroupSummary {
   total: number;
   runningCount: number;
@@ -9,6 +11,35 @@ export interface SubagentGroupSummary {
   hasRunning: boolean;
   firstRunningId?: string;
   defaultInspectId?: string;
+}
+
+export function filterSubagents(
+  subagents: readonly SubagentSummary[],
+  statusFilter: SubagentStatusFilter,
+  query: string,
+  isZh: boolean,
+): SubagentSummary[] {
+  const q = query.trim().toLowerCase();
+  if (statusFilter === "all" && !q) {
+    return subagents as SubagentSummary[];
+  }
+
+  return subagents.filter((sub) => {
+    if (statusFilter === "running" && sub.status !== "running") return false;
+    if (statusFilter === "completed" && sub.status !== "completed") return false;
+    if (
+      statusFilter === "abnormal" &&
+      sub.status !== "failed" &&
+      sub.status !== "killed"
+    ) {
+      return false;
+    }
+
+    if (!q) return true;
+    const activity = formatSubagentActivity(sub, isZh).toLowerCase();
+    const hay = `${sub.role ?? ""} ${sub.typeName ?? ""} ${sub.currentActivity ?? ""} ${activity} ${sub.model ?? ""} ${sub.id}`.toLowerCase();
+    return hay.includes(q);
+  });
 }
 
 export function hasActiveSubagent(subagents: SubagentSummary[] | undefined): boolean {

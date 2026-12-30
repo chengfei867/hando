@@ -25,7 +25,12 @@ import type {
   PromptTemplate,
   PromptTemplateCategory,
   QueuedPromptItem,
+  WorkspaceFileEntry,
 } from "@hando/protocol";
+import {
+  AtFileMenu,
+  useWorkspaceFilesSearch,
+} from "./AtFileMenu.js";
 import {
   BUILTIN_PROMPT_TEMPLATES,
   buildSlashMenuEntries,
@@ -33,6 +38,10 @@ import {
   SlashTemplateMenu,
   type SlashMenuEntry,
 } from "./SlashTemplateMenu.js";
+import {
+  applyAtFileMention,
+  detectAtFileToken,
+} from "../utils/workspaceFileHelpers.js";
 
 export type ComposerMode = "run" | "decision" | "deadEnd";
 export type DeliveryMode = "queue" | "interrupt";
@@ -45,12 +54,13 @@ interface ComposerDraft {
 
 interface ChatComposerProps {
   taskId: string;
+  workspacePath?: string;
   disabled: boolean;
   isTaskRunning: boolean;
   harnessLabel: string;
   queuedItems?: QueuedPromptItem[];
   promptTemplates?: PromptTemplate[];
-  externalDraftSignal?: { seq: number; text: string };
+  externalDraftSignal?: { seq: number; text: string; append?: boolean };
   isZh: boolean;
   onSubmit: (
     mode: ComposerMode,
@@ -111,6 +121,7 @@ function detectSlashToken(
 
 export const ChatComposer = memo(function ChatComposer({
   taskId,
+  workspacePath,
   disabled,
   isTaskRunning,
   harnessLabel,
@@ -142,6 +153,11 @@ export const ChatComposer = memo(function ChatComposer({
   const [dismissedSlashText, setDismissedSlashText] = useState<string | null>(null);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const [customManagerOpen, setCustomManagerOpen] = useState(false);
+
+  // @file workspace file mention menu state
+  const [manualAtOpen, setManualAtOpen] = useState(false);
+  const [dismissedAtKey, setDismissedAtKey] = useState<string | null>(null);
+  const [atActiveIdx, setAtActiveIdx] = useState(0);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
@@ -175,15 +191,40 @@ export const ChatComposer = memo(function ChatComposer({
     setAttachments(saved?.attachments ?? []);
     setManualSlashOpen(false);
     setDismissedSlashText(null);
+    setManualAtOpen(false);
+    setDismissedAtKey(null);
   }, [taskId]);
+
+  const detectedAt = useMemo(() => detectAtFileToken(text, caretPos), [text, caretPos]);
+  const currentAtKey = detectedAt ? `${detectedAt.start}:${text}` : null;
+  const autoAtOpen =
+    !disabled &&
+    focused &&
+    detectedAt !== null &&
+    dismissedAtKey !== currentAtKey;
+  const atMenuOpen = !disabled && (manualAtOpen || autoAtOpen);
+  const atFilterQuery = detectedAt ? detectedAt.query : "";
+
+  const { files: atFiles, loading: atFilesLoading } = useWorkspaceFilesSearch(
+    atMenuOpen,
+    workspacePath,
+    atFilterQuery,
+    70,
+    120,
+  );
+
+  useEffect(() => {
+    setAtActiveIdx(0);
+  }, [atFilterQuery, atMenuOpen]);
 
   const detectedSlash = useMemo(() => detectSlashToken(text, caretPos), [text, caretPos]);
   const autoSlashOpen =
     !disabled &&
+    !atMenuOpen &&
     focused &&
     detectedSlash !== null &&
     dismissedSlashText !== text;
-  const slashMenuOpen = !disabled && (manualSlashOpen || autoSlashOpen);
+  const slashMenuOpen = !disabled && !atMenuOpen && (manualSlashOpen || autoSlashOpen);
   const slashFilterQuery = detectedSlash ? detectedSlash.token : "";
 
   const slashEntries = useMemo(
@@ -198,18 +239,19 @@ export const ChatComposer = memo(function ChatComposer({
     setSlashActiveIdx(0);
   }, [slashFilterQuery, slashMenuOpen]);
 
-  // Click outside closes manually toggled slash menu
+  // Click outside closes manually toggled slash or @file menu
   useEffect(() => {
-    if (!manualSlashOpen) return;
+    if (!manualSlashOpen && !manualAtOpen) return;
     function onDocMouseDown(e: MouseEvent) {
       const root = composerRootRef.current;
       if (root && e.target instanceof Node && !root.contains(e.target)) {
         setManualSlashOpen(false);
+        setManualAtOpen(false);
       }
     }
     document.addEventListener("mousedown", onDocMouseDown);
     return () => document.removeEventListener("mousedown", onDocMouseDown);
-  }, [manualSlashOpen]);
+  }, [manualSlashOpen, manualAtOpen]);
 
   const focusInputAtEnd = useCallback(() => {
     window.requestAnimationFrame(() => {
@@ -234,10 +276,18 @@ export const ChatComposer = memo(function ChatComposer({
     setMode("run");
     setManualSlashOpen(false);
     setDismissedSlashText(null);
-    setText(externalDraftSignal.text);
+    setManualAtOpen(false);
+    setDismissedAtKey(null);
+    const nextText = externalDraftSignal.append
+      ? liveDraftRef.current.text.trim()
+        ? `${liveDraftRef.current.text.replace(/\s+$/, "")} ${externalDraftSignal.text} `
+        : `${externalDraftSignal.text} `
+      : externalDraftSignal.text;
+    setText(nextText);
+    setCaretPos(nextText.length);
     if (taskId) {
       draftsByTaskRef.current.set(taskId, {
-        text: externalDraftSignal.text,
+        text: nextText,
         mode: "run",
         attachments: liveDraftRef.current.attachments,
       });
@@ -246,6 +296,64 @@ export const ChatComposer = memo(function ChatComposer({
       focusInputAtEnd();
     }
   }, [externalDraftSignal, disabled, taskId, focusInputAtEnd]);
+
+  const handleApplyAtFile = useCallback(
+    (entry: WorkspaceFileEntry) => {
+      const result = applyAtFileMention(text, detectedAt, entry.path, caretPos);
+      setManualAtOpen(false);
+      setDismissedAtKey(null);
+      setText(result.text);
+      setCaretPos(result.caretPos);
+      window.requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (!el) return;
+        el.focus();
+        try {
+          el.setSelectionRange(result.caretPos, result.caretPos);
+        } catch {
+          // ignore
+        }
+      });
+    },
+    [text, detectedAt, caretPos],
+  );
+
+  const handleToggleAtMenuButton = useCallback(() => {
+    setManualSlashOpen(false);
+    if (atMenuOpen) {
+      setManualAtOpen(false);
+      if (detectedAt) {
+        setDismissedAtKey(`${detectedAt.start}:${text}`);
+      }
+      inputRef.current?.focus();
+      return;
+    }
+
+    setDismissedAtKey(null);
+    if (detectedAt) {
+      setManualAtOpen(true);
+      inputRef.current?.focus();
+      return;
+    }
+
+    const pos = Math.max(0, Math.min(text.length, caretPos ?? text.length));
+    const insertStr = pos > 0 && !/\s/.test(text[pos - 1]) ? " @" : "@";
+    const nextText = `${text.slice(0, pos)}${insertStr}${text.slice(pos)}`;
+    const nextCaret = pos + insertStr.length;
+    setText(nextText);
+    setCaretPos(nextCaret);
+    setManualAtOpen(true);
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      try {
+        el.setSelectionRange(nextCaret, nextCaret);
+      } catch {
+        // ignore
+      }
+    });
+  }, [atMenuOpen, detectedAt, text, caretPos]);
 
   const handleApplySlashEntry = useCallback(
     (entry: SlashMenuEntry) => {
@@ -415,6 +523,8 @@ export const ChatComposer = memo(function ChatComposer({
     }
     setManualSlashOpen(false);
     setDismissedSlashText(null);
+    setManualAtOpen(false);
+    setDismissedAtKey(null);
     setText("");
     if (outgoingAttachments) setAttachments([]);
     void onSubmit(
@@ -569,8 +679,20 @@ export const ChatComposer = memo(function ChatComposer({
         </Paper>
       )}
 
-      {/* Anchor wrapper so SlashTemplateMenu floats smoothly directly above the composer */}
+      {/* Anchor wrapper so SlashTemplateMenu & AtFileMenu float smoothly directly above the composer */}
       <Box ref={composerRootRef} sx={{ maxWidth: 800, mx: "auto", position: "relative" }}>
+        <AtFileMenu
+          open={atMenuOpen}
+          workspacePath={workspacePath}
+          query={atFilterQuery}
+          files={atFiles}
+          loading={atFilesLoading}
+          activeIndex={Math.min(atActiveIdx, Math.max(0, atFiles.length - 1))}
+          isZh={isZh}
+          onHoverIndex={setAtActiveIdx}
+          onSelectFile={handleApplyAtFile}
+        />
+
         <SlashTemplateMenu
           open={slashMenuOpen}
           entries={slashEntries}
@@ -716,14 +838,62 @@ export const ChatComposer = memo(function ChatComposer({
             }}
             onChange={(e) => {
               const val = e.target.value;
+              const nextPos = e.target.selectionStart;
               setText(val);
-              setCaretPos(e.target.selectionStart);
+              setCaretPos(nextPos);
               if (dismissedSlashText && val !== dismissedSlashText) {
                 setDismissedSlashText(null);
               }
+              if (dismissedAtKey) {
+                setDismissedAtKey(null);
+              }
+              if (manualAtOpen && !detectAtFileToken(val, nextPos)) {
+                setManualAtOpen(false);
+              }
             }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+
+              if (atMenuOpen) {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setManualAtOpen(false);
+                  if (detectedAt) {
+                    setDismissedAtKey(`${detectedAt.start}:${text}`);
+                  }
+                  return;
+                }
+                if (atFiles.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setAtActiveIdx((prev) => (prev + 1) % atFiles.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setAtActiveIdx((prev) => (prev - 1 + atFiles.length) % atFiles.length);
+                    return;
+                  }
+                  if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                    e.preventDefault();
+                    const picked = atFiles[Math.min(atActiveIdx, atFiles.length - 1)];
+                    if (picked) {
+                      handleApplyAtFile(picked);
+                    }
+                    return;
+                  }
+                } else if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                  e.preventDefault();
+                  if (!atFilesLoading) {
+                    setManualAtOpen(false);
+                    if (detectedAt) {
+                      setDismissedAtKey(`${detectedAt.start}:${text}`);
+                    }
+                  }
+                  return;
+                }
+              }
 
               if (slashMenuOpen) {
                 if (e.key === "Escape") {
@@ -755,6 +925,13 @@ export const ChatComposer = memo(function ChatComposer({
                     }
                     return;
                   }
+                } else if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                  e.preventDefault();
+                  setManualSlashOpen(false);
+                  if (detectedSlash) {
+                    setDismissedSlashText(text);
+                  }
+                  return;
                 }
               }
 
@@ -778,11 +955,11 @@ export const ChatComposer = memo(function ChatComposer({
                     : "Record a dead end to avoid…"
                   : isTaskRunning
                     ? isZh
-                      ? "Agent 运行中：输入 / 唤起模板，Enter 加入待发队列，⌘+Enter 立即打断发送…"
-                      : "Agent running: type / for templates, Enter to queue, ⌘+Enter to interrupt…"
+                      ? "Agent 运行中：输入 @ 引用文件、/ 唤起模板，Enter 加入待发队列，⌘+Enter 打断发送…"
+                      : "Agent running: @ to mention files, / for templates, Enter to queue, ⌘+Enter to interrupt…"
                     : isZh
-                      ? `给 ${harnessLabel} 发指令（输入 / 唤起快捷模板，支持粘贴图片，Enter 发送）…`
-                      : `Message ${harnessLabel} (type / for templates, paste images, Enter to send)…`
+                      ? `给 ${harnessLabel} 发指令（输入 @ 引用文件、/ 唤起模板，支持粘贴图片，Enter 发送）…`
+                      : `Message ${harnessLabel} (@ to mention files, / for templates, paste images, Enter to send)…`
             }
             sx={{ fontSize: 14, py: 0.75 }}
           />
@@ -830,6 +1007,7 @@ export const ChatComposer = memo(function ChatComposer({
                     size="small"
                     disabled={disabled}
                     onClick={() => {
+                      setManualAtOpen(false);
                       setManualSlashOpen((prev) => {
                         const next = !prev;
                         if (next) {
@@ -864,6 +1042,47 @@ export const ChatComposer = memo(function ChatComposer({
                     }}
                   >
                     /
+                  </IconButton>
+                </span>
+              </Tooltip>
+
+              <Tooltip
+                title={
+                  isZh
+                    ? "引用工作区文件 (输入 @ 唤起)"
+                    : "Mention workspace file (type @)"
+                }
+              >
+                <span>
+                  <IconButton
+                    size="small"
+                    disabled={disabled}
+                    onClick={handleToggleAtMenuButton}
+                    sx={{
+                      width: 28,
+                      height: 28,
+                      flexShrink: 0,
+                      borderRadius: "8px",
+                      fontFamily: '"JetBrains Mono", monospace',
+                      fontWeight: 700,
+                      fontSize: 13,
+                      color: atMenuOpen ? "primary.main" : "text.secondary",
+                      bgcolor: atMenuOpen
+                        ? (t) =>
+                            t.palette.mode === "dark"
+                              ? "rgba(138,180,248,0.16)"
+                              : "rgba(26,115,232,0.10)"
+                        : "transparent",
+                      border: "1px solid",
+                      borderColor: atMenuOpen ? "primary.main" : "divider",
+                      "&:hover": {
+                        color: "primary.main",
+                        borderColor: "primary.main",
+                        bgcolor: "action.hover",
+                      },
+                    }}
+                  >
+                    @
                   </IconButton>
                 </span>
               </Tooltip>
