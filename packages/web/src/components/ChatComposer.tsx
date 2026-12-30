@@ -587,7 +587,17 @@ export const ChatComposer = memo(function ChatComposer({
   }
 
   return (
-    <Box sx={{ px: { xs: 1.5, sm: 2.5, lg: 4 }, pb: 2.25, pt: 0.75 }}>
+    <Box sx={{ containerType: "inline-size", width: "100%" }}>
+    <Box
+      sx={{
+        px: { xs: 1.5, sm: 2.5, lg: 4 },
+        pb: 2.25,
+        pt: 0.75,
+        "@container (max-width: 420px)": {
+          px: 1.5,
+        },
+      }}
+    >
       <input
         ref={fileInputRef}
         type="file"
@@ -758,6 +768,10 @@ export const ChatComposer = memo(function ChatComposer({
             borderRadius: "18px",
             p: 1.25,
             pl: 1.75,
+            "@container (max-width: 420px)": {
+              px: 1.25,
+              py: 1.1,
+            },
             bgcolor: (t) =>
               isDragOver
                 ? t.palette.mode === "dark"
@@ -1004,45 +1018,65 @@ export const ChatComposer = memo(function ChatComposer({
             sx={{ fontSize: 14, py: 0.75 }}
           />
 
-          {/* Non-wrapping flexible action row: mode pills scroll horizontally if ultra-narrow, send button stays pinned bottom-right */}
+          {/* Responsive action row: collapses terminal label <=485px, tightens pills <=420px, wraps cleanly <340px */}
           <Stack
             direction="row"
             alignItems="center"
             justifyContent="space-between"
-            spacing={0.75}
-            sx={{ mt: 0.75, minWidth: 0 }}
+            useFlexGap
+            sx={{
+              mt: 0.75,
+              minWidth: 0,
+              columnGap: 0.75,
+              rowGap: 0.6,
+              flexWrap: "wrap",
+              "@container (max-width: 420px)": {
+                columnGap: 0.5,
+              },
+            }}
           >
             <Stack
               direction="row"
-              spacing={0.35}
+              useFlexGap
               alignItems="center"
               sx={{
                 minWidth: 0,
-                flex: 1,
-                overflowX: "auto",
-                scrollbarWidth: "none",
-                "&::-webkit-scrollbar": { display: "none" },
+                columnGap: 0.35,
+                rowGap: 0.45,
+                flexWrap: "nowrap",
+                "@container (max-width: 420px)": {
+                  columnGap: 0.25,
+                },
+                "@container (max-width: 340px)": {
+                  flexWrap: "wrap",
+                },
               }}
             >
               <Tooltip title={isZh ? "上传图片（也可直接 Cmd+V 粘贴截图或拖拽）" : "Attach image (or paste / drop)"}>
-                <span>
+                <Box component="span" sx={{ display: "inline-flex", flexShrink: 0 }}>
                   <IconButton
                     size="small"
                     disabled={disabled}
                     onClick={() => fileInputRef.current?.click()}
                     sx={{
+                      width: 28,
+                      height: 28,
                       flexShrink: 0,
                       color: attachments.length > 0 ? "primary.main" : "text.secondary",
                       "&:hover": { color: "primary.main", bgcolor: "action.hover" },
+                      "@container (max-width: 420px)": {
+                        width: 26,
+                        height: 26,
+                      },
                     }}
                   >
                     <AddPhotoAlternateOutlinedIcon sx={{ fontSize: 18 }} />
                   </IconButton>
-                </span>
+                </Box>
               </Tooltip>
 
               <Tooltip title={isZh ? "快捷指令模板 (输入 / 唤起)" : "Prompt Templates (type /)"}>
-                <span>
+                <Box component="span" sx={{ display: "inline-flex", flexShrink: 0 }}>
                   <IconButton
                     size="small"
                     disabled={disabled}
@@ -1079,11 +1113,16 @@ export const ChatComposer = memo(function ChatComposer({
                         borderColor: "primary.main",
                         bgcolor: "action.hover",
                       },
+                      "@container (max-width: 420px)": {
+                        width: 26,
+                        height: 26,
+                        fontSize: 13,
+                      },
                     }}
                   >
                     /
                   </IconButton>
-                </span>
+                </Box>
               </Tooltip>
 
               <Tooltip
@@ -1093,7 +1132,7 @@ export const ChatComposer = memo(function ChatComposer({
                     : "Mention workspace file (type @)"
                 }
               >
-                <span>
+                <Box component="span" sx={{ display: "inline-flex", flexShrink: 0 }}>
                   <IconButton
                     size="small"
                     disabled={disabled}
@@ -1120,11 +1159,16 @@ export const ChatComposer = memo(function ChatComposer({
                         borderColor: "primary.main",
                         bgcolor: "action.hover",
                       },
+                      "@container (max-width: 420px)": {
+                        width: 26,
+                        height: 26,
+                        fontSize: 12.5,
+                      },
                     }}
                   >
                     @
                   </IconButton>
-                </span>
+                </Box>
               </Tooltip>
 
               {(
@@ -1160,6 +1204,11 @@ export const ChatComposer = memo(function ChatComposer({
                               t.palette.mode === "dark" ? "rgba(138,180,248,0.22)" : "#D6E6FF"
                           : "action.hover",
                       },
+                      "@container (max-width: 420px)": {
+                        px: 0.9,
+                        py: 0.25,
+                        fontSize: 11.5,
+                      },
                     }}
                   >
                     {m.label}
@@ -1170,30 +1219,55 @@ export const ChatComposer = memo(function ChatComposer({
 
             <Stack
               direction="row"
-              spacing={0.65}
+              useFlexGap
               alignItems="center"
-              sx={{ ml: "auto", flexShrink: 0 }}
+              sx={{
+                ml: "auto",
+                flexShrink: 0,
+                columnGap: 0.65,
+                "@container (max-width: 420px)": {
+                  columnGap: 0.45,
+                },
+              }}
             >
               <Tooltip title={isZh ? "展开右侧交互终端" : "Open interactive terminal"}>
-                <span>
+                <Box component="span" sx={{ display: "inline-flex", flexShrink: 0 }}>
                   <Button
                     size="small"
                     color="inherit"
                     disabled={disabled}
-                    startIcon={<TerminalRoundedIcon sx={{ fontSize: 15 }} />}
+                    aria-label={isZh ? "展开右侧交互终端" : "Open interactive terminal"}
                     onClick={onOpenTerminal}
                     sx={{
                       minWidth: 0,
+                      height: 28,
                       fontSize: 12,
                       color: "text.secondary",
                       px: 0.9,
+                      gap: 0.6,
                       whiteSpace: "nowrap",
                       flexShrink: 0,
+                      borderRadius: "8px",
+                      "@container (max-width: 485px)": {
+                        width: 28,
+                        px: 0,
+                        gap: 0,
+                      },
                     }}
                   >
-                    {isZh ? "展开终端" : "Terminal"}
+                    <TerminalRoundedIcon sx={{ fontSize: 15, flexShrink: 0 }} />
+                    <Box
+                      component="span"
+                      sx={{
+                        "@container (max-width: 485px)": {
+                          display: "none",
+                        },
+                      }}
+                    >
+                      {isZh ? "展开终端" : "Terminal"}
+                    </Box>
                   </Button>
-                </span>
+                </Box>
               </Tooltip>
 
               {isTaskRunning ? (
@@ -1340,6 +1414,7 @@ export const ChatComposer = memo(function ChatComposer({
           focusInputAtEnd();
         }}
       />
+    </Box>
     </Box>
   );
 });

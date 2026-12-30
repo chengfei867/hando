@@ -81,6 +81,14 @@ import {
   parseInlineCommitShaReference,
   setBoundedCacheEntry,
 } from "./utils/gitCommitHelpers.js";
+import {
+  cleanMermaidLabel,
+  parseMermaidDiagram,
+} from "./utils/mermaidParser.js";
+import {
+  buildFlowchartLayout,
+  buildSequenceLayout,
+} from "./utils/mermaidLayout.js";
 
 test("i18n: localizeQuotaSnapshot translates buckets, metrics, summaries, and notes accurately", () => {
   assert.equal(localizeQuotaSnapshot(undefined, false), undefined);
@@ -2238,4 +2246,302 @@ test("exportSessionMarkdown: doesTimelineContainEventId detects user events, ass
   assert.equal(doesTimelineContainEventId(items, "a_newer_on_disk"), false);
   assert.equal(doesTimelineContainEventId(items, ""), false);
   assert.equal(doesTimelineContainEventId(items, undefined), false);
+});
+
+test("parseMermaidDiagram: parses Hando README.md flowchart TB architecture diagram with subgraphs, quoted labels, and bidirectional edges", () => {
+  const readmeArchMermaid = `
+flowchart TB
+  subgraph Web["Web Workbench (@hando/web · React 19 + MUI MD3)"]
+    Left["左侧导航栏: 工作台总览入口 · 三级会话树与置顶 · 实时额度与 Token 面板"]
+    Center["主画布: 流式时间线 · 92+ 子 Agent 实时透视抽屉 · 失败轮次一键重试 · 双栏分叉竞技场"]
+    Right["右侧四合一工作台: 共享 Chromium 舞台 · 保活 PTY 终端 · 双模式双行号 Git Diff · 代码浏览 Files"]
+    Tools["极客工具链: ⌘K/⌘⇧F 跨会话全文搜索 · ⌘F 会话检索 · @file 引用 · 动态 / 模板 · ? 快捷键"]
+  end
+
+  subgraph Daemon["Local Control-Plane Daemon (@hando/daemon · HTTP + WebSocket)"]
+    Runner["Harness Runner: 结构化流解析 · 并发队列 · ⌘+Enter 即时打断"]
+    Handoff["Handoff Engine: 原 Agent 总结 · 新 Agent 消化全量历史 · 快速快照"]
+    Sync["Session Importer · Subagent Inspector & Cross-Task Search: 按需监听与全文检索"]
+    GitSvc["Git · Worktree & File Explorer: 独立分支隔离 · 未提交与历史提交 Diff · 工作区源码检索"]
+    StageSvc["Shared Stage: Playwright/CDP 浏览器 + 内置 Browser MCP + PTY 会话管理"]
+  end
+
+  subgraph Contracts["Protocol & Adapters (@hando/protocol · @hando/adapters)"]
+    Adapters["统一适配器注册表 · 真实模型型号探测 · 剩余配额与本地用量采集"]
+  end
+
+  subgraph Harnesses["本机已安装的 AI Agent CLI"]
+    H1["Codex CLI"]
+    H2["Claude Code"]
+    H3["Antigravity"]
+    H4["DeepSeek Harness"]
+    H5["OpenCode"]
+  end
+
+  Web <-->|"HTTP REST + WebSocket 实时事件流"| Daemon
+  Daemon --> Contracts
+  Contracts <--> Harnesses
+`;
+
+  const parsed = parseMermaidDiagram(readmeArchMermaid);
+  assert.equal(parsed.kind, "flowchart");
+  if (parsed.kind !== "flowchart") return;
+
+  assert.equal(parsed.direction, "TB");
+  assert.equal(parsed.subgraphs.length, 4);
+  assert.deepEqual(
+    parsed.subgraphs.map((sg) => [sg.id, sg.title, sg.nodeIds.length]),
+    [
+      ["Web", "Web Workbench (@hando/web · React 19 + MUI MD3)", 4],
+      ["Daemon", "Local Control-Plane Daemon (@hando/daemon · HTTP + WebSocket)", 5],
+      ["Contracts", "Protocol & Adapters (@hando/protocol · @hando/adapters)", 1],
+      ["Harnesses", "本机已安装的 AI Agent CLI", 5],
+    ],
+  );
+
+  assert.equal(parsed.nodes.length, 15);
+  const leftNode = parsed.nodes.find((n) => n.id === "Left");
+  assert.ok(leftNode);
+  assert.equal(leftNode.subgraphId, "Web");
+  assert.equal(leftNode.shape, "rect");
+  assert.match(leftNode.label[0], /^左侧导航栏:/);
+
+  assert.equal(parsed.edges.length, 3);
+  assert.deepEqual(parsed.edges[0], {
+    from: "Web",
+    to: "Daemon",
+    label: "HTTP REST + WebSocket 实时事件流",
+    lineStyle: "solid",
+    arrowStart: true,
+    arrowEnd: true,
+  });
+  assert.deepEqual(parsed.edges[1], {
+    from: "Daemon",
+    to: "Contracts",
+    label: undefined,
+    lineStyle: "solid",
+    arrowStart: false,
+    arrowEnd: true,
+  });
+  assert.deepEqual(parsed.edges[2], {
+    from: "Contracts",
+    to: "Harnesses",
+    label: undefined,
+    lineStyle: "solid",
+    arrowStart: true,
+    arrowEnd: true,
+  });
+});
+
+test("parseMermaidDiagram: parses flowchart LR shapes, edge labels, cycles, &-groups, comments, frontmatter, and style directives cleanly", () => {
+  const cyclicFlow = `---
+title: Handoff Retry Cycle
+---
+%%{init: {'theme': 'neutral'}}%%
+flowchart LR
+  %% Full-line comment should be stripped
+  Start(["Start Run"]) --> Check{Decision}
+  Check -->|Yes| Store[("Local Cache<br/>SQLite / JSON")] ==> Done(Complete)
+  Check -.->|Fallback| Start
+  A & B -- Merge --> Check
+  classDef accent fill:#e8f0fe,stroke:#1a73e8
+  class Start,Done accent
+  style Check stroke-width:2px
+  linkStyle 0 stroke:#1a73e8
+`;
+
+  const parsed = parseMermaidDiagram(cyclicFlow);
+  assert.equal(parsed.kind, "flowchart");
+  if (parsed.kind !== "flowchart") return;
+
+  assert.equal(parsed.direction, "LR");
+  const byId = new Map(parsed.nodes.map((n) => [n.id, n]));
+  assert.equal(byId.get("Start")?.shape, "stadium");
+  assert.deepEqual(byId.get("Start")?.label, ["Start Run"]);
+  assert.equal(byId.get("Check")?.shape, "diamond");
+  assert.deepEqual(byId.get("Check")?.label, ["Decision"]);
+  assert.equal(byId.get("Store")?.shape, "cylinder");
+  assert.deepEqual(byId.get("Store")?.label, ["Local Cache", "SQLite / JSON"]);
+  assert.equal(byId.get("Done")?.shape, "round");
+  assert.equal(byId.get("A")?.shape, "rect");
+  assert.equal(byId.get("B")?.shape, "rect");
+
+  // Start->Check, Check->Store, Store==>Done, Check-.->Start, A-->Check, B-->Check
+  assert.equal(parsed.edges.length, 6);
+  assert.deepEqual(parsed.edges[1], {
+    from: "Check",
+    to: "Store",
+    label: "Yes",
+    lineStyle: "solid",
+    arrowStart: false,
+    arrowEnd: true,
+  });
+  assert.deepEqual(parsed.edges[2], {
+    from: "Store",
+    to: "Done",
+    label: undefined,
+    lineStyle: "thick",
+    arrowStart: false,
+    arrowEnd: true,
+  });
+  assert.deepEqual(parsed.edges[3], {
+    from: "Check",
+    to: "Start",
+    label: "Fallback",
+    lineStyle: "dotted",
+    arrowStart: false,
+    arrowEnd: true,
+  });
+  assert.equal(parsed.edges[4].label, "Merge");
+  assert.equal(parsed.edges[5].label, "Merge");
+
+  // Multi-line label cap at 3 lines
+  assert.deepEqual(cleanMermaidLabel("L1<br/>L2<br>L3\\nL4"), ["L1", "L2", "L3 …"]);
+});
+
+test("parseMermaidDiagram: parses sequenceDiagram with participant/actor, autonumber, ->> / -->>, self-messages, Note over, and control blocks", () => {
+  const seqSource = `
+sequenceDiagram
+  autonumber
+  actor User as 开发者
+  participant Web as Web Workbench
+  participant Daemon as Hando Daemon
+
+  User->>+Web: 点击「跨 Agent 交接」
+  Web->>Daemon: POST /api/tasks/:id/handoffs
+  Daemon->>Daemon: 构建无损上下文快照
+  Note over Web,Daemon: WebSocket 实时流式推送事件
+  alt target_digest 模式
+    Daemon-->>-Web: 200 OK (完整清洗历史路径)
+  else quick_snapshot 模式
+    Daemon--)Web: 200 OK (0 Token 快照)
+  end
+  Daemon-xCLI: 超时旧进程安全回收
+`;
+
+  const parsed = parseMermaidDiagram(seqSource);
+  assert.equal(parsed.kind, "sequence");
+  if (parsed.kind !== "sequence") return;
+
+  assert.equal(parsed.autonumber, true);
+  // 3 declared + 1 implicit participant (`CLI`)
+  assert.equal(parsed.participants.length, 4);
+  assert.equal(parsed.participants[0].id, "User");
+  assert.equal(parsed.participants[0].actor, true);
+  assert.deepEqual(parsed.participants[0].label, ["开发者"]);
+  assert.equal(parsed.participants[1].id, "Web");
+  assert.deepEqual(parsed.participants[1].label, ["Web Workbench"]);
+  assert.equal(parsed.participants[3].id, "CLI");
+
+  // 6 messages + 1 Note over = 7 items (alt/else/end flattened cleanly)
+  assert.equal(parsed.items.length, 7);
+
+  const selfMsg = parsed.items[2];
+  assert.equal(selfMsg.kind, "message");
+  if (selfMsg.kind === "message") {
+    assert.equal(selfMsg.from, "Daemon");
+    assert.equal(selfMsg.to, "Daemon");
+    assert.equal(selfMsg.number, 3);
+    assert.deepEqual(selfMsg.text, ["构建无损上下文快照"]);
+  }
+
+  const noteItem = parsed.items[3];
+  assert.deepEqual(noteItem, {
+    kind: "note",
+    placement: "over",
+    participants: ["Web", "Daemon"],
+    text: ["WebSocket 实时流式推送事件"],
+  });
+
+  const dashedReply = parsed.items[4];
+  assert.equal(dashedReply.kind, "message");
+  if (dashedReply.kind === "message") {
+    assert.equal(dashedReply.lineStyle, "dashed");
+    assert.equal(dashedReply.arrowHead, "filled");
+    assert.equal(dashedReply.number, 4);
+  }
+
+  const crossMsg = parsed.items[6];
+  assert.equal(crossMsg.kind, "message");
+  if (crossMsg.kind === "message") {
+    assert.equal(crossMsg.arrowHead, "cross");
+    assert.equal(crossMsg.to, "CLI");
+  }
+});
+
+test("parseMermaidDiagram: returns { kind: 'unsupported' } cleanly on erDiagram, pie, gantt, empty, or node-less inputs", () => {
+  assert.equal(parseMermaidDiagram("").kind, "unsupported");
+  assert.equal(parseMermaidDiagram("   \n  %% only comments \n ").kind, "unsupported");
+
+  const er = parseMermaidDiagram("erDiagram\n  TASK ||--o{ EVENT : contains");
+  assert.equal(er.kind, "unsupported");
+  if (er.kind === "unsupported") {
+    assert.equal(er.diagramType, "erDiagram");
+  }
+
+  const pie = parseMermaidDiagram('pie title Quotas\n  "Codex" : 60\n  "Claude" : 40');
+  assert.equal(pie.kind, "unsupported");
+  if (pie.kind === "unsupported") {
+    assert.equal(pie.diagramType, "pie");
+  }
+
+  assert.equal(parseMermaidDiagram("flowchart TD\n  %% empty body").kind, "unsupported");
+  assert.equal(
+    parseMermaidDiagram("sequenceDiagram\n  participant A\n  participant B").kind,
+    "unsupported",
+  );
+});
+
+test("buildFlowchartLayout & buildSequenceLayout: compute deterministic non-overlapping coordinates for cyclic graphs, README subgraphs, and hyphenated sequence actors", () => {
+  // 1. Pure cycle A --> B --> C --> A terminates cleanly with finite positive coordinates
+  const pureCycle = parseMermaidDiagram(
+    "flowchart LR\n  A([Init]) --> B{Loop?} -->|Continue| C[Step] -.->|Repeat| A\n  C --> C",
+  );
+  assert.equal(pureCycle.kind, "flowchart");
+  if (pureCycle.kind === "flowchart") {
+    const layout = buildFlowchartLayout(pureCycle);
+    assert.ok(layout.width > 100 && Number.isFinite(layout.width));
+    assert.ok(layout.height > 60 && Number.isFinite(layout.height));
+    assert.equal(layout.nodes.length, 3);
+    assert.equal(layout.edges.length, 4);
+    for (const node of layout.nodes) {
+      assert.ok(Number.isFinite(node.x) && Number.isFinite(node.y));
+      assert.ok(node.w > 0 && node.h > 0);
+    }
+  }
+
+  // 2. Subgraph hierarchy keeps all child nodes strictly bounded inside their parent subgraph box
+  const subFlow = parseMermaidDiagram(
+    'flowchart TB\n  subgraph LayerA["Frontend"]\n    N1["Sidebar"]\n    N2["Canvas"]\n  end\n  subgraph LayerB["Daemon"]\n    N3["Runner"]\n  end\n  LayerA <-->|WS| LayerB',
+  );
+  assert.equal(subFlow.kind, "flowchart");
+  if (subFlow.kind === "flowchart") {
+    const layout = buildFlowchartLayout(subFlow);
+    const sgA = layout.subgraphs.find((s) => s.id === "LayerA")!;
+    const sgB = layout.subgraphs.find((s) => s.id === "LayerB")!;
+    assert.ok(sgA && sgB);
+    assert.ok(sgB.y >= sgA.y + sgA.h + 40, "LayerB must be stacked cleanly below LayerA");
+    for (const cid of ["N1", "N2"]) {
+      const child = layout.nodes.find((n) => n.id === cid)!;
+      assert.ok(child.x >= sgA.x && child.x + child.w <= sgA.x + sgA.w);
+      assert.ok(child.y >= sgA.y && child.y + child.h <= sgA.y + sgA.h);
+    }
+  }
+
+  // 3. Hyphenated harness participant IDs in sequenceDiagram + layout bounds
+  const hyphenSeq = parseMermaidDiagram(
+    "sequenceDiagram\n  claude-code->>codex-cli: Handoff context\n  Note right of codex-cli: Worktree synced\n  codex-cli-->>claude-code: Completed",
+  );
+  assert.equal(hyphenSeq.kind, "sequence");
+  if (hyphenSeq.kind === "sequence") {
+    assert.deepEqual(
+      hyphenSeq.participants.map((p) => p.id),
+      ["claude-code", "codex-cli"],
+    );
+    const seqLayout = buildSequenceLayout(hyphenSeq);
+    assert.ok(seqLayout.width > 200 && Number.isFinite(seqLayout.width));
+    assert.ok(seqLayout.height > 120 && Number.isFinite(seqLayout.height));
+    assert.equal(seqLayout.participants.length, 2);
+    assert.equal(seqLayout.rows.length, 3);
+  }
 });

@@ -41,6 +41,7 @@ import type {
   UnifiedEvent,
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
+import { FileLinkContext, useFileLinkContext } from "../utils/fileLinkContext.js";
 import { isImeComposing } from "../utils/keyboardHelpers.js";
 import { ChatTimeline, groupTimelineEvents, type AssistantTurnGroup } from "./ChatTimeline.js";
 import type { DeliveryMode } from "./ChatComposer.js";
@@ -61,6 +62,7 @@ interface ArenaBranchColumnProps {
   onSelectTask: (taskId: string) => void;
   onStopTask: (taskId: string) => void;
   onInspectDiff?: (side: "A" | "B") => void;
+  onFocusStageSide?: (side: "A" | "B") => void;
   onPickWinner: (
     groupId: string,
     winnerTaskId: string,
@@ -85,10 +87,29 @@ const ArenaBranchColumn = memo(function ArenaBranchColumn({
   onSelectTask,
   onStopTask,
   onInspectDiff,
+  onFocusStageSide,
   onPickWinner,
   onCopy,
   isZh,
 }: ArenaBranchColumnProps) {
+  const parentFileLinkCtx = useFileLinkContext();
+  const branchFileLinkCtx = useMemo(
+    () => ({
+      onOpenFileLink: parentFileLinkCtx.onOpenFileLink
+        ? (targetPath: string, startLine?: number, endLine?: number) => {
+            onFocusStageSide?.(side);
+            parentFileLinkCtx.onOpenFileLink?.(targetPath, startLine, endLine);
+          }
+        : undefined,
+      onOpenCommitSha: parentFileLinkCtx.onOpenCommitSha
+        ? (sha: string) => {
+            onFocusStageSide?.(side);
+            parentFileLinkCtx.onOpenCommitSha?.(sha);
+          }
+        : undefined,
+    }),
+    [parentFileLinkCtx, onFocusStageSide, side],
+  );
   const [winnerMenuAnchor, setWinnerMenuAnchor] = useState<HTMLElement | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
 
@@ -670,16 +691,18 @@ const ArenaBranchColumn = memo(function ArenaBranchColumn({
               </Typography>
             </Stack>
           ) : (
-            <ChatTimeline
-              items={groupedItems as Array<{ kind: "event"; event: UnifiedEvent } | AssistantTurnGroup>}
-              isTaskRunning={isRunning}
-              selectedTaskId={task.id}
-              harnessModels={harnessModels}
-              getHarnessLabel={getHarnessLabel}
-              onCopy={onCopy}
-              onSelectTask={onSelectTask}
-              isZh={isZh}
-            />
+            <FileLinkContext.Provider value={branchFileLinkCtx}>
+              <ChatTimeline
+                items={groupedItems as Array<{ kind: "event"; event: UnifiedEvent } | AssistantTurnGroup>}
+                isTaskRunning={isRunning}
+                selectedTaskId={task.id}
+                harnessModels={harnessModels}
+                getHarnessLabel={getHarnessLabel}
+                onCopy={onCopy}
+                onSelectTask={onSelectTask}
+                isZh={isZh}
+              />
+            </FileLinkContext.Provider>
           )}
         </Box>
 
@@ -725,6 +748,7 @@ export interface ForkArenaViewProps {
   onSelectTask: (taskId: string) => void;
   onStopTask: (taskId: string) => void;
   onInspectBranchDiff?: (side: "A" | "B") => void;
+  onFocusStageSide?: (side: "A" | "B") => void;
   onPickWinner: (
     groupId: string,
     winnerTaskId: string,
@@ -756,6 +780,7 @@ export const ForkArenaView = memo(function ForkArenaView({
   onSelectTask,
   onStopTask,
   onInspectBranchDiff,
+  onFocusStageSide,
   onPickWinner,
   onBroadcastPrompt,
   onOpenNewFork,
@@ -1057,6 +1082,7 @@ export const ForkArenaView = memo(function ForkArenaView({
           onSelectTask={onSelectTask}
           onStopTask={onStopTask}
           onInspectDiff={onInspectBranchDiff}
+          onFocusStageSide={onFocusStageSide}
           onPickWinner={handlePickWinnerAction}
           onCopy={onCopy}
           isZh={isZh}
@@ -1076,6 +1102,7 @@ export const ForkArenaView = memo(function ForkArenaView({
           onSelectTask={onSelectTask}
           onStopTask={onStopTask}
           onInspectDiff={onInspectBranchDiff}
+          onFocusStageSide={onFocusStageSide}
           onPickWinner={handlePickWinnerAction}
           onCopy={onCopy}
           isZh={isZh}

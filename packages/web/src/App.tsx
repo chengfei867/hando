@@ -382,7 +382,9 @@ export function App() {
   const [stageSize, setStageSize] = useState<StageSizeMode>("side");
   const [stageTab, setStageTab] = useState<StageTab>("browser");
   const [terminalAutoLaunchSignal, setTerminalAutoLaunchSignal] = useState(0);
+  const fileOpenSeqRef = useRef(0);
   const [fileOpenRequest, setFileOpenRequest] = useState<FileOpenRequest | null>(null);
+  const commitOpenSeqRef = useRef(0);
   const [commitOpenRequest, setCommitOpenRequest] = useState<{
     sha: string;
     seq: number;
@@ -422,6 +424,7 @@ export function App() {
   arenaStageSideRef.current = arenaStageSide;
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const composerDraftSeqRef = useRef(0);
   const [composerDraftSignal, setComposerDraftSignal] = useState<
     { seq: number; text: string; append?: boolean } | undefined
   >(undefined);
@@ -1932,10 +1935,10 @@ export function App() {
         changedFiles: gitSnapshot?.changedFiles,
         isZh,
       });
-      setComposerDraftSignal((prev) => ({
-        seq: (prev?.seq ?? 0) + 1,
+      setComposerDraftSignal({
+        seq: ++composerDraftSeqRef.current,
         text: interpolated,
-      }));
+      });
     },
     [gitSnapshot?.branch, gitSnapshot?.changedFiles, selectedTask, workspaceRoot, isZh],
   );
@@ -2489,10 +2492,10 @@ export function App() {
       }
       setActiveArenaGroupId(null);
     }
-    setComposerDraftSignal((prev) => ({
-      seq: (prev?.seq ?? 0) + 1,
+    setComposerDraftSignal({
+      seq: ++composerDraftSeqRef.current,
       text: promptText,
-    }));
+    });
     setToast(
       isZhRef.current
         ? "已填入审查指令，确认后按 Enter 即可发送"
@@ -2508,12 +2511,12 @@ export function App() {
       setHasOpenedFiles(true);
       setStageOpen(true);
       setStageTab("files");
-      setFileOpenRequest((prev) => ({
-        seq: (prev?.seq ?? 0) + 1,
+      setFileOpenRequest({
+        seq: ++fileOpenSeqRef.current,
         targetPath,
         startLine,
         endLine,
-      }));
+      });
     },
     [],
   );
@@ -2525,10 +2528,10 @@ export function App() {
     setHasOpenedStage(true);
     setStageOpen(true);
     setStageTab("diff");
-    setCommitOpenRequest((prev) => ({
+    setCommitOpenRequest({
       sha: cleanSha,
-      seq: (prev?.seq ?? 0) + 1,
-    }));
+      seq: ++commitOpenSeqRef.current,
+    });
   }, []);
 
   const handleConsumeCommitOpenRequest = useCallback((seq: number) => {
@@ -2558,11 +2561,11 @@ export function App() {
       }
       setActiveArenaGroupId(null);
     }
-    setComposerDraftSignal((prev) => ({
-      seq: (prev?.seq ?? 0) + 1,
+    setComposerDraftSignal({
+      seq: ++composerDraftSeqRef.current,
       text: citationText,
       append: true,
-    }));
+    });
     setToast(
       isZhRef.current
         ? `已引用 ${citationText} 到输入框`
@@ -3156,7 +3159,7 @@ export function App() {
           color="transparent"
           sx={{ px: 1.5, height: 56, justifyContent: "center" }}
         >
-          <Toolbar disableGutters sx={{ minHeight: 52, gap: 0.85 }}>
+          <Toolbar disableGutters sx={{ minHeight: 52, gap: { xs: 0.6, lg: 0.85 } }}>
             <Tooltip title={sidebarOpen ? (isZh ? "收起左侧栏" : "Collapse sidebar") : isZh ? "展开左侧栏" : "Expand sidebar"}>
               <IconButton onClick={() => setSidebarOpen((v) => !v)} size="small">
                 <MenuRoundedIcon fontSize="small" />
@@ -3259,7 +3262,7 @@ export function App() {
             ) : (
               <Stack
                 direction="row"
-                spacing={0.85}
+                spacing={{ xs: 0.55, lg: 0.85 }}
                 alignItems="center"
                 sx={{ minWidth: 0, overflow: "hidden" }}
               >
@@ -3268,7 +3271,9 @@ export function App() {
                   color="text.secondary"
                   noWrap
                   sx={{
-                    maxWidth: { sm: 120, md: 180, lg: 250 },
+                    minWidth: 0,
+                    flexShrink: 1,
+                    maxWidth: { sm: 96, md: 132, lg: 250 },
                     display: { xs: "none", sm: "block" },
                   }}
                 >
@@ -3299,7 +3304,7 @@ export function App() {
                     bgcolor: "background.paper",
                     borderColor: "divider",
                     height: 28,
-                    maxWidth: { xs: 135, md: 175 },
+                    maxWidth: { xs: 130, md: 155, lg: 175 },
                     flexShrink: 0,
                   }}
                 />
@@ -3328,7 +3333,8 @@ export function App() {
                       bgcolor: "background.paper",
                       borderColor: "divider",
                       height: 28,
-                      maxWidth: { xs: 130, md: 180, lg: 230 },
+                      minWidth: 0,
+                      maxWidth: { xs: 118, md: 148, lg: 230 },
                       fontFamily: '"JetBrains Mono", monospace',
                       fontSize: 11.5,
                       "& .MuiChip-label": {
@@ -3399,7 +3405,8 @@ export function App() {
                               ? `${quotaColor}.main`
                               : "text.secondary",
                           height: 28,
-                          maxWidth: { xs: 135, md: 185, lg: 235 },
+                          minWidth: 0,
+                          maxWidth: { xs: 122, md: 152, lg: 235 },
                           fontFamily: '"JetBrains Mono", monospace',
                           fontSize: 11.5,
                           "& .MuiChip-label": {
@@ -3428,12 +3435,12 @@ export function App() {
                     ? `${
                         isWatching === false
                           ? "未找到源会话文件（停止监听）"
-                          : "按需实时同步中（仅打开此会话时监听 CLI 进展），点击立即刷新"
+                          : "外部 CLI 实时同步中（仅打开此会话时监听进展，点击立即刷新）"
                       }${lastSyncLabel ? ` · 上次同步 ${lastSyncLabel}` : ""}\n${selectedTask.importedFrom.sourcePath}`
                     : `${
                         isWatching === false
                           ? "Source transcript missing"
-                          : "Live-syncing CLI progress while open (click to refresh)"
+                          : "Live external CLI sync active (click to refresh)"
                       }${lastSyncLabel ? ` · ${lastSyncLabel}` : ""}\n${selectedTask.importedFrom.sourcePath}`;
 
                   return (
@@ -3446,52 +3453,80 @@ export function App() {
                         size="small"
                         clickable
                         onClick={() => void handleManualSync(selectedTask.id)}
-                        icon={
-                          isSyncingThisTask ? (
-                            <CircularProgress size={11} sx={{ ml: "6px !important" }} />
-                          ) : isWatching === false ? (
-                            <SyncRoundedIcon sx={{ fontSize: "14px !important" }} />
-                          ) : (
-                            <Box
-                              sx={{
-                                width: 7,
-                                height: 7,
-                                ml: "8px !important",
-                                borderRadius: "50%",
-                                bgcolor: isWatching ? "success.main" : "warning.main",
-                                boxShadow: isWatching
-                                  ? "0 0 0 3px rgba(30, 142, 62, 0.2)"
-                                  : "none",
-                                "@keyframes handoLivePulse": {
-                                  "0%, 100%": { opacity: 1, transform: "scale(1)" },
-                                  "50%": { opacity: 0.45, transform: "scale(0.85)" },
-                                },
-                                animation: isWatching
-                                  ? "handoLivePulse 2s ease-in-out infinite"
-                                  : "none",
-                              }}
-                            />
-                          )
-                        }
-                        label={
+                        aria-label={
                           isWatching === false
                             ? isZh
                               ? "源文件离线"
                               : "Source offline"
-                            : isWatching
-                              ? isZh
-                                ? "实时同步"
-                                : "Live sync"
-                              : isZh
-                                ? "同步中…"
-                                : "Syncing…"
+                            : isZh
+                              ? "外部 CLI 实时同步中"
+                              : "Live external CLI sync active"
+                        }
+                        label={
+                          <Stack direction="row" spacing={0.7} alignItems="center">
+                            {isSyncingThisTask ? (
+                              <CircularProgress size={11} />
+                            ) : isWatching === false ? (
+                              <SyncRoundedIcon sx={{ fontSize: 13 }} />
+                            ) : (
+                              <Box
+                                sx={{
+                                  width: 7,
+                                  height: 7,
+                                  borderRadius: "50%",
+                                  flexShrink: 0,
+                                  bgcolor: isWatching ? "success.main" : "warning.main",
+                                  boxShadow: isWatching
+                                    ? "0 0 0 3px rgba(30, 142, 62, 0.2)"
+                                    : "none",
+                                  "@keyframes handoLivePulse": {
+                                    "0%, 100%": { opacity: 1, transform: "scale(1)" },
+                                    "50%": { opacity: 0.45, transform: "scale(0.85)" },
+                                  },
+                                  animation: isWatching
+                                    ? "handoLivePulse 2s ease-in-out infinite"
+                                    : "none",
+                                }}
+                              />
+                            )}
+                            <Box
+                              component="span"
+                              sx={{
+                                display:
+                                  isWatching === false
+                                    ? "inline"
+                                    : { xs: "none", lg: "inline" },
+                              }}
+                            >
+                              {isWatching === false
+                                ? isZh
+                                  ? "源文件离线"
+                                  : "Source offline"
+                                : isWatching
+                                  ? isZh
+                                    ? "实时同步"
+                                    : "Live sync"
+                                  : isZh
+                                    ? "同步中…"
+                                    : "Syncing…"}
+                            </Box>
+                          </Stack>
                         }
                         variant="outlined"
                         sx={{
                           height: 26,
+                          minWidth: 26,
                           fontSize: 11.5,
                           fontWeight: 500,
                           flexShrink: 0,
+                          "& .MuiChip-label": {
+                            px:
+                              isWatching === false
+                                ? 1.05
+                                : { xs: 0.85, lg: 1.05 },
+                            display: "inline-flex",
+                            alignItems: "center",
+                          },
                           borderColor: isWatching
                             ? (t) =>
                                 t.palette.mode === "dark"
@@ -3620,7 +3655,7 @@ export function App() {
                   component="span"
                   sx={{
                     whiteSpace: "nowrap",
-                    "@media (max-width: 1099px)": { display: "none" },
+                    display: { xs: "none", lg: "inline" },
                   }}
                 >
                   {isZh ? "搜索 / 动作…" : "Search…"}
@@ -4026,6 +4061,7 @@ export function App() {
                     onSelectTask={handleSelectTask}
                     onStopTask={(id) => void handleStopTaskById(id)}
                     onInspectBranchDiff={handleInspectArenaBranchDiff}
+                    onFocusStageSide={setArenaStageSide}
                     onPickWinner={handlePickArenaWinner}
                     onBroadcastPrompt={handleArenaBroadcastPrompt}
                     onOpenNewFork={() => setForkOpen(true)}

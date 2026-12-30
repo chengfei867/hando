@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useMemo } from "react";
+import { Component, Suspense, createContext, lazy, memo, useContext, useMemo, type ReactNode } from "react";
 import { Box, IconButton, Tooltip, Typography } from "@mui/material";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
@@ -20,6 +20,168 @@ export { allowSafeAndFileUrlTransform };
 
 const REMARK_PLUGINS = [remarkGfm];
 const InsideMarkdownLinkContext = createContext(false);
+const InsideMarkdownPreContext = createContext(false);
+
+const LazyMermaidDiagramBlock = lazy(() =>
+  import("./MermaidDiagramBlock.js").then((m) => ({
+    default: m.MermaidDiagramBlock,
+  })),
+);
+
+function StandardCodeBlock({
+  language,
+  rawText,
+  onCopy,
+  isZh,
+}: {
+  language: string;
+  rawText: string;
+  onCopy?: (text: string) => void;
+  isZh: boolean;
+}) {
+  return (
+    <Box
+      sx={{
+        my: 1.5,
+        borderRadius: "10px",
+        overflow: "hidden",
+        border: "1px solid",
+        borderColor: "divider",
+        bgcolor: (t) => (t.palette.mode === "dark" ? "#0D1016" : "#161922"),
+        color: "#E8EAED",
+      }}
+    >
+      <Box
+        sx={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          px: 1.5,
+          py: 0.5,
+          bgcolor: "rgba(255,255,255,0.05)",
+          borderBottom: "1px solid rgba(255,255,255,0.08)",
+        }}
+      >
+        <Typography
+          variant="caption"
+          sx={{
+            fontFamily: '"JetBrains Mono", monospace',
+            color: "rgba(232,234,237,0.68)",
+            fontSize: 11.5,
+          }}
+        >
+          {language}
+        </Typography>
+        {onCopy && (
+          <Tooltip title={isZh ? "复制代码" : "Copy code"}>
+            <IconButton
+              size="small"
+              onClick={() => onCopy(rawText)}
+              sx={{ color: "rgba(232,234,237,0.7)", p: 0.35 }}
+            >
+              <ContentCopyRoundedIcon sx={{ fontSize: 14 }} />
+            </IconButton>
+          </Tooltip>
+        )}
+      </Box>
+      <Box
+        component="pre"
+        sx={{
+          m: 0,
+          p: 1.5,
+          overflowX: "auto",
+          fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+          fontSize: 12.5,
+          lineHeight: 1.6,
+        }}
+      >
+        <code>{rawText}</code>
+      </Box>
+    </Box>
+  );
+}
+
+class MermaidBlockSafeBoundary extends Component<
+  { fallback: ReactNode; children: ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return this.props.fallback;
+    }
+    return this.props.children;
+  }
+}
+
+function MarkdownCodeRenderer({
+  className,
+  children,
+  codeProps,
+  isZh,
+  onCopy,
+  onOpenFileLink,
+  onOpenCommitSha,
+}: {
+  className?: string;
+  children: ReactNode;
+  codeProps: React.HTMLAttributes<HTMLElement>;
+  isZh: boolean;
+  onCopy?: (text: string) => void;
+  onOpenFileLink?: OpenFileLinkHandler;
+  onOpenCommitSha?: OpenCommitShaHandler;
+}) {
+  const isInsidePre = useContext(InsideMarkdownPreContext);
+  const match = /language-([A-Za-z0-9_-]+)/.exec(className || "");
+  const rawString = String(children);
+  const rawText = rawString.replace(/\n$/, "");
+  const isBlock = isInsidePre || Boolean(match) || rawString.includes("\n");
+
+  if (!isBlock) {
+    return (
+      <InlineCodeToken
+        rawText={rawText}
+        isZh={isZh}
+        onOpenFileLink={onOpenFileLink}
+        onOpenCommitSha={onOpenCommitSha}
+        codeProps={codeProps}
+      >
+        {children}
+      </InlineCodeToken>
+    );
+  }
+
+  const language = match ? match[1] : "code";
+  const fallbackCodeBlock = (
+    <StandardCodeBlock
+      language={language}
+      rawText={rawText}
+      onCopy={onCopy}
+      isZh={isZh}
+    />
+  );
+
+  if (match?.[1]?.toLowerCase() === "mermaid") {
+    return (
+      <MermaidBlockSafeBoundary fallback={fallbackCodeBlock}>
+        <Suspense fallback={fallbackCodeBlock}>
+          <LazyMermaidDiagramBlock
+            code={rawText}
+            onCopy={onCopy}
+            isZh={isZh}
+          />
+        </Suspense>
+      </MermaidBlockSafeBoundary>
+    );
+  }
+
+  return fallbackCodeBlock;
+}
 
 interface ChatMarkdownProps {
   content: string;
@@ -355,84 +517,25 @@ export const ChatMarkdown = memo(function ChatMarkdown({
           </Box>
         );
       },
-      code({ className, children, ...props }) {
-        const match = /language-(\w+)/.exec(className || "");
-        const rawText = String(children).replace(/\n$/, "");
-        const isBlock = Boolean(match) || rawText.includes("\n");
-
-        if (!isBlock) {
-          return (
-            <InlineCodeToken
-              rawText={rawText}
-              isZh={isZh}
-              onOpenFileLink={onOpenFileLink}
-              onOpenCommitSha={onOpenCommitSha}
-              codeProps={props}
-            >
-              {children}
-            </InlineCodeToken>
-          );
-        }
-
+      pre({ children }) {
         return (
-          <Box
-            sx={{
-              my: 1.5,
-              borderRadius: "10px",
-              overflow: "hidden",
-              border: "1px solid",
-              borderColor: "divider",
-              bgcolor: (t) => (t.palette.mode === "dark" ? "#0D1016" : "#161922"),
-              color: "#E8EAED",
-            }}
+          <InsideMarkdownPreContext.Provider value={true}>
+            {children}
+          </InsideMarkdownPreContext.Provider>
+        );
+      },
+      code({ className, children, ...props }) {
+        return (
+          <MarkdownCodeRenderer
+            className={className}
+            codeProps={props}
+            isZh={isZh}
+            onCopy={onCopy}
+            onOpenFileLink={onOpenFileLink}
+            onOpenCommitSha={onOpenCommitSha}
           >
-            <Box
-              sx={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                px: 1.5,
-                py: 0.5,
-                bgcolor: "rgba(255,255,255,0.05)",
-                borderBottom: "1px solid rgba(255,255,255,0.08)",
-              }}
-            >
-              <Typography
-                variant="caption"
-                sx={{
-                  fontFamily: '"JetBrains Mono", monospace',
-                  color: "rgba(232,234,237,0.68)",
-                  fontSize: 11.5,
-                }}
-              >
-                {match ? match[1] : "code"}
-              </Typography>
-              {onCopy && (
-                <Tooltip title={isZh ? "复制代码" : "Copy code"}>
-                  <IconButton
-                    size="small"
-                    onClick={() => onCopy(rawText)}
-                    sx={{ color: "rgba(232,234,237,0.7)", p: 0.35 }}
-                  >
-                    <ContentCopyRoundedIcon sx={{ fontSize: 14 }} />
-                  </IconButton>
-                </Tooltip>
-              )}
-            </Box>
-            <Box
-              component="pre"
-              sx={{
-                m: 0,
-                p: 1.5,
-                overflowX: "auto",
-                fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
-                fontSize: 12.5,
-                lineHeight: 1.6,
-              }}
-            >
-              <code>{rawText}</code>
-            </Box>
-          </Box>
+            {children}
+          </MarkdownCodeRenderer>
         );
       },
     }),
