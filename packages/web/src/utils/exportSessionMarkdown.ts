@@ -449,3 +449,135 @@ export function matchTimelineItems(items: TimelineRenderItem[], rawQuery: string
 
   return matched;
 }
+
+function doesTimelineItemOwnEventId(
+  item: TimelineRenderItem,
+  targetEventId: string,
+): boolean {
+  if (!targetEventId) return false;
+  if (item.kind !== "assistant_turn") {
+    return item.event.id === targetEventId;
+  }
+  return (
+    item.id === `turn_${targetEventId}` ||
+    item.replies.some((r) => r.id === targetEventId) ||
+    item.traceEntries.some(
+      (t) => t.id === targetEventId || t.id === `${targetEventId}_think`,
+    ) ||
+    Boolean(item.sourceEventIds?.includes(targetEventId))
+  );
+}
+
+/**
+ * Resolves the best effective timeline search query and 0-based match ordinal when jumping
+ * from a cross-session `CrossTaskSearchHit` into `ChatTimeline`.
+ * Handles multi-token cross-context queries (`<repo/branch/title> + <message>`) and multi-hit sessions.
+ */
+export function resolveTimelineSearchJump(
+  items: TimelineRenderItem[],
+  rawQuery: string,
+  targetEventId?: string,
+  snippetMatchText?: string,
+): { effectiveQuery: string; ordinal: number } {
+  const cleanRaw = rawQuery.trim();
+  const cleanSnippet = snippetMatchText?.trim() ?? "";
+  const cleanTargetId = targetEventId?.trim() || undefined;
+  const targetItemIdx = cleanTargetId
+    ? items.findIndex((item) => doesTimelineItemOwnEventId(item, cleanTargetId))
+    : -1;
+
+  let effectiveQuery = cleanRaw;
+  let matchedIndices = effectiveQuery ? matchTimelineItems(items, effectiveQuery) : [];
+
+  if (matchedIndices.length === 0) {
+    if (cleanSnippet) {
+      const snippetMatched = matchTimelineItems(items, cleanSnippet);
+      if (
+        snippetMatched.length > 0 &&
+        (targetItemIdx < 0 || snippetMatched.includes(targetItemIdx))
+      ) {
+        effectiveQuery = cleanSnippet;
+        matchedIndices = snippetMatched;
+      }
+    }
+
+    if (matchedIndices.length === 0 && cleanRaw) {
+      const tokens = cleanRaw.split(/\s+/).filter(Boolean);
+      if (targetItemIdx >= 0) {
+        const targetItem = [items[targetItemIdx]];
+        const targetTokens = tokens.filter(
+          (tk) => matchTimelineItems(targetItem, tk).length > 0,
+        );
+        if (targetTokens.length > 0) {
+          const joined = targetTokens.join(" ");
+          const joinedMatches = matchTimelineItems(items, joined);
+          if (joinedMatches.length > 0) {
+            effectiveQuery = joined;
+            matchedIndices = joinedMatches;
+          }
+        }
+      }
+
+      if (matchedIndices.length === 0 && tokens.length > 1) {
+        const anyMatchingTokens = tokens.filter(
+          (tk) => matchTimelineItems(items, tk).length > 0,
+        );
+        if (anyMatchingTokens.length > 0) {
+          const joined = anyMatchingTokens.join(" ");
+          const joinedMatches = matchTimelineItems(items, joined);
+          if (joinedMatches.length > 0) {
+            effectiveQuery = joined;
+            matchedIndices = joinedMatches;
+          } else {
+            effectiveQuery = anyMatchingTokens[0];
+            matchedIndices = matchTimelineItems(items, effectiveQuery);
+          }
+        }
+      }
+
+      if (matchedIndices.length === 0 && cleanSnippet) {
+        const snippetMatched = matchTimelineItems(items, cleanSnippet);
+        if (snippetMatched.length > 0) {
+          effectiveQuery = cleanSnippet;
+          matchedIndices = snippetMatched;
+        }
+      }
+    }
+  } else if (targetItemIdx >= 0 && !matchedIndices.includes(targetItemIdx)) {
+    // Raw query matched an earlier turn, while this specific hit points to another turn via snippet/token
+    if (cleanSnippet) {
+      const snippetMatched = matchTimelineItems(items, cleanSnippet);
+      if (snippetMatched.includes(targetItemIdx)) {
+        effectiveQuery = cleanSnippet;
+        matchedIndices = snippetMatched;
+      }
+    }
+    if (!matchedIndices.includes(targetItemIdx) && cleanRaw.includes(" ")) {
+      const targetItem = [items[targetItemIdx]];
+      const targetTokens = cleanRaw
+        .split(/\s+/)
+        .filter((tk) => Boolean(tk) && matchTimelineItems(targetItem, tk).length > 0);
+      if (targetTokens.length > 0) {
+        const joined = targetTokens.join(" ");
+        const joinedMatches = matchTimelineItems(items, joined);
+        if (joinedMatches.includes(targetItemIdx)) {
+          effectiveQuery = joined;
+          matchedIndices = joinedMatches;
+        }
+      }
+    }
+  }
+
+  let ordinal = 0;
+  if (targetItemIdx >= 0 && matchedIndices.length > 0) {
+    const foundOrdinal = matchedIndices.indexOf(targetItemIdx);
+    if (foundOrdinal >= 0) {
+      ordinal = foundOrdinal;
+    }
+  }
+
+  return {
+    effectiveQuery: effectiveQuery || cleanSnippet || cleanRaw,
+    ordinal,
+  };
+}

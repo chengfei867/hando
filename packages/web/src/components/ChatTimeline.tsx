@@ -51,8 +51,9 @@ import {
 } from "../utils/exportSessionMarkdown.js";
 import {
   classifyNoticeRecovery,
-  findPrecedingUserPrompt,
+  findPrecedingUserTurn,
   getStandaloneTurnFailureText,
+  type PrecedingUserTurn,
 } from "../utils/timelineRetryHelpers.js";
 import {
   groupTimelineEvents,
@@ -478,7 +479,7 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   searchHitInPlan = false,
   traceMatchQuery = "",
   standaloneFailureText = null,
-  precedingUserPrompt = null,
+  precedingUserTurn = null,
   getHarnessLabel,
   onCopy,
   onRetryPrompt,
@@ -492,10 +493,10 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   searchHitInPlan?: boolean;
   traceMatchQuery?: string;
   standaloneFailureText?: string | null;
-  precedingUserPrompt?: string | null;
+  precedingUserTurn?: PrecedingUserTurn | null;
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
-  onRetryPrompt?: (promptText: string) => void;
+  onRetryPrompt?: (promptText: string, attachments?: ChatAttachment[]) => void;
   isZh: boolean;
 }) {
   const acc = HARNESS_ACCENTS[turn.harnessId] ?? HARNESS_ACCENTS.custom;
@@ -838,13 +839,15 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
                 >
                   {isZh ? "复制报错" : "Copy Error"}
                 </Button>
-                {onRetryPrompt && precedingUserPrompt && !isTaskRunning && (
+                {onRetryPrompt && precedingUserTurn && !isTaskRunning && (
                   <Button
                     size="small"
                     color="error"
                     variant="outlined"
                     startIcon={<ReplayRoundedIcon sx={{ fontSize: "14px !important" }} />}
-                    onClick={() => onRetryPrompt(precedingUserPrompt)}
+                    onClick={() =>
+                      onRetryPrompt(precedingUserTurn.prompt, precedingUserTurn.attachments)
+                    }
                     sx={{
                       height: 25,
                       px: 1.05,
@@ -892,7 +895,7 @@ const TimelineEventRow = memo(function TimelineEventRow({
   isTaskRunning = false,
   selectedTaskId,
   searchHitInHandoff = false,
-  precedingUserPrompt = null,
+  precedingUserTurn = null,
   getHarnessLabel,
   onCopy,
   onSelectTask,
@@ -905,12 +908,12 @@ const TimelineEventRow = memo(function TimelineEventRow({
   isTaskRunning?: boolean;
   selectedTaskId: string;
   searchHitInHandoff?: boolean;
-  precedingUserPrompt?: string | null;
+  precedingUserTurn?: PrecedingUserTurn | null;
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
   onSelectTask: (taskId: string) => void;
   onPreviewImage: (att: ChatAttachment) => void;
-  onRetryPrompt?: (promptText: string) => void;
+  onRetryPrompt?: (promptText: string, attachments?: ChatAttachment[]) => void;
   isZh: boolean;
 }) {
   const [handoffExpanded, setHandoffExpanded] = useState(searchHitInHandoff);
@@ -1242,7 +1245,7 @@ const TimelineEventRow = memo(function TimelineEventRow({
     const canRetry = Boolean(
       (isErrorBanner || isInterruptedBanner) &&
         onRetryPrompt &&
-        precedingUserPrompt &&
+        precedingUserTurn &&
         !isTaskRunning,
     );
 
@@ -1286,7 +1289,9 @@ const TimelineEventRow = memo(function TimelineEventRow({
                   color={isErrorBanner ? "error" : "warning"}
                   variant="outlined"
                   startIcon={<ReplayRoundedIcon sx={{ fontSize: "14px !important" }} />}
-                  onClick={() => onRetryPrompt!(precedingUserPrompt!)}
+                  onClick={() =>
+                    onRetryPrompt!(precedingUserTurn!.prompt, precedingUserTurn!.attachments)
+                  }
                   sx={{
                     height: 25,
                     px: 1.05,
@@ -1331,7 +1336,7 @@ interface ChatTimelineProps {
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
   onSelectTask: (taskId: string) => void;
-  onRetryPrompt?: (promptText: string) => void;
+  onRetryPrompt?: (promptText: string, attachments?: ChatAttachment[]) => void;
   isZh: boolean;
 }
 
@@ -1442,9 +1447,9 @@ export const ChatTimeline = memo(function ChatTimeline({
                           : ""
                       }
                       standaloneFailureText={standaloneErr}
-                      precedingUserPrompt={
+                      precedingUserTurn={
                         standaloneErr && onRetryPrompt
-                          ? findPrecedingUserPrompt(items, idx)
+                          ? findPrecedingUserTurn(items, idx)
                           : null
                       }
                       getHarnessLabel={getHarnessLabel}
@@ -1466,9 +1471,9 @@ export const ChatTimeline = memo(function ChatTimeline({
                     item.event.type === "user_message" &&
                     matchesSearchQuery(item.event.content, normalizedQuery)
                   }
-                  precedingUserPrompt={
+                  precedingUserTurn={
                     item.event.type === "system_notice" && onRetryPrompt
-                      ? findPrecedingUserPrompt(items, idx)
+                      ? findPrecedingUserTurn(items, idx)
                       : null
                   }
                   getHarnessLabel={getHarnessLabel}

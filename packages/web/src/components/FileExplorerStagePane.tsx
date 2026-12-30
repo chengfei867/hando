@@ -158,16 +158,14 @@ const CodeLineRow = memo(function CodeLineRow({
       data-highlighted={isHighlighted ? "true" : undefined}
       data-range-start={isRangeStart ? "true" : undefined}
       data-range-end={isRangeEnd ? "true" : undefined}
-      className="hando-code-row"
+      className={isHighlighted ? "hando-code-row is-highlighted" : "hando-code-row"}
       style={CODE_ROW_INTRINSIC_STYLE}
     >
       <span
         className="hando-code-gutter"
         title={gutterHint}
         onMouseDown={(e) => {
-          if (e.shiftKey) {
-            e.preventDefault();
-          }
+          e.preventDefault();
         }}
         onClick={(e) => {
           e.preventDefault();
@@ -317,6 +315,14 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     filesRefreshNonce,
   );
 
+  const modifiedFiles = useMemo(
+    () =>
+      !selectedFilePath && !parsedSearch.fileQuery.trim()
+        ? matchedFiles.filter((f) => Boolean(f.status)).slice(0, 8)
+        : [],
+    [selectedFilePath, parsedSearch.fileQuery, matchedFiles],
+  );
+
   useEffect(() => {
     setPickerActiveIdx(0);
   }, [searchQuery, pickerOpen]);
@@ -461,6 +467,34 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     return split;
   }, [fileData]);
 
+  const scrollToLineInContainer = useCallback(
+    (container: HTMLElement, clampedLine: number, resetHorizontal: boolean) => {
+      if (clampedLine === 1 && resetHorizontal) {
+        container.scrollTo({ top: 0, left: 0 });
+        return;
+      }
+      const preservedLeft = container.scrollLeft;
+      const lineEl = container.querySelector<HTMLElement>(
+        `[data-code-line="${clampedLine}"]`,
+      );
+      if (lineEl) {
+        const containerRect = container.getBoundingClientRect();
+        const lineRect = lineEl.getBoundingClientRect();
+        const targetTop =
+          container.scrollTop +
+          (lineRect.top - containerRect.top) -
+          container.clientHeight / 2 +
+          lineRect.height / 2;
+        container.scrollTo({
+          top: Math.max(0, targetTop),
+          left: preservedLeft,
+          behavior: "smooth",
+        });
+      }
+    },
+    [],
+  );
+
   // Smoothly scroll target line range to center after file content renders
   useEffect(() => {
     if (!pendingScrollRange || loadingFile || !fileData || fileData.isBinary) return;
@@ -475,27 +509,18 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     const raf = window.requestAnimationFrame(() => {
       const container = codeScrollRef.current;
       if (!container) return;
-      if (clampedLine === 1 && !highlightRange) {
-        container.scrollTo({ top: 0, left: 0 });
-      } else {
-        const lineEl = container.querySelector<HTMLElement>(
-          `[data-code-line="${clampedLine}"]`,
-        );
-        if (lineEl) {
-          const containerRect = container.getBoundingClientRect();
-          const lineRect = lineEl.getBoundingClientRect();
-          const targetTop =
-            container.scrollTop +
-            (lineRect.top - containerRect.top) -
-            container.clientHeight / 2 +
-            lineRect.height / 2;
-          container.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
-        }
-      }
+      scrollToLineInContainer(container, clampedLine, !highlightRange);
       setPendingScrollRange(null);
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [pendingScrollRange, loadingFile, fileData, codeLines.length, highlightRange]);
+  }, [
+    pendingScrollRange,
+    loadingFile,
+    fileData,
+    codeLines.length,
+    highlightRange,
+    scrollToLineInContainer,
+  ]);
 
   const jumpToLineRange = useCallback((rawStart: number, rawEnd?: number) => {
     if (!Number.isFinite(rawStart) || rawStart < 1) return;
@@ -541,6 +566,9 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   );
 
   const handleLineNumberClick = useCallback((lineNum: number, shiftKey: boolean) => {
+    const container = codeScrollRef.current;
+    const preservedLeft = container ? container.scrollLeft : 0;
+
     if (shiftKey) {
       setHighlightRange((prev) => {
         const anchor = selectionAnchorRef.current ?? prev?.startLine ?? lineNum;
@@ -550,17 +578,20 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
           endLine: Math.max(anchor, lineNum),
         };
       });
-      return;
+    } else {
+      selectionAnchorRef.current = lineNum;
+      setHighlightRange((prev) => {
+        if (prev && prev.startLine === lineNum && prev.endLine === lineNum) {
+          selectionAnchorRef.current = null;
+          return null;
+        }
+        return { startLine: lineNum, endLine: lineNum };
+      });
     }
 
-    selectionAnchorRef.current = lineNum;
-    setHighlightRange((prev) => {
-      if (prev && prev.startLine === lineNum && prev.endLine === lineNum) {
-        selectionAnchorRef.current = null;
-        return null;
-      }
-      return { startLine: lineNum, endLine: lineNum };
-    });
+    if (container && container.scrollLeft !== preservedLeft) {
+      container.scrollLeft = preservedLeft;
+    }
   }, []);
 
   const displayRelativePath = useMemo(() => {
@@ -942,6 +973,115 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
               </Typography>
             )}
           </Stack>
+
+          {workspacePath && modifiedFiles.length > 0 && (
+            <Box
+              data-hando-modified-files-bar="true"
+              sx={{
+                px: 1.35,
+                py: 0.85,
+                borderBottom: "1px solid",
+                borderColor: "divider",
+                bgcolor: (t) =>
+                  t.palette.mode === "dark"
+                    ? "rgba(251, 191, 36, 0.04)"
+                    : "rgba(245, 158, 11, 0.035)",
+                flexShrink: 0,
+              }}
+            >
+              <Stack
+                direction="row"
+                alignItems="center"
+                spacing={0.6}
+                sx={{ mb: 0.6 }}
+              >
+                <Typography
+                  variant="caption"
+                  fontWeight={700}
+                  color="text.secondary"
+                  sx={{ fontSize: 11, letterSpacing: "0.02em" }}
+                >
+                  {isZh ? "当前变更文件" : "Modified Files"}
+                </Typography>
+                <Chip
+                  size="small"
+                  label={modifiedFiles.length}
+                  sx={{
+                    height: 16,
+                    fontSize: 10,
+                    fontWeight: 700,
+                    fontFamily: '"JetBrains Mono", monospace',
+                    bgcolor: "action.hover",
+                    color: "text.secondary",
+                    "& .MuiChip-label": { px: 0.55 },
+                  }}
+                />
+              </Stack>
+
+              <Stack
+                direction="row"
+                spacing={0.6}
+                flexWrap="wrap"
+                useFlexGap
+              >
+                {modifiedFiles.map((entry) => {
+                  const baseName = entry.path.split("/").pop() || entry.path;
+                  return (
+                    <Tooltip key={`mod-${entry.path}`} title={entry.path} enterDelay={250}>
+                      <Box
+                        component="button"
+                        type="button"
+                        onClick={() => handlePickFile(entry)}
+                        sx={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 0.6,
+                          px: 0.9,
+                          py: 0.4,
+                          maxWidth: "100%",
+                          borderRadius: "8px",
+                          border: "1px solid",
+                          borderColor: "divider",
+                          bgcolor: "background.paper",
+                          color: "text.primary",
+                          cursor: "pointer",
+                          fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+                          fontSize: 11.5,
+                          lineHeight: 1.3,
+                          transition:
+                            "border-color 140ms ease, background-color 140ms ease",
+                          "&:hover": {
+                            borderColor: "primary.main",
+                            bgcolor: (t) =>
+                              t.palette.mode === "dark"
+                                ? "rgba(138, 180, 248, 0.10)"
+                                : "rgba(26, 115, 232, 0.06)",
+                          },
+                        }}
+                      >
+                        <WorkspaceFileTypeIcon filePath={entry.path} fontSize={13.5} />
+                        <Box
+                          component="span"
+                          sx={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            maxWidth: 180,
+                            fontWeight: 600,
+                          }}
+                        >
+                          {baseName}
+                        </Box>
+                        {entry.status && (
+                          <GitStatusMicroBadge status={entry.status} isZh={isZh} />
+                        )}
+                      </Box>
+                    </Tooltip>
+                  );
+                })}
+              </Stack>
+            </Box>
+          )}
 
           <Box
             ref={initialListRef}
@@ -1450,7 +1590,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
               flex: 1,
               minHeight: 0,
               overflow: "auto",
-              bgcolor: (t) => (t.palette.mode === "dark" ? "#12141A" : "#FFFFFF"),
+              bgcolor: (t) => (t.palette.mode === "dark" ? "#12141A" : "#FAFBFE"),
             }}
           >
             {loadingFile && !fileData ? (
@@ -1516,13 +1656,11 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                     display: "grid",
                     gridTemplateColumns: `${gutterWidthPx}px minmax(0, 1fr)`,
                     alignItems: "stretch",
-                    borderLeft: "3px solid transparent",
                   },
                   "& .hando-code-row:hover": {
                     bgcolor: isDark ? "rgba(255,255,255,0.025)" : "rgba(15,23,42,0.022)",
                   },
-                  "& .hando-code-row[data-highlighted='true']": {
-                    borderLeftColor: "#F59E0B",
+                  "& .hando-code-row.is-highlighted, & .hando-code-row[data-highlighted='true']": {
                     bgcolor: isDark
                       ? "rgba(251, 191, 36, 0.13)"
                       : "rgba(245, 158, 11, 0.12)",
@@ -1542,12 +1680,16 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                       ? "inset 0 1px 0 rgba(251, 191, 36, 0.24), inset 0 -1px 0 rgba(251, 191, 36, 0.24)"
                       : "inset 0 1px 0 rgba(245, 158, 11, 0.22), inset 0 -1px 0 rgba(245, 158, 11, 0.22)",
                   },
-                  "& .hando-code-row[data-highlighted='true']:hover": {
+                  "& .hando-code-row.is-highlighted:hover, & .hando-code-row[data-highlighted='true']:hover": {
                     bgcolor: isDark
                       ? "rgba(251, 191, 36, 0.18)"
                       : "rgba(245, 158, 11, 0.17)",
                   },
                   "& .hando-code-gutter": {
+                    position: "sticky",
+                    left: 0,
+                    zIndex: 2,
+                    boxSizing: "border-box",
                     px: 1,
                     textAlign: "right",
                     WebkitUserSelect: "none",
@@ -1556,18 +1698,24 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                     fontSize: 11,
                     fontWeight: 400,
                     color: "text.disabled",
+                    borderLeft: "3px solid transparent",
                     borderRight: "1px solid",
-                    borderColor: "divider",
-                    bgcolor: isDark
-                      ? "rgba(255,255,255,0.014)"
-                      : "rgba(15,23,42,0.015)",
+                    borderRightColor: isDark
+                      ? "rgba(255,255,255,0.06)"
+                      : "rgba(15,23,42,0.06)",
+                    bgcolor: isDark ? "#12141A" : "#FAFBFE",
                   },
-                  "& .hando-code-row[data-highlighted='true'] .hando-code-gutter": {
+                  "& .hando-code-row:hover .hando-code-gutter": {
+                    bgcolor: isDark ? "#171A22" : "#F4F6FB",
+                  },
+                  "& .hando-code-row.is-highlighted .hando-code-gutter, & .hando-code-row[data-highlighted='true'] .hando-code-gutter": {
                     fontWeight: 700,
                     color: isDark ? "#FCD34D" : "#B45309",
-                    bgcolor: isDark
-                      ? "rgba(251, 191, 36, 0.18)"
-                      : "rgba(245, 158, 11, 0.16)",
+                    borderLeftColor: "#F59E0B",
+                    bgcolor: isDark ? "#292214" : "#FDF5E2",
+                  },
+                  "& .hando-code-row.is-highlighted:hover .hando-code-gutter, & .hando-code-row[data-highlighted='true']:hover .hando-code-gutter": {
+                    bgcolor: isDark ? "#312815" : "#FBEFD4",
                   },
                   "& .hando-code-gutter:hover": {
                     color: "primary.main",

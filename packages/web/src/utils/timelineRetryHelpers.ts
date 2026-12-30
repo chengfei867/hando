@@ -1,25 +1,63 @@
-import type { UnifiedEvent } from "@hando/protocol";
+import type { ChatAttachment, UnifiedEvent } from "@hando/protocol";
 import type { TimelineRenderItem } from "./groupTimelineEvents.js";
+
+export interface PrecedingUserTurn {
+  prompt: string;
+  attachments?: ChatAttachment[];
+}
+
+/**
+ * Walks backwards from `beforeIndex` in `TimelineRenderItem[]` to find the immediate
+ * preceding `user_message` turn (preserving multimodal `attachments` and stopping at
+ * `handoff_created` boundaries or >1 `assistant_turn` gaps).
+ */
+export function findPrecedingUserTurn(
+  items: readonly TimelineRenderItem[],
+  beforeIndex: number,
+): PrecedingUserTurn | null {
+  const start = Math.min(beforeIndex - 1, items.length - 1);
+  let assistantTurnsPassed = 0;
+
+  for (let i = start; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "assistant_turn") {
+      assistantTurnsPassed += 1;
+      if (assistantTurnsPassed > 1) {
+        return null;
+      }
+      continue;
+    }
+
+    if (item.event.type === "handoff_created") {
+      return null;
+    }
+
+    if (item.event.type === "user_message") {
+      const trimmed = item.event.content.trim();
+      const atts = (item.event.attachments ?? []).filter((a) => Boolean(a?.url));
+      if (trimmed.length > 0 || atts.length > 0) {
+        return {
+          prompt: trimmed,
+          ...(atts.length > 0 ? { attachments: atts } : {}),
+        };
+      }
+      return null;
+    }
+  }
+
+  return null;
+}
 
 /**
  * Walks backwards from `beforeIndex` in `TimelineRenderItem[]` to find the most recent
- * preceding non-empty `user_message` prompt text for 1-click turn retry.
+ * preceding `user_message` prompt text for 1-click turn retry.
  */
 export function findPrecedingUserPrompt(
   items: readonly TimelineRenderItem[],
   beforeIndex: number,
 ): string | null {
-  const start = Math.min(beforeIndex - 1, items.length - 1);
-  for (let i = start; i >= 0; i--) {
-    const item = items[i];
-    if (item.kind === "event" && item.event.type === "user_message") {
-      const trimmed = item.event.content.trim();
-      if (trimmed.length > 0) {
-        return trimmed;
-      }
-    }
-  }
-  return null;
+  const turn = findPrecedingUserTurn(items, beforeIndex);
+  return turn?.prompt ?? null;
 }
 
 const INTERRUPTED_NOTICE_PATTERN =

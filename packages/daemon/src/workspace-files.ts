@@ -5,13 +5,12 @@ import {
   lstatSync,
   openSync,
   readdirSync,
-  readlinkSync,
   readSync,
   realpathSync,
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type {
@@ -20,7 +19,15 @@ import type {
   WorkspaceFileContentResponse,
   WorkspaceFileEntry,
 } from "@hando/protocol";
-import { isTrustedWorkspacePath } from "./git-service.js";
+import {
+  collectTrustedRoots,
+  expandPlatformLexicalAliases,
+  findMatchingTrustedRoot,
+  isTrustedWorkspacePath,
+  resolveSafeCandidateInTrustedRoots as resolveSafeCandidateCore,
+  type TrustedRootEntry,
+} from "./git-service.js";
+import { parseGitPorcelainStatusZ } from "./handoff-builder.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -163,45 +170,6 @@ async function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdou
   } catch {
     return { ok: false, stdout: "" };
   }
-}
-
-function mapPorcelainStatusCode(x: string, y: string): GitFileStatusCode {
-  if (x === "?" && y === "?") return "?";
-  if (x === "R" || y === "R") return "R";
-  if (y === "D" || x === "D") return "D";
-  if (x === "A" || y === "A" || x === "C" || y === "C") return "A";
-  return "M";
-}
-
-function parseGitPorcelainStatusZ(
-  rawOutput: string,
-): Array<{ path: string; status: GitFileStatusCode }> {
-  if (!rawOutput) return [];
-  const tokens = rawOutput.split("\0");
-  const details: Array<{ path: string; status: GitFileStatusCode }> = [];
-
-  for (let i = 0; i < tokens.length; i++) {
-    const entry = tokens[i];
-    if (!entry || entry.length < 4) continue;
-    const x = entry[0];
-    const y = entry[1];
-    if (entry[2] !== " ") continue;
-    if (x === "!" && y === "!") continue;
-
-    const filePath = entry.slice(3);
-    // In `git status --porcelain=v1 -z`, renames/copies emit `XY <new_path>\0<old_path>\0`
-    if (x === "R" || y === "R" || x === "C" || y === "C") {
-      i += 1;
-    }
-    if (filePath) {
-      details.push({
-        path: filePath,
-        status: mapPorcelainStatusCode(x, y),
-      });
-    }
-  }
-
-  return details;
 }
 
 type BfsQueueItem =
@@ -408,7 +376,7 @@ async function scanWorkspaceCandidatesUncached(resolvedCwd: string): Promise<Wor
       "--others",
       "--exclude-standard",
     ]),
-    runGit(resolvedCwd, ["status", "--porcelain=v1", "-z", "-uall"]),
+    runGit(resolvedCwd, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"]),
     runGit(resolvedCwd, ["rev-parse", "--show-prefix"]),
   ]);
 
@@ -573,73 +541,23 @@ export async function listWorkspaceFiles(options: {
   });
 }
 
-interface TrustedRootEntry {
-  resolved: string;
-  real: string;
-  lexicalPrefixes: string[];
-}
+export { expandPlatformLexicalAliases, type TrustedRootEntry };
 
-function buildDarwinLexicalAliases(pathValue: string): string[] {
-  if (process.platform !== "darwin") return [pathValue];
-  const out = new Set<string>([pathValue]);
-  if (pathValue === "/private/var" || pathValue.startsWith("/private/var/")) {
-    out.add(pathValue.slice("/private".length));
-  } else if (pathValue === "/var" || pathValue.startsWith("/var/")) {
-    out.add(`/private${pathValue}`);
-  }
-  if (pathValue === "/private/tmp" || pathValue.startsWith("/private/tmp/")) {
-    out.add(pathValue.slice("/private".length));
-  } else if (pathValue === "/tmp" || pathValue.startsWith("/tmp/")) {
-    out.add(`/private${pathValue}`);
-  }
-  return Array.from(out);
-}
-
-function collectTrustedRoots(
-  workspaceRoot: string,
-  tasks: TaskWorkspace[],
-): TrustedRootEntry[] {
-  const rawSet = new Set<string>();
-  if (workspaceRoot?.trim()) rawSet.add(workspaceRoot.trim());
-  for (const task of tasks) {
-    if (task.repoPath?.trim()) rawSet.add(task.repoPath.trim());
-    if (task.worktreePath?.trim()) rawSet.add(task.worktreePath.trim());
-  }
-
-  const roots: TrustedRootEntry[] = [];
-  for (const raw of rawSet) {
-    const resolved = resolve(raw);
-    let real = resolved;
-    try {
-      real = realpathSync(resolved);
-    } catch {
-      real = resolved;
-    }
-    const prefixSet = new Set<string>([
-      ...buildDarwinLexicalAliases(resolved),
-      ...buildDarwinLexicalAliases(real),
-    ]);
-    roots.push({
-      resolved,
-      real,
-      lexicalPrefixes: Array.from(prefixSet),
-    });
-  }
-  return roots;
-}
-
-function findMatchingTrustedRoot(
+/**
+ * Walks down from the matching trusted root to `candidatePath`, verifying every existing
+ * ancestor AND every symlink (including dangling symlinks whose targets do not exist)
+ * stays strictly within `trustedRoots`. Throws 403 Forbidden on any escape regardless of
+ * whether the outside target exists or not.
+ */
+export function resolveSafeCandidateInTrustedRoots(
   candidatePath: string,
   trustedRoots: TrustedRootEntry[],
-): { root: TrustedRootEntry; matchedPrefix: string } | null {
-  for (const root of trustedRoots) {
-    for (const prefix of root.lexicalPrefixes) {
-      if (isSameOrSubpath(prefix, candidatePath)) {
-        return { root, matchedPrefix: prefix };
-      }
-    }
-  }
-  return null;
+): { exists: true; realPath: string } | { exists: false } {
+  return resolveSafeCandidateCore(
+    candidatePath,
+    trustedRoots,
+    (message) => new WorkspaceFileError(403, message),
+  );
 }
 
 function expandLexicalCandidatesForRawTarget(
@@ -718,8 +636,13 @@ function parseRequestedFileTarget(
     throw new WorkspaceFileError(400, "file parameter must be a non-empty path");
   }
 
-  // Reject POSIX UNC-like network paths (`\\host\share\...`) lexically before any resolution
-  if (process.platform !== "win32" && /^\\\\[^\\/]+(?:[\\/]|$)/.test(trimmed)) {
+  // Reject UNC-like network paths (`\\host\share\...` or `//host/share/...`) lexically before any resolution
+  if (
+    trimmed.startsWith("\\\\") ||
+    /^[\\/]{2}[^\\/]+/.test(trimmed) ||
+    rawFile.startsWith("\\\\") ||
+    /^[\\/]{2}[^\\/]+/.test(rawFile)
+  ) {
     return [];
   }
 
@@ -747,124 +670,6 @@ function parseRequestedFileTarget(
   }
 
   return trimmedCandidates;
-}
-
-/**
- * Walks down from the matching trusted root to `candidatePath`, verifying every existing
- * ancestor AND every symlink (including dangling symlinks whose targets do not exist)
- * stays strictly within `trustedRoots`. Throws 403 Forbidden on any escape regardless of
- * whether the outside target exists or not.
- */
-function resolveSafeCandidateInTrustedRoots(
-  candidatePath: string,
-  trustedRoots: TrustedRootEntry[],
-): { exists: true; realPath: string } | { exists: false } {
-  const initialMatch = findMatchingTrustedRoot(candidatePath, trustedRoots);
-  if (!initialMatch) {
-    throw new WorkspaceFileError(403, "Forbidden: requested file is outside trusted workspace");
-  }
-
-  let currentReal = initialMatch.root.real;
-  try {
-    const rootLst = lstatSync(currentReal);
-    if (rootLst.isSymbolicLink()) {
-      currentReal = realpathSync(currentReal);
-      if (!findMatchingTrustedRoot(currentReal, trustedRoots)) {
-        throw new WorkspaceFileError(
-          403,
-          "Forbidden: resolved file path escapes trusted workspace boundary",
-        );
-      }
-    }
-  } catch (err) {
-    if (err instanceof WorkspaceFileError) throw err;
-    return { exists: false };
-  }
-
-  const relFromPrefix = relative(initialMatch.matchedPrefix, candidatePath);
-  const queue: string[] = relFromPrefix ? relFromPrefix.split(sep).filter(Boolean) : [];
-  let symlinkHops = 0;
-
-  while (queue.length > 0) {
-    const seg = queue.shift()!;
-    if (seg === ".") continue;
-
-    const nextPath = resolve(currentReal, seg);
-    if (!trustedRoots.some((r) => isSameOrSubpath(r.real, nextPath))) {
-      throw new WorkspaceFileError(
-        403,
-        "Forbidden: resolved file path escapes trusted workspace boundary",
-      );
-    }
-
-    let lst;
-    try {
-      lst = lstatSync(nextPath);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        const projected = queue.length > 0 ? resolve(nextPath, ...queue) : nextPath;
-        if (!trustedRoots.some((r) => isSameOrSubpath(r.real, projected))) {
-          throw new WorkspaceFileError(
-            403,
-            "Forbidden: resolved file path escapes trusted workspace boundary",
-          );
-        }
-        return { exists: false };
-      }
-      if (code === "ELOOP") {
-        throw new WorkspaceFileError(
-          403,
-          "Forbidden: symlink loop detected while resolving workspace path",
-        );
-      }
-      throw new WorkspaceFileError(403, "Forbidden: unable to verify workspace path boundary");
-    }
-
-    if (lst.isSymbolicLink()) {
-      symlinkHops++;
-      if (symlinkHops > 32) {
-        throw new WorkspaceFileError(
-          403,
-          "Forbidden: symlink resolution depth exceeded workspace boundary limit",
-        );
-      }
-      let rawLink: string;
-      try {
-        rawLink = readlinkSync(nextPath);
-      } catch {
-        throw new WorkspaceFileError(
-          403,
-          "Forbidden: unable to inspect symlink target within workspace",
-        );
-      }
-      const resolvedLinkTarget = isAbsolute(rawLink)
-        ? resolve(rawLink)
-        : resolve(dirname(nextPath), rawLink);
-      const linkMatch = findMatchingTrustedRoot(resolvedLinkTarget, trustedRoots);
-      if (!linkMatch) {
-        throw new WorkspaceFileError(
-          403,
-          "Forbidden: resolved file path escapes trusted workspace boundary",
-        );
-      }
-      const linkRel = relative(linkMatch.matchedPrefix, resolvedLinkTarget);
-      const linkSegments = linkRel ? linkRel.split(sep).filter(Boolean) : [];
-      currentReal = linkMatch.root.real;
-      queue.unshift(...linkSegments);
-      continue;
-    }
-
-    currentReal = nextPath;
-  }
-
-  try {
-    lstatSync(currentReal);
-  } catch {
-    return { exists: false };
-  }
-
-  return { exists: true, realPath: currentReal };
 }
 
 function countFileTotalLines(fd: number, fileSize: number): number {

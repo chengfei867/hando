@@ -108,6 +108,7 @@ import {
   buildSessionMarkdown,
   downloadSessionMarkdown,
   matchTimelineItems,
+  resolveTimelineSearchJump,
   sanitizeMarkdownFilename,
 } from "./utils/exportSessionMarkdown.js";
 import {
@@ -398,6 +399,8 @@ export function App() {
   const [tasks, setTasks] = useState<TaskWorkspace[]>([]);
   tasksRef.current = tasks;
   const [eventsByTask, setEventsByTask] = useState<Record<string, UnifiedEvent[]>>({});
+  const eventsByTaskRef = useRef<Record<string, UnifiedEvent[]>>({});
+  eventsByTaskRef.current = eventsByTask;
   const [queuedByTask, setQueuedByTask] = useState<Record<string, QueuedPromptItem[]>>({});
   const [subagentsByTask, setSubagentsByTask] = useState<Record<string, SubagentSummary[]>>({});
   const [inspectorState, setInspectorState] = useState<{
@@ -452,7 +455,15 @@ export function App() {
   const pendingSearchJumpRef = useRef<{
     taskId: string;
     query: string;
+    eventId?: string;
+    snippetMatchText?: string;
     expandNotes?: boolean;
+  } | null>(null);
+  const pendingSearchEventTargetRef = useRef<{
+    taskId: string;
+    rawQuery: string;
+    eventId: string;
+    snippetMatchText?: string;
   } | null>(null);
   const [promptTemplates, setPromptTemplates] = useState<PromptTemplate[]>(() =>
     mergeWithBuiltinTemplates(readFallbackCustomTemplates()),
@@ -1644,14 +1655,38 @@ export function App() {
       }
       shouldAutoScrollRef.current = false;
       setShowScrollBottomBtn(false);
-      setChatSearchQuery(pendingJump.query);
-      setChatSearchOrdinal(0);
+      if (pendingJump.query) {
+        const resolved = resolveTimelineSearchJump(
+          groupedTimeline,
+          pendingJump.query,
+          pendingJump.eventId,
+          pendingJump.snippetMatchText,
+        );
+        const matchedNow = matchTimelineItems(groupedTimeline, resolved.effectiveQuery);
+        if (pendingJump.eventId && matchedNow.length === 0) {
+          pendingSearchEventTargetRef.current = {
+            taskId: selectedTask.id,
+            rawQuery: pendingJump.query,
+            eventId: pendingJump.eventId,
+            snippetMatchText: pendingJump.snippetMatchText,
+          };
+        } else {
+          pendingSearchEventTargetRef.current = null;
+        }
+        setChatSearchQuery(resolved.effectiveQuery);
+        setChatSearchOrdinal(resolved.ordinal);
+      } else {
+        pendingSearchEventTargetRef.current = null;
+        setChatSearchQuery("");
+        setChatSearchOrdinal(0);
+      }
       setChatSearchOpen(true);
       setChatSearchFocusSignal((v) => v + 1);
       setSearchStepTick((v) => v + 1);
       return;
     }
 
+    pendingSearchEventTargetRef.current = null;
     setChatSearchOpen(false);
     setChatSearchQuery("");
     setChatSearchOrdinal(0);
@@ -1667,6 +1702,26 @@ export function App() {
     });
     return () => cancelAnimationFrame(scrollRafRef.current);
   }, [selectedTask?.id]);
+
+  // If a cross-session jump targeted an imported session whose full transcript arrived via `task_events_synced`, snap once loaded
+  useEffect(() => {
+    const target = pendingSearchEventTargetRef.current;
+    if (!target || !chatSearchOpen || selectedTask?.id !== target.taskId) return;
+    const resolved = resolveTimelineSearchJump(
+      groupedTimeline,
+      target.rawQuery,
+      target.eventId,
+      target.snippetMatchText,
+    );
+    const matchedNow = matchTimelineItems(groupedTimeline, resolved.effectiveQuery);
+    if (matchedNow.length > 0) {
+      pendingSearchEventTargetRef.current = null;
+      shouldAutoScrollRef.current = false;
+      setChatSearchQuery(resolved.effectiveQuery);
+      setChatSearchOrdinal(resolved.ordinal);
+      setSearchStepTick((v) => v + 1);
+    }
+  }, [groupedTimeline, selectedTask?.id, chatSearchOpen]);
 
   // In-session message search matching & smooth centered scrolling
   const matchedTimelineIndices = useMemo(
@@ -1693,9 +1748,11 @@ export function App() {
   const activeMatchTimelineIdx =
     matchedTimelineIndices.length > 0 ? matchedTimelineIndices[safeSearchOrdinal] : -1;
 
-  useEffect(() => {
+  const handleChatSearchQueryChange = useCallback((nextQuery: string) => {
+    pendingSearchEventTargetRef.current = null;
+    setChatSearchQuery(nextQuery);
     setChatSearchOrdinal(0);
-  }, [chatSearchQuery]);
+  }, []);
 
   useEffect(() => {
     if (!chatSearchOpen || activeMatchTimelineIdx < 0) return;
@@ -1712,6 +1769,7 @@ export function App() {
   }, [chatSearchOpen, activeMatchTimelineIdx, searchStepTick]);
 
   const handlePrevSearchMatch = useCallback(() => {
+    pendingSearchEventTargetRef.current = null;
     if (matchedTimelineIndices.length === 0) return;
     setChatSearchOrdinal(
       (prev) => (prev - 1 + matchedTimelineIndices.length) % matchedTimelineIndices.length,
@@ -1720,12 +1778,14 @@ export function App() {
   }, [matchedTimelineIndices.length]);
 
   const handleNextSearchMatch = useCallback(() => {
+    pendingSearchEventTargetRef.current = null;
     if (matchedTimelineIndices.length === 0) return;
     setChatSearchOrdinal((prev) => (prev + 1) % matchedTimelineIndices.length);
     setSearchStepTick((v) => v + 1);
   }, [matchedTimelineIndices.length]);
 
   const handleCloseChatSearch = useCallback(() => {
+    pendingSearchEventTargetRef.current = null;
     setChatSearchOpen(false);
     setChatSearchQuery("");
     setChatSearchOrdinal(0);
@@ -1934,6 +1994,7 @@ export function App() {
 
   const handleSelectTask = useCallback((id: string) => {
     pendingSearchJumpRef.current = null;
+    pendingSearchEventTargetRef.current = null;
     setOverviewOpen(false);
     setActiveArenaGroupId(null);
     setSelectedTaskId(id);
@@ -1949,6 +2010,20 @@ export function App() {
   const handleJumpToSearchHit = useCallback(
     (hit: CrossTaskSearchHit, rawQuery: string) => {
       const cleanQuery = rawQuery.trim();
+      const snippetMatchText =
+        Number.isFinite(hit.matchIndex) &&
+        Number.isFinite(hit.matchLength) &&
+        hit.matchIndex >= 0 &&
+        hit.matchLength > 0 &&
+        hit.matchIndex < hit.snippet.length
+          ? hit.snippet
+              .slice(
+                hit.matchIndex,
+                Math.min(hit.snippet.length, hit.matchIndex + hit.matchLength),
+              )
+              .trim() || undefined
+          : undefined;
+
       setOverviewOpen(false);
       setActiveArenaGroupId(null);
       setUnreadCompleted((prev) => {
@@ -1960,6 +2035,7 @@ export function App() {
 
       if (hit.matchKind === "subagent" && hit.subagentId) {
         pendingSearchJumpRef.current = null;
+        pendingSearchEventTargetRef.current = null;
         setSelectedTaskId(hit.taskId);
         setInspectorState({ taskId: hit.taskId, subagentId: hit.subagentId });
         return;
@@ -1974,11 +2050,21 @@ export function App() {
 
       if (selectedTaskIdRef.current === hit.taskId) {
         pendingSearchJumpRef.current = null;
+        pendingSearchEventTargetRef.current = null;
         setSelectedTaskId(hit.taskId);
         if (cleanQuery) {
+          const targetItems = groupTimelineEvents(
+            eventsByTaskRef.current[hit.taskId] ?? EMPTY_EVENTS,
+          );
+          const resolved = resolveTimelineSearchJump(
+            targetItems,
+            cleanQuery,
+            hit.eventId,
+            snippetMatchText,
+          );
           shouldAutoScrollRef.current = false;
-          setChatSearchQuery(cleanQuery);
-          setChatSearchOrdinal(0);
+          setChatSearchQuery(resolved.effectiveQuery);
+          setChatSearchOrdinal(resolved.ordinal);
           setChatSearchOpen(true);
           setChatSearchFocusSignal((v) => v + 1);
           setSearchStepTick((v) => v + 1);
@@ -1988,6 +2074,8 @@ export function App() {
           ? {
               taskId: hit.taskId,
               query: cleanQuery,
+              eventId: hit.eventId,
+              snippetMatchText,
               expandNotes: shouldExpandNotes,
             }
           : null;
@@ -2566,8 +2654,8 @@ export function App() {
   );
 
   const handleRetryTurnPrompt = useCallback(
-    (promptText: string) => {
-      void handleComposerSubmit("run", promptText);
+    (promptText: string, attachments?: ChatAttachment[]) => {
+      void handleComposerSubmit("run", promptText, attachments);
     },
     [handleComposerSubmit],
   );
@@ -4124,7 +4212,7 @@ export function App() {
                 totalMatches={matchedTimelineIndices.length}
                 focusSignal={chatSearchFocusSignal}
                 isZh={isZh}
-                onQueryChange={setChatSearchQuery}
+                onQueryChange={handleChatSearchQueryChange}
                 onPrev={handlePrevSearchMatch}
                 onNext={handleNextSearchMatch}
                 onClose={handleCloseChatSearch}

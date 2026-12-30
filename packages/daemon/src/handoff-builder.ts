@@ -82,11 +82,14 @@ async function runGit(cwd: string, args: string[]): Promise<string | undefined> 
   }
 }
 
-async function runGitRaw(cwd: string, args: string[]): Promise<string | undefined> {
+async function runGitExact(cwd: string, args: string[]): Promise<string | undefined> {
   try {
-    const { stdout } = await execFileAsync("git", args, { cwd, timeout: 3000 });
-    // Never trim leading spaces! Porcelain v1 uses leading space as unstaged X status column.
-    return stdout.replace(/[\r\n]+$/, "");
+    const { stdout } = await execFileAsync("git", args, {
+      cwd,
+      timeout: 6000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    return stdout;
   } catch {
     return undefined;
   }
@@ -195,12 +198,54 @@ export function parseGitPorcelainStatus(rawOutput: string | undefined): {
   };
 }
 
+export function parseGitPorcelainStatusZ(raw: string | undefined): GitChangedFile[] {
+  if (!raw) {
+    return [];
+  }
+
+  const tokens = raw.split("\0");
+  const changedFileDetails: GitChangedFile[] = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const x = entry[0];
+    const y = entry[1];
+    if (entry[2] !== " ") continue;
+    if (x === "!" && y === "!") continue;
+
+    // Never call .trim() on paths so filenames with leading or trailing spaces remain 100% lossless
+    const path = entry.slice(3);
+    let oldPath: string | undefined;
+    if (x === "R" || y === "R" || x === "C" || y === "C") {
+      // In `git status --porcelain=v1 -z`, renames/copies emit `XY <newPath>\0<oldPath>\0`
+      const nextToken = i + 1 < tokens.length ? tokens[i + 1] : undefined;
+      if (nextToken) {
+        oldPath = nextToken;
+      }
+      i += 1;
+    }
+
+    if (!path) continue;
+    const status = mapPorcelainStatusCode(x, y);
+    const staged = x !== " " && x !== "?";
+    changedFileDetails.push({
+      path,
+      ...(oldPath ? { oldPath } : {}),
+      status,
+      staged,
+    });
+  }
+
+  return changedFileDetails;
+}
+
 export async function inspectGitWorkspace(cwd: string): Promise<GitWorkspaceSnapshot> {
   const [branch, headCommit, headVerified, statusOutput] = await Promise.all([
     runGit(cwd, ["branch", "--show-current"]),
     runGit(cwd, ["rev-parse", "--short", "HEAD"]),
     runGit(cwd, ["rev-parse", "--verify", "HEAD"]),
-    runGitRaw(cwd, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"]),
+    runGitExact(cwd, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"]),
   ]);
 
   const hasHead = Boolean(headVerified);
@@ -210,7 +255,8 @@ export async function inspectGitWorkspace(cwd: string): Promise<GitWorkspaceSnap
     runGit(cwd, ["-c", "core.quotepath=false", "diff", ...diffTargetArgs, "--no-color"]),
   ]);
 
-  const { changedFiles, changedFileDetails } = parseGitPorcelainStatus(statusOutput);
+  const changedFileDetails = parseGitPorcelainStatusZ(statusOutput);
+  const changedFiles = changedFileDetails.map((d) => d.path);
 
   return {
     repoPath: cwd,

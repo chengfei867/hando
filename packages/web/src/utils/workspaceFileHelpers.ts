@@ -412,20 +412,36 @@ export function splitPathHighlightSegments(
   return segments;
 }
 
+function normalizeWindowsDriveCase(p: string): string {
+  return /^[A-Za-z]:(?=\/|$)/.test(p) ? `${p[0].toLowerCase()}${p.slice(1)}` : p;
+}
+
+function stripTrailingSlashes(p: string): string {
+  if (p === "/") return "/";
+  return p.replace(/\/+$/, "");
+}
+
 /**
  * Converts an absolute file path inside `workspacePath` to a clean workspace-relative path.
+ * Normalizes Windows backslashes (`\` -> `/`), strips trailing `/`, and compares
+ * Windows drive-letter prefixes (`^[A-Za-z]:/`) case-insensitively.
  */
 export function formatRelativeWorkspacePath(
   targetPath: string,
   workspacePath?: string,
 ): string {
-  const cleanTarget = targetPath.trim();
+  const cleanTarget = stripTrailingSlashes(targetPath.trim().replace(/\\/g, "/"));
+  if (!cleanTarget) return "";
   if (!workspacePath) return cleanTarget;
-  const cleanWs = workspacePath.trim().replace(/\/+$/, "");
+  const cleanWs = stripTrailingSlashes(workspacePath.trim().replace(/\\/g, "/"));
   if (!cleanWs) return cleanTarget;
-  if (cleanTarget === cleanWs) return ".";
-  const prefix = `${cleanWs}/`;
-  if (cleanTarget.startsWith(prefix)) {
+
+  const cmpTarget = normalizeWindowsDriveCase(cleanTarget);
+  const cmpWs = normalizeWindowsDriveCase(cleanWs);
+  if (cmpTarget === cmpWs) return ".";
+
+  const prefix = cmpWs === "/" ? "/" : `${cmpWs}/`;
+  if (cmpTarget.startsWith(prefix)) {
     return cleanTarget.slice(prefix.length);
   }
   return cleanTarget;

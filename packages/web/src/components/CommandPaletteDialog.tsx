@@ -200,18 +200,33 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
 }: CommandPaletteDialogProps) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
-  const [searchHits, setSearchHits] = useState<CrossTaskSearchHit[]>([]);
+  const [searchResult, setSearchResult] = useState<{
+    forQuery: string;
+    hits: CrossTaskSearchHit[];
+  }>({ forQuery: "", hits: [] });
   const [searchingContent, setSearchingContent] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const keyboardNavRef = useRef(false);
+  const selectedItemIdRef = useRef<{
+    rawQuery: string;
+    trimmedQuery: string;
+    itemId: string | null;
+    isNonContent: boolean;
+  }>({ rawQuery: "", trimmedQuery: "", itemId: null, isNonContent: false });
 
   useEffect(() => {
     if (open) {
       setQuery("");
       setActiveIndex(0);
-      setSearchHits([]);
+      setSearchResult({ forQuery: "", hits: [] });
       setSearchingContent(false);
+      selectedItemIdRef.current = {
+        rawQuery: "",
+        trimmedQuery: "",
+        itemId: null,
+        isNonContent: false,
+      };
       const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
       return () => window.clearTimeout(timer);
     }
@@ -228,9 +243,9 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
 
   // Debounced (120ms + AbortController) cross-session full-text search via GET /api/tasks/search
   useEffect(() => {
-    const trimmed = query.trim();
-    if (!open || trimmed.length < 2) {
-      setSearchHits([]);
+    const cleanQuery = query.trim();
+    if (!open || cleanQuery.length < 2) {
+      setSearchResult({ forQuery: "", hits: [] });
       setSearchingContent(false);
       return;
     }
@@ -241,7 +256,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
 
     const timer = window.setTimeout(() => {
       started = true;
-      fetch(`/api/tasks/search?q=${encodeURIComponent(trimmed)}&limit=15`, {
+      fetch(`/api/tasks/search?q=${encodeURIComponent(cleanQuery)}&limit=15`, {
         signal: controller.signal,
       })
         .then(async (res) => {
@@ -249,15 +264,15 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
           const data = (await res.json()) as unknown;
           return parseCrossTaskSearchResponse(data);
         })
-        .then((hits) => {
+        .then((parsed) => {
           if (!controller.signal.aborted) {
-            setSearchHits(hits);
+            setSearchResult({ forQuery: cleanQuery, hits: parsed });
             setSearchingContent(false);
           }
         })
         .catch(() => {
           if (!controller.signal.aborted) {
-            setSearchHits([]);
+            setSearchResult({ forQuery: cleanQuery, hits: [] });
             setSearchingContent(false);
           }
         });
@@ -824,18 +839,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     });
   }, [allItems, tokens]);
 
-  useEffect(() => {
-    setActiveIndex(0);
-  }, [query]);
-
-  useEffect(() => {
-    if (!keyboardNavRef.current) return;
-    keyboardNavRef.current = false;
-    const container = listRef.current;
-    if (!container) return;
-    const el = container.querySelector<HTMLElement>(`[data-cmd-idx="${activeIndex}"]`);
-    el?.scrollIntoView({ block: "nearest" });
-  }, [activeIndex]);
+  const trimmedQuery = query.trim();
 
   const groupMeta: Record<CommandGroupKey, string> = {
     sessions: isZh ? "会话跳转" : "Sessions",
@@ -846,10 +850,15 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
   };
 
   const contentCommandItems = useMemo<CommandItem[]>(() => {
-    const trimmedQuery = query.trim();
-    if (trimmedQuery.length < 2 || searchHits.length === 0) return [];
+    if (
+      trimmedQuery.length < 2 ||
+      searchResult.forQuery !== trimmedQuery ||
+      searchResult.hits.length === 0
+    ) {
+      return [];
+    }
 
-    return searchHits.map((hit, idx) => {
+    return searchResult.hits.map((hit, idx) => {
       const acc = HARNESS_ACCENTS[hit.harnessId as HarnessId] ?? HARNESS_ACCENTS.custom;
       const dirName = hit.repoPath ? repoBaseName(hit.repoPath) : "";
       const kindLabel = formatSearchMatchKindLabel(hit.matchKind, isZh);
@@ -995,7 +1004,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
         },
       };
     });
-  }, [query, searchHits, isZh, onJumpToSearchHit, onSelectTask]);
+  }, [trimmedQuery, searchResult, isZh, onJumpToSearchHit, onSelectTask]);
 
   // Group items preserving flat index mapping
   const groupedSections = useMemo(() => {
@@ -1033,11 +1042,61 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     [groupedSections],
   );
 
-  useEffect(() => {
-    if (activeIndex >= visualItems.length && visualItems.length > 0) {
-      setActiveIndex(0);
+  // Reset to 0 when `query` changes; preserve highlighted non-content action when async `searchResult` arrives for the same `trimmedQuery`
+  const effectiveActiveIndex = useMemo(() => {
+    if (visualItems.length === 0) return 0;
+    const tracked = selectedItemIdRef.current;
+    if (tracked.rawQuery !== query) {
+      return 0;
     }
-  }, [activeIndex, visualItems.length]);
+    if (
+      trimmedQuery.length >= 2 &&
+      tracked.trimmedQuery === trimmedQuery &&
+      tracked.isNonContent &&
+      tracked.itemId
+    ) {
+      const newIdx = visualItems.findIndex((it) => it.id === tracked.itemId);
+      if (newIdx >= 0) {
+        return newIdx;
+      }
+    }
+    return activeIndex < visualItems.length ? activeIndex : 0;
+  }, [visualItems, query, trimmedQuery, activeIndex]);
+
+  useEffect(() => {
+    if (activeIndex !== effectiveActiveIndex) {
+      setActiveIndex(effectiveActiveIndex);
+    }
+    const currentItem = visualItems[effectiveActiveIndex];
+    selectedItemIdRef.current = {
+      rawQuery: query,
+      trimmedQuery,
+      itemId: currentItem?.id ?? null,
+      isNonContent: Boolean(currentItem && currentItem.group !== "content"),
+    };
+  }, [query, trimmedQuery, visualItems, activeIndex, effectiveActiveIndex]);
+
+  useEffect(() => {
+    if (!keyboardNavRef.current) return;
+    keyboardNavRef.current = false;
+    const container = listRef.current;
+    if (!container) return;
+    const el = container.querySelector<HTMLElement>(
+      `[data-cmd-idx="${effectiveActiveIndex}"]`,
+    );
+    el?.scrollIntoView({ block: "nearest" });
+  }, [effectiveActiveIndex]);
+
+  function selectIndexManually(nextIdx: number) {
+    const nextItem = visualItems[nextIdx];
+    selectedItemIdRef.current = {
+      rawQuery: query,
+      trimmedQuery,
+      itemId: nextItem?.id ?? null,
+      isNonContent: Boolean(nextItem && nextItem.group !== "content"),
+    };
+    setActiveIndex(nextIdx);
+  }
 
   function executeItem(item: CommandItem | undefined) {
     if (!item) return;
@@ -1051,15 +1110,17 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       e.preventDefault();
       if (visualItems.length === 0) return;
       keyboardNavRef.current = true;
-      setActiveIndex((prev) => (prev + 1) % visualItems.length);
+      selectIndexManually((effectiveActiveIndex + 1) % visualItems.length);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       if (visualItems.length === 0) return;
       keyboardNavRef.current = true;
-      setActiveIndex((prev) => (prev - 1 + visualItems.length) % visualItems.length);
+      selectIndexManually(
+        (effectiveActiveIndex - 1 + visualItems.length) % visualItems.length,
+      );
     } else if (e.key === "Enter") {
       e.preventDefault();
-      executeItem(visualItems[activeIndex]);
+      executeItem(visualItems[effectiveActiveIndex]);
     } else if (e.key === "Escape") {
       e.preventDefault();
       onClose();
@@ -1120,7 +1181,10 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
           autoFocus
           fullWidth
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setActiveIndex(0);
+          }}
           placeholder={
             isZh
               ? "跨会话检索消息/思考/工具，或跳转会话与执行工作台动作…"
@@ -1143,6 +1207,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
             size="small"
             onClick={() => {
               setQuery("");
+              setActiveIndex(0);
               inputRef.current?.focus();
             }}
             sx={{ p: 0.4 }}
@@ -1214,7 +1279,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
 
                 <Stack spacing={0.25}>
                   {section.items.map(({ item, flatIdx }) => {
-                    const selected = flatIdx === activeIndex;
+                    const selected = flatIdx === effectiveActiveIndex;
                     return (
                       <Stack
                         key={item.id}
@@ -1222,7 +1287,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
                         direction="row"
                         alignItems="center"
                         spacing={1.35}
-                        onMouseEnter={() => setActiveIndex(flatIdx)}
+                        onMouseEnter={() => selectIndexManually(flatIdx)}
                         onClick={() => executeItem(item)}
                         sx={{
                           px: 1.35,

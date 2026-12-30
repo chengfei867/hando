@@ -9,7 +9,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type {
   GitChangedFile,
@@ -17,7 +17,7 @@ import type {
   GitFileStatusCode,
   TaskWorkspace,
 } from "@hando/protocol";
-import { parseGitPorcelainStatus } from "./handoff-builder.js";
+import { parseGitPorcelainStatusZ } from "./handoff-builder.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_DIFF_BYTES = 128 * 1024;
@@ -39,61 +39,436 @@ function isSameOrSubpath(rootPath: string, candidatePath: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+function isUncOrSchemePath(raw: string): boolean {
+  return (
+    raw.startsWith("\\\\") ||
+    /^[\\/]{2}[^\\/]+/.test(raw) ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw)
+  );
+}
+
+export interface TrustedRootEntry {
+  resolved?: string;
+  lexical?: string;
+  real: string;
+  lexicalPrefixes?: string[];
+}
+
+interface NormalizedTrustedRoot {
+  entry: TrustedRootEntry;
+  real: string;
+  realAliases: string[];
+  lexicalPrefixes: string[];
+}
+
+export function expandPlatformLexicalAliases(pathValue: string): string[] {
+  if (process.platform !== "darwin") return [pathValue];
+  const out = new Set<string>([pathValue]);
+  if (pathValue === "/private/var" || pathValue.startsWith("/private/var/")) {
+    out.add(pathValue.slice("/private".length));
+  } else if (pathValue === "/var" || pathValue.startsWith("/var/")) {
+    out.add(`/private${pathValue}`);
+  }
+  if (pathValue === "/private/tmp" || pathValue.startsWith("/private/tmp/")) {
+    out.add(pathValue.slice("/private".length));
+  } else if (pathValue === "/tmp" || pathValue.startsWith("/tmp/")) {
+    out.add(`/private${pathValue}`);
+  }
+  return Array.from(out);
+}
+
+function normalizeTrustedRoots(roots: TrustedRootEntry[]): NormalizedTrustedRoot[] {
+  return roots.map((entry) => {
+    const baseLexical = entry.resolved ?? entry.lexical ?? entry.real;
+    const prefixSet = new Set<string>(
+      entry.lexicalPrefixes ?? [
+        ...expandPlatformLexicalAliases(baseLexical),
+        ...expandPlatformLexicalAliases(entry.real),
+      ],
+    );
+    for (const p of Array.from(prefixSet)) {
+      for (const alias of expandPlatformLexicalAliases(p)) {
+        prefixSet.add(alias);
+      }
+    }
+    return {
+      entry,
+      real: entry.real,
+      realAliases: expandPlatformLexicalAliases(entry.real),
+      lexicalPrefixes: Array.from(prefixSet),
+    };
+  });
+}
+
+export function collectTrustedRoots(
+  workspaceRoot: string,
+  tasks: TaskWorkspace[],
+): Array<Required<Pick<TrustedRootEntry, "resolved" | "real" | "lexicalPrefixes">>> {
+  const rawSet = new Set<string>();
+  if (workspaceRoot?.trim()) rawSet.add(workspaceRoot.trim());
+  for (const task of tasks) {
+    if (task.repoPath?.trim()) rawSet.add(task.repoPath.trim());
+    if (task.worktreePath?.trim()) rawSet.add(task.worktreePath.trim());
+  }
+
+  const roots: Array<Required<Pick<TrustedRootEntry, "resolved" | "real" | "lexicalPrefixes">>> =
+    [];
+  for (const raw of rawSet) {
+    if (raw.includes("\0") || isUncOrSchemePath(raw)) continue;
+    const resolved = resolve(raw);
+    let real = resolved;
+    try {
+      real = realpathSync(resolved);
+    } catch {
+      real = resolved;
+    }
+    const prefixSet = new Set<string>([
+      ...expandPlatformLexicalAliases(resolved),
+      ...expandPlatformLexicalAliases(real),
+    ]);
+    roots.push({
+      resolved,
+      real,
+      lexicalPrefixes: Array.from(prefixSet),
+    });
+  }
+  return roots;
+}
+
+export function findMatchingTrustedRoot(
+  candidatePath: string,
+  trustedRoots: TrustedRootEntry[],
+): { root: TrustedRootEntry; matchedPrefix: string; matchedCandidate: string } | null {
+  const normalized = normalizeTrustedRoots(trustedRoots);
+  for (const candidateAlias of expandPlatformLexicalAliases(candidatePath)) {
+    for (const normRoot of normalized) {
+      for (const prefix of normRoot.lexicalPrefixes) {
+        if (isSameOrSubpath(prefix, candidateAlias)) {
+          return {
+            root: normRoot.entry,
+            matchedPrefix: prefix,
+            matchedCandidate: candidateAlias,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isInsideAnyRealTrustedRoot(
+  candidateRealPath: string,
+  normalizedRoots: NormalizedTrustedRoot[],
+): boolean {
+  for (const candidateAlias of expandPlatformLexicalAliases(candidateRealPath)) {
+    for (const root of normalizedRoots) {
+      for (const realPrefix of root.realAliases) {
+        if (isSameOrSubpath(realPrefix, candidateAlias)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function splitPathSegmentsPreservingDots(rawPath: string): string[] {
+  const parts = process.platform === "win32" ? rawPath.split(/[\\/]+/) : rawPath.split("/");
+  return parts.filter((s) => s.length > 0);
+}
+
+/**
+ * Segment-by-segment 32-hop `lstatSync` + `readlinkSync` symlink walker.
+ * Verifies every existing ancestor AND every intermediate, chained, or dangling symlink
+ * stays strictly within `trustedRoots`. Deterministically throws a 403 boundary error on
+ * any escape regardless of whether the outside target exists or not (zero 403/400-vs-404 oracle).
+ */
+export function resolveSafeCandidateInTrustedRoots(
+  candidatePath: string,
+  trustedRootsInput: TrustedRootEntry[],
+  createBoundaryError: (message: string) => Error = (msg) => new GitServiceError(403, msg),
+): { exists: true; realPath: string } | { exists: false } {
+  if (!candidatePath || candidatePath.includes("\0") || isUncOrSchemePath(candidatePath)) {
+    throw createBoundaryError("Forbidden: requested file is outside trusted workspace");
+  }
+
+  const normalizedRoots = normalizeTrustedRoots(trustedRootsInput);
+  const initialMatch = findMatchingTrustedRoot(candidatePath, trustedRootsInput);
+  if (!initialMatch) {
+    throw createBoundaryError("Forbidden: requested file is outside trusted workspace");
+  }
+
+  let currentReal = initialMatch.root.real;
+  try {
+    const rootLst = lstatSync(currentReal);
+    if (rootLst.isSymbolicLink()) {
+      let resolvedRootReal: string;
+      try {
+        resolvedRootReal = realpathSync(currentReal);
+      } catch {
+        const rawRootLink = readlinkSync(currentReal);
+        if (!rawRootLink || rawRootLink.includes("\0") || isUncOrSchemePath(rawRootLink)) {
+          throw createBoundaryError(
+            "Forbidden: resolved file path escapes trusted workspace boundary",
+          );
+        }
+        const linkTarget = isAbsolute(rawRootLink)
+          ? resolve(rawRootLink)
+          : resolve(dirname(currentReal), rawRootLink);
+        if (!findMatchingTrustedRoot(linkTarget, trustedRootsInput)) {
+          throw createBoundaryError(
+            "Forbidden: resolved file path escapes trusted workspace boundary",
+          );
+        }
+        return { exists: false };
+      }
+      if (!findMatchingTrustedRoot(resolvedRootReal, trustedRootsInput)) {
+        throw createBoundaryError(
+          "Forbidden: resolved file path escapes trusted workspace boundary",
+        );
+      }
+      currentReal = resolvedRootReal;
+    }
+  } catch (err) {
+    if (typeof (err as { statusCode?: unknown })?.statusCode === "number") throw err;
+    return { exists: false };
+  }
+
+  const relFromPrefix = relative(initialMatch.matchedPrefix, initialMatch.matchedCandidate);
+  if (
+    relFromPrefix === ".." ||
+    relFromPrefix.startsWith(`..${sep}`) ||
+    isAbsolute(relFromPrefix)
+  ) {
+    throw createBoundaryError("Forbidden: resolved file path escapes trusted workspace boundary");
+  }
+
+  const queue: string[] = relFromPrefix
+    ? splitPathSegmentsPreservingDots(relFromPrefix)
+    : [];
+  let symlinkHops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (!seg || seg === ".") continue;
+
+    if (seg === "..") {
+      const parentReal = dirname(currentReal);
+      if (!isInsideAnyRealTrustedRoot(parentReal, normalizedRoots)) {
+        throw createBoundaryError(
+          "Forbidden: resolved file path escapes trusted workspace boundary",
+        );
+      }
+      currentReal = parentReal;
+      continue;
+    }
+
+    const nextPath = join(currentReal, seg);
+    if (!isInsideAnyRealTrustedRoot(nextPath, normalizedRoots)) {
+      throw createBoundaryError(
+        "Forbidden: resolved file path escapes trusted workspace boundary",
+      );
+    }
+
+    let lst;
+    try {
+      lst = lstatSync(nextPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        let projected = nextPath;
+        for (const remSeg of queue) {
+          if (!remSeg || remSeg === ".") continue;
+          projected = remSeg === ".." ? dirname(projected) : join(projected, remSeg);
+          if (!isInsideAnyRealTrustedRoot(projected, normalizedRoots)) {
+            throw createBoundaryError(
+              "Forbidden: resolved file path escapes trusted workspace boundary",
+            );
+          }
+        }
+        return { exists: false };
+      }
+      if (code === "ELOOP") {
+        throw createBoundaryError(
+          "Forbidden: symlink loop detected while resolving workspace path",
+        );
+      }
+      throw createBoundaryError("Forbidden: unable to verify workspace path boundary");
+    }
+
+    if (lst.isSymbolicLink()) {
+      symlinkHops++;
+      if (symlinkHops > 32) {
+        throw createBoundaryError(
+          "Forbidden: symlink resolution depth exceeded workspace boundary limit",
+        );
+      }
+      let rawLink: string;
+      try {
+        rawLink = readlinkSync(nextPath);
+      } catch {
+        throw createBoundaryError(
+          "Forbidden: unable to inspect symlink target within workspace",
+        );
+      }
+      if (!rawLink || rawLink.includes("\0") || isUncOrSchemePath(rawLink)) {
+        throw createBoundaryError(
+          "Forbidden: resolved file path escapes trusted workspace boundary",
+        );
+      }
+
+      if (isAbsolute(rawLink)) {
+        // Preserve `..` segments after any intermediate component so symlinks like
+        // `/ws/escape_dir/../secret` walk `escape_dir` before applying `..`
+        const rawParts = splitPathSegmentsPreservingDots(rawLink);
+        const dotDotIdx = rawParts.indexOf("..");
+        const headParts = dotDotIdx === -1 ? rawParts : rawParts.slice(0, dotDotIdx);
+        const tailParts = dotDotIdx === -1 ? [] : rawParts.slice(dotDotIdx);
+        const headPath = resolve(parse(rawLink).root || sep, ...headParts);
+        const linkMatch = findMatchingTrustedRoot(headPath, trustedRootsInput);
+        if (!linkMatch) {
+          throw createBoundaryError(
+            "Forbidden: resolved file path escapes trusted workspace boundary",
+          );
+        }
+        const linkRel = relative(linkMatch.matchedPrefix, linkMatch.matchedCandidate);
+        const headSegments = linkRel ? splitPathSegmentsPreservingDots(linkRel) : [];
+        currentReal = linkMatch.root.real;
+        queue.unshift(...headSegments, ...tailParts);
+        continue;
+      }
+
+      // Relative symlink from `currentReal` (canonical and symlink-free)
+      const rawParts = splitPathSegmentsPreservingDots(rawLink);
+      let baseReal = currentReal;
+      let idx = 0;
+      while (idx < rawParts.length) {
+        if (rawParts[idx] === ".") {
+          idx++;
+        } else if (rawParts[idx] === "..") {
+          baseReal = dirname(baseReal);
+          idx++;
+        } else {
+          break;
+        }
+      }
+      const restParts = rawParts.slice(idx);
+      const dotDotIdx = restParts.indexOf("..");
+      const headParts = dotDotIdx === -1 ? restParts : restParts.slice(0, dotDotIdx);
+      const tailParts = dotDotIdx === -1 ? [] : restParts.slice(dotDotIdx);
+      const headPath = resolve(baseReal, ...headParts);
+      const linkMatch = findMatchingTrustedRoot(headPath, trustedRootsInput);
+      if (!linkMatch) {
+        throw createBoundaryError(
+          "Forbidden: resolved file path escapes trusted workspace boundary",
+        );
+      }
+      const linkRel = relative(linkMatch.matchedPrefix, linkMatch.matchedCandidate);
+      const headSegments = linkRel ? splitPathSegmentsPreservingDots(linkRel) : [];
+      currentReal = linkMatch.root.real;
+      queue.unshift(...headSegments, ...tailParts);
+      continue;
+    }
+
+    currentReal = nextPath;
+  }
+
+  let finalReal: string;
+  try {
+    finalReal = realpathSync(currentReal);
+  } catch {
+    return { exists: false };
+  }
+  if (!isInsideAnyRealTrustedRoot(finalReal, normalizedRoots)) {
+    throw createBoundaryError(
+      "Forbidden: resolved file path escapes trusted workspace boundary",
+    );
+  }
+
+  return { exists: true, realPath: finalReal };
+}
+
 export function isTrustedWorkspacePath(
   targetPath: string,
   workspaceRoot: string,
   tasks: TaskWorkspace[],
 ): boolean {
-  if (!targetPath || !targetPath.trim()) return false;
-  const candidateRaw =
-    targetPath !== targetPath.trim() && existsSync(resolve(targetPath))
-      ? targetPath
-      : targetPath.trim();
-  const resolvedTarget = resolve(candidateRaw);
-  const targetExists = existsSync(resolvedTarget);
-  let realTarget: string | undefined;
-  if (targetExists) {
+  if (typeof targetPath !== "string" || !targetPath || targetPath.includes("\0")) {
+    return false;
+  }
+  const trimmedTarget = targetPath.trim();
+  if (!trimmedTarget || isUncOrSchemePath(targetPath) || isUncOrSchemePath(trimmedTarget)) {
+    return false;
+  }
+
+  // 1. Build pure lexical trusted prefixes FIRST from workspaceRoot and tasks (zero fs probes on targetPath!)
+  const rawRootStrings = new Set<string>();
+  if (workspaceRoot?.trim()) rawRootStrings.add(workspaceRoot.trim());
+  for (const task of tasks) {
+    if (task.repoPath?.trim()) rawRootStrings.add(task.repoPath.trim());
+    if (task.worktreePath?.trim()) rawRootStrings.add(task.worktreePath.trim());
+  }
+  const validRawRoots = Array.from(rawRootStrings).filter(
+    (r) => !r.includes("\0") && !isUncOrSchemePath(r),
+  );
+  if (validRawRoots.length === 0) {
+    return false;
+  }
+
+  const pureLexicalPrefixes = new Set<string>();
+  for (const rawRoot of validRawRoots) {
+    for (const alias of expandPlatformLexicalAliases(resolve(rawRoot))) {
+      pureLexicalPrefixes.add(alias);
+    }
+  }
+
+  const resolvedTrimmed = resolve(trimmedTarget);
+  const trimmedAliases = expandPlatformLexicalAliases(resolvedTrimmed);
+  let lexicallyMatched = trimmedAliases.some((tAlias) =>
+    Array.from(pureLexicalPrefixes).some((prefix) => isSameOrSubpath(prefix, tAlias)),
+  );
+
+  // Only inspect trusted roots' realpaths if needed (still ZERO filesystem calls on targetPath!)
+  let trustedRoots: TrustedRootEntry[] | undefined;
+  if (!lexicallyMatched) {
+    trustedRoots = collectTrustedRoots(workspaceRoot, tasks);
+    lexicallyMatched = findMatchingTrustedRoot(resolvedTrimmed, trustedRoots) !== null;
+  }
+
+  // Reject immediately with ZERO existsSync / lstatSync / statSync / realpathSync calls on targetPath
+  if (!lexicallyMatched) {
+    return false;
+  }
+
+  if (!trustedRoots) {
+    trustedRoots = collectTrustedRoots(workspaceRoot, tasks);
+  }
+
+  const candidates: string[] = [];
+  if (
+    targetPath !== trimmedTarget &&
+    !targetPath.startsWith(" ") &&
+    !targetPath.startsWith("\t")
+  ) {
+    const resolvedRaw = resolve(targetPath);
+    if (findMatchingTrustedRoot(resolvedRaw, trustedRoots) !== null) {
+      candidates.push(resolvedRaw);
+    }
+  }
+  if (!candidates.includes(resolvedTrimmed)) {
+    candidates.push(resolvedTrimmed);
+  }
+
+  // 2. Only AFTER lexical containment passes, walk/verify symlinks & realpath against real trusted roots
+  for (const candidate of candidates) {
     try {
-      realTarget = realpathSync(resolvedTarget);
+      const walk = resolveSafeCandidateInTrustedRoots(candidate, trustedRoots);
+      if (walk.exists || candidate === resolvedTrimmed) {
+        return true;
+      }
     } catch {
       return false;
     }
-  }
-
-  const rawRoots = new Set<string>([workspaceRoot]);
-  for (const task of tasks) {
-    if (task.repoPath?.trim()) rawRoots.add(task.repoPath.trim());
-    if (task.worktreePath?.trim()) rawRoots.add(task.worktreePath.trim());
-  }
-
-  for (const root of rawRoots) {
-    const resolvedRoot = resolve(root);
-    const rootExists = existsSync(resolvedRoot);
-    let realRoot: string | undefined;
-    if (rootExists) {
-      try {
-        realRoot = realpathSync(resolvedRoot);
-      } catch {
-        realRoot = undefined;
-      }
-    }
-
-    const lexicalMatch =
-      isSameOrSubpath(resolvedRoot, resolvedTarget) ||
-      Boolean(realRoot && isSameOrSubpath(realRoot, resolvedTarget));
-    const realMatch = Boolean(realRoot && realTarget && isSameOrSubpath(realRoot, realTarget));
-
-    if (!lexicalMatch && !realMatch) {
-      continue;
-    }
-    // If target exists on disk, ensure symlinks do not escape outside realRoot
-    if (targetExists) {
-      const effectiveRoot = realRoot ?? resolvedRoot;
-      if (!realTarget || !isSameOrSubpath(effectiveRoot, realTarget)) {
-        continue;
-      }
-    }
-    return true;
   }
 
   return false;
@@ -111,59 +486,57 @@ function validateSafeRelativeFilePath(cwd: string, rawRelPath: string): {
   if (!trimmedRelPath || rawRelPath.includes("\0")) {
     throw new GitServiceError(400, "file parameter must be a non-empty relative path");
   }
-  if (trimmedRelPath.startsWith("-")) {
+  if (trimmedRelPath.startsWith("-") || rawRelPath.startsWith("-")) {
     throw new GitServiceError(400, "file path must not start with '-'");
   }
-  if (isAbsolute(trimmedRelPath) || isAbsolute(rawRelPath)) {
+  if (
+    isAbsolute(trimmedRelPath) ||
+    isAbsolute(rawRelPath) ||
+    isUncOrSchemePath(trimmedRelPath) ||
+    isUncOrSchemePath(rawRelPath)
+  ) {
     throw new GitServiceError(400, "file path must be relative to workspace");
   }
 
   const resolvedCwd = resolve(cwd);
-  const relPath =
-    rawRelPath !== trimmedRelPath &&
-    isSameOrSubpath(resolvedCwd, resolve(resolvedCwd, trimmedRelPath)) &&
-    existsSync(resolve(resolvedCwd, rawRelPath))
-      ? rawRelPath
-      : trimmedRelPath;
-  const resolvedFile = resolve(resolvedCwd, relPath);
   const prefixWithSep = resolvedCwd.endsWith(sep) ? resolvedCwd : `${resolvedCwd}${sep}`;
+
+  const assertLexicallyInsideCwd = (candidateRel: string): string => {
+    const candidateAbs = resolve(resolvedCwd, candidateRel);
+    const relCheck = relative(resolvedCwd, candidateAbs);
+    if (
+      !candidateAbs.startsWith(prefixWithSep) ||
+      !relCheck ||
+      relCheck === ".." ||
+      relCheck.startsWith(`..${sep}`) ||
+      isAbsolute(relCheck)
+    ) {
+      throw new GitServiceError(400, "Invalid file path outside workspace boundary");
+    }
+    return candidateAbs;
+  };
+
+  assertLexicallyInsideCwd(trimmedRelPath);
+  const resolvedFile = assertLexicallyInsideCwd(rawRelPath);
   const relCheck = relative(resolvedCwd, resolvedFile);
-  if (
-    !resolvedFile.startsWith(prefixWithSep) ||
-    !relCheck ||
-    relCheck === ".." ||
-    relCheck.startsWith(`..${sep}`) ||
-    isAbsolute(relCheck)
-  ) {
-    throw new GitServiceError(400, "Invalid file path outside workspace boundary");
+
+  let realCwd = resolvedCwd;
+  try {
+    if (existsSync(resolvedCwd)) {
+      realCwd = realpathSync(resolvedCwd);
+    }
+  } catch {
+    realCwd = resolvedCwd;
   }
 
-  // Prevent symlink escape (including dangling symlinks) when reading file directly from disk
-  try {
-    const lst = lstatSync(resolvedFile);
-    const realCwd = existsSync(resolvedCwd) ? realpathSync(resolvedCwd) : resolvedCwd;
-    if (lst.isSymbolicLink()) {
-      const rawLink = readlinkSync(resolvedFile);
-      const linkTarget = isAbsolute(rawLink)
-        ? resolve(rawLink)
-        : resolve(dirname(resolvedFile), rawLink);
-      let realFile = linkTarget;
-      try {
-        realFile = realpathSync(resolvedFile);
-      } catch {
-        // dangling symlink: fall back to checking resolved linkTarget
-      }
-      if (!isSameOrSubpath(realCwd, realFile) && !isSameOrSubpath(resolvedCwd, realFile)) {
-        throw new GitServiceError(400, "Symlink target points outside workspace boundary");
-      }
-    } else {
-      const realFile = realpathSync(resolvedFile);
-      if (!isSameOrSubpath(realCwd, realFile) || realFile === realCwd) {
-        throw new GitServiceError(400, "Resolved file path escapes workspace boundary");
-      }
-    }
-  } catch (err) {
-    if (err instanceof GitServiceError) throw err;
+  // Segment-by-segment 32-hop symlink verification (eliminates intermediate & chained symlink 400-vs-404 oracle)
+  const walk = resolveSafeCandidateInTrustedRoots(
+    resolvedFile,
+    [{ lexical: resolvedCwd, resolved: resolvedCwd, real: realCwd }],
+    () => new GitServiceError(403, "File path escapes workspace boundary"),
+  );
+  if (walk.exists && walk.realPath === realCwd) {
+    throw new GitServiceError(403, "File path escapes workspace boundary");
   }
 
   const gitRelPath = process.platform === "win32" ? relCheck.split("\\").join("/") : relCheck;
@@ -471,10 +844,10 @@ async function detectFileStatusInRepo(
     "core.quotepath=false",
     "status",
     "--porcelain=v1",
+    "-z",
+    "-uall",
   ]);
-  const { changedFileDetails } = parseGitPorcelainStatus(
-    statusRes.stdout.replace(/[\r\n]+$/, ""),
-  );
+  const changedFileDetails = parseGitPorcelainStatusZ(statusRes.stdout);
 
   const exact = changedFileDetails.find((item) => item.path === gitRelPath);
   if (exact) {
@@ -546,14 +919,13 @@ export async function inspectGitFileDiff(options: {
         "core.quotepath=false",
         "status",
         "--porcelain=v1",
+        "-z",
         "--",
         gitRelPath,
       ]),
       runGitCommand(resolvedCwd, ["rev-parse", "--verify", "HEAD"]),
     ]);
-    const { changedFileDetails } = parseGitPorcelainStatus(
-      statusRes.stdout.replace(/[\r\n]+$/, ""),
-    );
+    const changedFileDetails = parseGitPorcelainStatusZ(statusRes.stdout);
     const dirEntry = changedFileDetails.find(
       (item) => item.path === gitRelPath || item.path.replace(/\/+$/, "") === gitRelPath,
     );

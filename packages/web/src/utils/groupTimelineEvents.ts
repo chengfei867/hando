@@ -27,6 +27,7 @@ export interface AssistantTurnGroup {
   traceEntries: TraceEntry[];
   latestPlanSteps?: PlanStepItem[];
   replies: Array<{ id: string; content: string; timestamp?: string; streaming?: boolean }>;
+  sourceEventIds?: string[];
 }
 
 export type TimelineRenderItem =
@@ -60,6 +61,7 @@ function buildAssistantTurnGroup(turnEvents: UnifiedEvent[]): AssistantTurnGroup
     thinkingStreaming: false,
     traceEntries: [],
     replies: [],
+    sourceEventIds: turnEvents.map((e) => e.id),
   };
 
   for (const evt of turnEvents) {

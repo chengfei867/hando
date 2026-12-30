@@ -26,6 +26,7 @@ import {
   escapeNestedDetailsClose,
   matchesSearchQuery,
   matchTimelineItems,
+  resolveTimelineSearchJump,
   sanitizeMarkdownFilename,
 } from "./utils/exportSessionMarkdown.js";
 import {
@@ -36,6 +37,7 @@ import {
 import {
   classifyNoticeRecovery,
   findPrecedingUserPrompt,
+  findPrecedingUserTurn,
   getStandaloneTurnFailureText,
 } from "./utils/timelineRetryHelpers.js";
 import {
@@ -1659,4 +1661,311 @@ test("parseExplorerSearchQuery & parseGotoLineInput: extracts :line, :start-end,
   });
   assert.equal(parseGotoLineInput(""), null);
   assert.equal(parseGotoLineInput("abc"), null);
+});
+
+test("findPrecedingUserTurn: preserves multimodal attachments, stops on image-only turns without leaking Turn 1, and respects handoff boundaries", () => {
+  const imageAttachment = {
+    id: "att_img_2",
+    kind: "image" as const,
+    name: "crash-screenshot.png",
+    mimeType: "image/png",
+    filePath: "/tmp/crash-screenshot.png",
+    url: "/api/attachments/att_img_2",
+    size: 4096,
+  };
+
+  // 1. Image-only Turn 2 MUST return `{ prompt: "", attachments: [imageAttachment] }` and NEVER skip back to Turn 1's text!
+  const imageOnlyEvents: UnifiedEvent[] = [
+    {
+      id: "u_turn1",
+      taskId: "t_mm",
+      harnessId: "claude-code",
+      timestamp: "2026-12-30T06:00:00.000Z",
+      type: "user_message",
+      content: "Turn 1 historical prompt that must never leak",
+    },
+    {
+      id: "a_turn1",
+      taskId: "t_mm",
+      harnessId: "claude-code",
+      timestamp: "2026-12-30T06:00:03.000Z",
+      type: "assistant_message",
+      content: "Turn 1 completed.",
+    },
+    {
+      id: "u_turn2_img",
+      taskId: "t_mm",
+      harnessId: "claude-code",
+      timestamp: "2026-12-30T06:01:00.000Z",
+      type: "user_message",
+      content: "   ",
+      attachments: [
+        imageAttachment,
+        { ...imageAttachment, id: "att_invalid", url: "" },
+      ],
+    },
+    {
+      id: "tc_turn2",
+      taskId: "t_mm",
+      harnessId: "claude-code",
+      timestamp: "2026-12-30T06:01:02.000Z",
+      type: "tool_call",
+      toolName: "analyze_screenshot",
+      inputSummary: "crash-screenshot.png",
+    },
+    {
+      id: "err_turn2",
+      taskId: "t_mm",
+      harnessId: "claude-code",
+      timestamp: "2026-12-30T06:01:04.000Z",
+      type: "system_notice",
+      level: "error",
+      message: "Claude Code exited with code 1",
+    },
+  ];
+
+  const mmItems = groupTimelineEvents(imageOnlyEvents);
+  // mmItems: [0]=u_turn1, [1]=turn_1, [2]=u_turn2_img, [3]=turn_2, [4]=err_turn2
+  assert.deepEqual(findPrecedingUserTurn(mmItems, 4), {
+    prompt: "",
+    attachments: [imageAttachment],
+  });
+  assert.equal(findPrecedingUserPrompt(mmItems, 4), "");
+
+  // Empty user_message with NO valid replayable attachments also stops immediately (returns null, never leaks Turn 1)
+  const emptyTurnEvents: UnifiedEvent[] = [
+    imageOnlyEvents[0],
+    imageOnlyEvents[1],
+    {
+      id: "u_turn2_empty",
+      taskId: "t_mm",
+      harnessId: "claude-code",
+      timestamp: "2026-12-30T06:01:00.000Z",
+      type: "user_message",
+      content: "   ",
+      attachments: [{ ...imageAttachment, id: "att_no_url", url: "" }],
+    },
+    imageOnlyEvents[4],
+  ];
+  const emptyTurnItems = groupTimelineEvents(emptyTurnEvents);
+  assert.equal(findPrecedingUserTurn(emptyTurnItems, 3), null);
+
+  // 2. Stops immediately at `handoff_created` boundary without crossing into previous agent's prompt
+  const handoffBoundaryEvents: UnifiedEvent[] = [
+    {
+      id: "u_before_ho",
+      taskId: "t_ho",
+      harnessId: "claude-code",
+      timestamp: "2026-12-30T06:02:00.000Z",
+      type: "user_message",
+      content: "Previous agent prompt before handoff",
+    },
+    {
+      id: "ho_evt",
+      taskId: "t_ho",
+      harnessId: "claude-code",
+      timestamp: "2026-12-30T06:02:10.000Z",
+      type: "handoff_created",
+      packetId: "ho_101",
+      fromHarnessId: "claude-code",
+      toHarnessId: "codex",
+      mode: "transfer",
+    },
+    {
+      id: "err_after_ho",
+      taskId: "t_ho",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:02:12.000Z",
+      type: "system_notice",
+      level: "error",
+      message: "Codex CLI failed to start",
+    },
+  ];
+  const hoItems = groupTimelineEvents(handoffBoundaryEvents);
+  assert.equal(findPrecedingUserTurn(hoItems, 2), null);
+
+  // 3. Stops if passing > 1 assistant_turn before hitting a user_message
+  const multiAssistantEvents: UnifiedEvent[] = [
+    {
+      id: "u_old",
+      taskId: "t_gap",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:03:00.000Z",
+      type: "user_message",
+      content: "Old prompt across two assistant turns",
+    },
+    {
+      id: "a_gap_1",
+      taskId: "t_gap",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:03:01.000Z",
+      type: "assistant_message",
+      content: "First turn",
+    },
+    {
+      id: "appr_gap",
+      taskId: "t_gap",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:03:02.000Z",
+      type: "approval_request",
+      approvalId: "appr_1",
+      action: "exec",
+      detail: "rm -rf dist",
+    },
+    {
+      id: "a_gap_2",
+      taskId: "t_gap",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:03:03.000Z",
+      type: "assistant_message",
+      content: "Second turn",
+    },
+    {
+      id: "err_gap",
+      taskId: "t_gap",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:03:04.000Z",
+      type: "system_notice",
+      level: "error",
+      message: "Failed",
+    },
+  ];
+  const gapItems = groupTimelineEvents(multiAssistantEvents);
+  assert.equal(findPrecedingUserTurn(gapItems, 4), null);
+});
+
+test("resolveTimelineSearchJump: resolves exact targetEventId ordinal across multiple hits and falls back cleanly on cross-context multi-token queries", () => {
+  const events: UnifiedEvent[] = [
+    {
+      id: "u_1",
+      taskId: "t_jump",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:10:00.000Z",
+      type: "user_message",
+      content: "Inspect warm_pool_policy startup latency",
+    },
+    {
+      id: "tc_1",
+      taskId: "t_jump",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:10:01.000Z",
+      type: "tool_call",
+      toolName: "read_file",
+      inputSummary: "pkg/pool/warm_pool_policy.go",
+    },
+    {
+      id: "a_1",
+      taskId: "t_jump",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:10:02.000Z",
+      type: "assistant_message",
+      content: "Checked initial warm_pool_policy defaults.",
+    },
+    {
+      id: "u_2",
+      taskId: "t_jump",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:11:00.000Z",
+      type: "user_message",
+      content: "Now tighten idle eviction threshold",
+    },
+    {
+      id: "tc_2",
+      taskId: "t_jump",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:11:01.000Z",
+      type: "tool_call",
+      toolName: "edit_file",
+      inputSummary: "Updated warm_pool_policy scaleDownTTL",
+    },
+    {
+      id: "tr_2",
+      taskId: "t_jump",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:11:02.000Z",
+      type: "tool_result",
+      toolName: "edit_file",
+      ok: true,
+      outputSummary: "Patched warm_pool_policy.go",
+    },
+    {
+      id: "a_2",
+      taskId: "t_jump",
+      harnessId: "codex",
+      timestamp: "2026-12-30T06:11:03.000Z",
+      type: "assistant_message",
+      thinking: "Verifying warm_pool_policy invariants",
+      content: "Updated scaleDownTTL and verified tests.",
+    },
+  ];
+
+  const items = groupTimelineEvents(events);
+  // items: [0]=u_1 (matches), [1]=turn_tc_1 (matches), [2]=u_2 (no match), [3]=turn_tc_2 (matches)
+  assert.deepEqual(matchTimelineItems(items, "warm_pool_policy"), [0, 1, 3]);
+
+  // 1. Exact targetEventId ordinal resolution for 2nd/3rd hits (reply, tool_call, merged tool_result)
+  assert.deepEqual(resolveTimelineSearchJump(items, "warm_pool_policy", "a_1"), {
+    effectiveQuery: "warm_pool_policy",
+    ordinal: 1,
+  });
+  assert.deepEqual(resolveTimelineSearchJump(items, "warm_pool_policy", "a_2"), {
+    effectiveQuery: "warm_pool_policy",
+    ordinal: 2,
+  });
+  assert.deepEqual(resolveTimelineSearchJump(items, "warm_pool_policy", "tc_2"), {
+    effectiveQuery: "warm_pool_policy",
+    ordinal: 2,
+  });
+  assert.deepEqual(resolveTimelineSearchJump(items, "warm_pool_policy", "tr_2"), {
+    effectiveQuery: "warm_pool_policy",
+    ordinal: 2,
+  });
+
+  // 2. Multi-token cross-context query ("ax-apiserver warm_pool_policy") where "ax-apiserver" is in repoPath/branch
+  assert.deepEqual(
+    resolveTimelineSearchJump(
+      items,
+      "ax-apiserver warm_pool_policy",
+      "a_2",
+      "warm_pool_policy",
+    ),
+    {
+      effectiveQuery: "warm_pool_policy",
+      ordinal: 2,
+    },
+  );
+
+  // Fallback via matching whitespace tokens even without snippetMatchText
+  assert.deepEqual(
+    resolveTimelineSearchJump(items, "ax-apiserver scaleDownTTL", "tc_2"),
+    {
+      effectiveQuery: "scaleDownTTL",
+      ordinal: 0,
+    },
+  );
+});
+
+test("formatRelativeWorkspacePath: normalizes Windows backslashes, trailing slashes, and drive-letter casing", () => {
+  assert.equal(
+    formatRelativeWorkspacePath(
+      "c:/Users/dev/repo/src/App.tsx",
+      "C:\\Users\\dev\\repo",
+    ),
+    "src/App.tsx",
+  );
+  assert.equal(
+    formatRelativeWorkspacePath(
+      "C:\\Users\\dev\\repo\\packages\\web\\src\\main.tsx",
+      "c:/Users/dev/repo/",
+    ),
+    "packages/web/src/main.tsx",
+  );
+  assert.equal(
+    formatRelativeWorkspacePath("c:/Users/dev/repo/", "C:\\Users\\dev\\repo\\"),
+    ".",
+  );
+  assert.equal(
+    formatRelativeWorkspacePath("D:\\other\\file.ts", "C:\\Users\\dev\\repo"),
+    "D:/other/file.ts",
+  );
 });
