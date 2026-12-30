@@ -2,9 +2,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { stripAnsi, type HarnessAdapter, type HarnessRegistry } from "@hando/adapters";
+import {
+  buildEnrichedPath,
+  stripAnsi,
+  type HarnessAdapter,
+  type HarnessRegistry,
+} from "@hando/adapters";
 import type {
   ChatAttachment,
   HarnessDetectionResult,
@@ -41,6 +46,7 @@ export interface HarnessRunnerOptions {
   detectCacheTtlMs?: number;
   agyPollIntervalMs?: number;
   agyBrainRoots?: string[];
+  enableAiTitleGeneration?: boolean;
 }
 
 interface ActiveRun {
@@ -48,8 +54,202 @@ interface ActiveRun {
   harnessId: HarnessId;
   proc?: ChildProcess;
   killTimer?: NodeJS.Timeout;
+  exitDrainTimer?: NodeJS.Timeout;
   cancelled: boolean;
+  silentCancel: boolean;
   interruptedForSteer: boolean;
+  doneResolvers: Array<() => void>;
+}
+
+const POST_EXIT_CLOSE_GRACE_MS = 1500;
+const AI_TITLE_TIMEOUT_MS = 18_000;
+
+const PLACEHOLDER_TASK_TITLES = new Set([
+  "新对话",
+  "New Chat",
+  "未命名 Agent 任务",
+  "Untitled Agent Task",
+]);
+
+export function isPlaceholderTaskTitle(title: string | undefined): boolean {
+  if (!title) return true;
+  return PLACEHOLDER_TASK_TITLES.has(title.trim());
+}
+
+const VAGUE_IMAGE_OR_SHORT_PROMPTS = new Set([
+  "看下这张图",
+  "看看这张图",
+  "看图",
+  "看看这个",
+  "看下这个",
+  "帮我看下",
+  "帮我看看",
+  "这是什么报错",
+  "这是什么问题",
+  "怎么回事",
+  "look at this",
+  "check this",
+  "fix this",
+  "what is this",
+]);
+
+function stripTitleNoise(raw: string): string {
+  let cleaned = raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/https?:\/\/[^\s)]+/g, " ");
+
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^\s*(?:#+|[>*+-]|\d+\.)\s+/, "")
+        .replace(/`+/g, "")
+        .replace(/\*\*|__/g, "")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+    .filter((line) => line.length >= 2 && !/^[-=_*]{3,}$/.test(line));
+
+  if (lines.length === 0) return "";
+
+  const candidate =
+    lines.find((line) => line.length >= 4 && !/^(?:error|traceback|at\s+\S+)/i.test(line)) ??
+    lines[0];
+
+  return candidate
+    .replace(
+      /^(?:你好[，,。!\s]*|嗨[，,。!\s]*|hi[,\s]+|hello[,\s]+)?(?:麻烦你|麻烦帮我|请你帮我|请帮我|请你|请先|帮我先|帮我看下|帮我看看|帮我|能否帮我|可以帮我|我想让你|我想请你|需要你)\s*/i,
+      "",
+    )
+    .replace(/^(?:please\s+help\s+me\s+|please\s+|can\s+you\s+|could\s+you\s+|help\s+me\s+)/i, "")
+    .replace(/[，。！？；：、,.!?;:\s]+$/g, "")
+    .trim();
+}
+
+function truncateSmartTitle(text: string, maxUnits = 24): string {
+  if (!text) return "";
+  // Prefer stopping naturally at the first sentence delimiter if it's already descriptive
+  const firstClause = text.split(/[。！？!?\n]|(?:[，,；;]\s*)/)[0]?.trim() || text;
+  const target = firstClause.length >= 5 ? firstClause : text;
+
+  let units = 0;
+  let cutIdx = target.length;
+  for (let i = 0; i < target.length; i += 1) {
+    const code = target.charCodeAt(i);
+    units += code > 0x024f ? 1.15 : 0.6;
+    if (units > maxUnits) {
+      cutIdx = i;
+      break;
+    }
+  }
+  if (cutIdx >= target.length) {
+    return target.replace(/[，。！？；：、,.!?;:\s]+$/g, "").trim();
+  }
+  let sliced = target.slice(0, cutIdx);
+  // Avoid cutting mid-ASCII word
+  if (/[A-Za-z0-9]$/.test(sliced) && /[A-Za-z0-9]/.test(target[cutIdx] ?? "")) {
+    const lastSpace = sliced.lastIndexOf(" ");
+    if (lastSpace >= Math.floor(cutIdx * 0.6)) {
+      sliced = sliced.slice(0, lastSpace);
+    }
+  }
+  return sliced.replace(/[，。！？；：、,.!?;:\s]+$/g, "").trim();
+}
+
+export function deriveSmartSessionTitle(
+  userPrompt: string,
+  assistantReply?: string,
+): string | null {
+  const fromPrompt = stripTitleNoise(userPrompt);
+  const promptLower = fromPrompt.toLowerCase();
+  const isPromptTooVague =
+    fromPrompt.length < 3 || VAGUE_IMAGE_OR_SHORT_PROMPTS.has(promptLower);
+
+  if (!isPromptTooVague) {
+    const title = truncateSmartTitle(fromPrompt, 24);
+    if (title.length >= 2) return title;
+  }
+
+  if (assistantReply && assistantReply.trim()) {
+    const fromReply = stripTitleNoise(assistantReply);
+    const replyTitle = truncateSmartTitle(fromReply, 22);
+    if (replyTitle.length >= 2) return replyTitle;
+  }
+
+  if (fromPrompt.length >= 2) {
+    return truncateSmartTitle(fromPrompt, 24);
+  }
+  return null;
+}
+
+export function sanitizeAiSessionTitle(raw: string): string | null {
+  const firstLine = stripAnsi(raw)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (!firstLine) return null;
+
+  const cleaned = firstLine
+    .replace(/^(?:会话标题|标题|Title)\s*[:：]\s*/i, "")
+    .replace(/^[#>*\-\s]+/, "")
+    .replace(/^["'“”‘’《》【】「」`]+|["'“”‘’《》【】「」`。！!.,;；:：\s]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (cleaned.length < 2 || cleaned.length > 36) return null;
+  if (
+    /error|exception|failed|unauthorized|forbidden|\b(?:401|403|404|429|500|502|503)\b/i.test(
+      cleaned,
+    )
+  ) {
+    return null;
+  }
+  return cleaned;
+}
+
+function isCliAutoUpgradeLine(line: string): boolean {
+  return (
+    /try to update baidu-cc client/i.test(line) ||
+    /download new client package takes:/i.test(line) ||
+    /baidu-cc client updates from \[.+\] to \[.+\]/i.test(line) ||
+    /updating\s+(?:codex|claude|duagy|agy|opencode)\s+(?:via|from|to)/i.test(line)
+  );
+}
+
+function sendSignalToProcessTree(proc: ChildProcess, signal: NodeJS.Signals): void {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  if (process.platform !== "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {
+      // Fallback to direct child signal if not a process group leader
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    // ignore
+  }
+}
+
+function buildRewindSeededPrompt(
+  rawPrompt: string,
+  seed: NonNullable<TaskWorkspace["pendingContextSeed"]>,
+): string {
+  const parts: string[] = [
+    "[Hando 上下文恢复提示：用户在上一轮进行了对话回退/撤回，已清除被撤回轮次以避免污染上下文。请基于下方截断后的干净历史上下文，自然无缝地继续回应用户最新消息；不要提及此内部提示。]",
+  ];
+  if (seed.filePath) {
+    parts.push(`如需回溯完整早期历史，可读取干净归档文件：${seed.filePath}`);
+  }
+  if (seed.inlineContext?.trim()) {
+    parts.push(`--- 回退点之前的对话上下文 ---\n${seed.inlineContext.trim()}\n--- 上下文结束 ---`);
+  }
+  parts.push(`用户最新消息：\n${rawPrompt}`);
+  return parts.join("\n\n");
 }
 
 interface AgyTranscriptCursor {
@@ -312,6 +512,7 @@ export class HarnessRunner {
   private readonly queuedPrompts = new Map<string, QueuedPromptItem[]>();
   private readonly pendingInterrupts = new Map<string, QueuedPromptItem>();
   private readonly mcpConfigByTask = new Map<string, string | undefined>();
+  private readonly activeTitleControllers = new Map<string, AbortController>();
   private readonly detectionCache = new Map<
     HarnessId,
     { result: HarnessDetectionResult; expiresAt: number }
@@ -322,6 +523,7 @@ export class HarnessRunner {
   private readonly detectCacheTtlMs: number;
   private readonly agyPollIntervalMs: number;
   private readonly agyBrainRoots?: string[];
+  private readonly enableAiTitleGeneration: boolean;
 
   constructor(
     private readonly registry: HarnessRegistry,
@@ -334,6 +536,7 @@ export class HarnessRunner {
     this.detectCacheTtlMs = options?.detectCacheTtlMs ?? 20_000;
     this.agyPollIntervalMs = options?.agyPollIntervalMs ?? 650;
     this.agyBrainRoots = options?.agyBrainRoots;
+    this.enableAiTitleGeneration = options?.enableAiTitleGeneration ?? false;
   }
 
   isRunning(taskId: string): boolean {
@@ -369,6 +572,16 @@ export class HarnessRunner {
     if (this.queuedPrompts.has(taskId)) {
       this.queuedPrompts.delete(taskId);
       this.callbacks.onQueueUpdated?.(taskId, []);
+    }
+  }
+
+  invalidateDetectionCache(harnessId?: HarnessId): void {
+    if (harnessId) {
+      this.detectionCache.delete(harnessId);
+      this.detectInFlight.delete(harnessId);
+    } else {
+      this.detectionCache.clear();
+      this.detectInFlight.clear();
     }
   }
 
@@ -414,19 +627,11 @@ export class HarnessRunner {
     const proc = run.proc;
     if (!proc) return;
     if (proc.exitCode !== null || proc.signalCode !== null) return;
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
+    sendSignalToProcessTree(proc, "SIGTERM");
     const timer = setTimeout(() => {
       run.killTimer = undefined;
       if (proc.exitCode === null && proc.signalCode === null) {
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
+        sendSignalToProcessTree(proc, "SIGKILL");
       }
     }, graceMs);
     timer.unref?.();
@@ -469,17 +674,57 @@ export class HarnessRunner {
     };
   }
 
-  stop(taskId: string): boolean {
+  abortTitleGeneration(taskId?: string): void {
+    if (taskId) {
+      this.activeTitleControllers.get(taskId)?.abort();
+      this.activeTitleControllers.delete(taskId);
+      return;
+    }
+    for (const ctrl of this.activeTitleControllers.values()) {
+      ctrl.abort();
+    }
+    this.activeTitleControllers.clear();
+  }
+
+  stop(taskId: string, options?: { silent?: boolean }): boolean {
+    this.abortTitleGeneration(taskId);
     const run = this.activeRuns.get(taskId);
     if (!run) return false;
     run.cancelled = true;
+    if (options?.silent) {
+      run.silentCancel = true;
+    }
     run.interruptedForSteer = false;
     this.pendingInterrupts.delete(taskId);
     this.terminateRunProcess(run, this.sigkillGraceMs);
     return true;
   }
 
+  async stopAndWait(
+    taskId: string,
+    options?: { silent?: boolean; timeoutMs?: number },
+  ): Promise<boolean> {
+    const run = this.activeRuns.get(taskId);
+    if (!run) return false;
+    const waitDone = new Promise<void>((resolve) => {
+      run.doneResolvers.push(resolve);
+    });
+    this.stop(taskId, { silent: options?.silent });
+    const timeoutMs = options?.timeoutMs ?? this.sigkillGraceMs + 1200;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      waitDone,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    return true;
+  }
+
   stopAll(): void {
+    this.abortTitleGeneration();
     for (const taskId of Array.from(this.activeRuns.keys())) {
       this.stop(taskId);
     }
@@ -605,9 +850,16 @@ export class HarnessRunner {
       harnessId,
       proc: undefined,
       cancelled: false,
+      silentCancel: false,
       interruptedForSteer: false,
+      doneResolvers: [],
     };
     this.activeRuns.set(task.id, run);
+
+    const resolveRunWaiters = () => {
+      const resolvers = run.doneResolvers.splice(0, run.doneResolvers.length);
+      for (const r of resolvers) r();
+    };
 
     const releasePlaceholderRun = (): boolean => {
       if (this.activeRuns.get(task.id) === run) {
@@ -615,7 +867,12 @@ export class HarnessRunner {
           clearTimeout(run.killTimer);
           run.killTimer = undefined;
         }
+        if (run.exitDrainTimer) {
+          clearTimeout(run.exitDrainTimer);
+          run.exitDrainTimer = undefined;
+        }
         this.activeRuns.delete(task.id);
+        resolveRunWaiters();
         return true;
       }
       return false;
@@ -666,6 +923,24 @@ export class HarnessRunner {
       handoffPacketId: options.handoffPacketId,
     });
 
+    if (
+      configuredModel &&
+      detection.modelListAuthoritative &&
+      detection.discoveredModels.length > 0 &&
+      !detection.discoveredModels.includes(configuredModel)
+    ) {
+      const suggested = detection.defaultModel || detection.discoveredModels[0];
+      this.emitEvent(task.id, {
+        id: `evt_${randomUUID().slice(0, 8)}`,
+        taskId: task.id,
+        harnessId,
+        timestamp: new Date().toISOString(),
+        type: "system_notice",
+        level: "warn",
+        message: `当前所选模型「${configuredModel}」不在 ${adapter.descriptor.displayName} 实时可用模型列表中，可能会导致接口报错或长时间重试；建议在输入框右下角切换为「${suggested}」或默认模型。`,
+      });
+    }
+
     if (harnessId === "dsh") {
       releasePlaceholderRun();
       this.emitEvent(task.id, {
@@ -683,8 +958,19 @@ export class HarnessRunner {
 
     const cwd = task.worktreePath || task.repoPath;
     const existingSessionId = task.harnessSessions?.[harnessId];
+    const pendingSeed = !existingSessionId ? task.pendingContextSeed : undefined;
+    const dispatchCliPrompt = pendingSeed
+      ? buildRewindSeededPrompt(effectiveCliPrompt, pendingSeed)
+      : effectiveCliPrompt;
+    const mergedAdditionalDirs = Array.from(
+      new Set([
+        ...(options.additionalDirs ?? []),
+        ...(pendingSeed?.filePath ? [dirname(pendingSeed.filePath)] : []),
+      ]),
+    );
     const transport =
       harnessId === "claude-code" ||
+      harnessId === "ducc" ||
       harnessId === "codex" ||
       harnessId === "agy" ||
       harnessId === "opencode"
@@ -695,13 +981,16 @@ export class HarnessRunner {
     try {
       plan = await adapter.buildLaunchPlan({
         cwd,
-        prompt: effectiveCliPrompt,
+        prompt: dispatchCliPrompt,
         model: configuredModel,
         transport,
         sessionId: existingSessionId,
-        mcpConfigPath: harnessId === "claude-code" ? mcpConfigPath : undefined,
+        mcpConfigPath:
+          harnessId === "claude-code" || harnessId === "ducc" || harnessId === "codex"
+            ? mcpConfigPath
+            : undefined,
         images: attachments?.map((a) => a.filePath),
-        additionalDirs: options.additionalDirs,
+        additionalDirs: mergedAdditionalDirs.length > 0 ? mergedAdditionalDirs : undefined,
       });
     } catch (err) {
       releasePlaceholderRun();
@@ -724,7 +1013,7 @@ export class HarnessRunner {
           level: "info",
           message: "已打断上一轮执行，正在立即处理你补充的新指令…",
         });
-      } else if (run.cancelled) {
+      } else if (run.cancelled && !run.silentCancel) {
         this.emitEvent(task.id, {
           id: `evt_${randomUUID().slice(0, 8)}`,
           taskId: task.id,
@@ -737,6 +1026,11 @@ export class HarnessRunner {
       }
       this.dispatchNextAfterEarlyRelease(task, run.cancelled);
       return { started: false };
+    }
+
+    if (pendingSeed) {
+      delete task.pendingContextSeed;
+      this.store.markDirty();
     }
 
     const agyCursor: AgyTranscriptCursor = {
@@ -767,6 +1061,17 @@ export class HarnessRunner {
         ? detection.binaryPath
         : plan.command;
 
+    const shouldAutoTitleThisTurn =
+      !options.isHandoffPayload && (Boolean(task.autoTitle) || isPlaceholderTaskTitle(task.title));
+    if (shouldAutoTitleThisTurn) {
+      task.autoTitle = true;
+      const instantTitle = deriveSmartSessionTitle(prompt);
+      if (instantTitle) {
+        task.title = instantTitle;
+      }
+    }
+    let lastAutoAssignedTitle = task.title;
+
     task.activeHarnessId = harnessId;
     task.status = "running";
     task.updatedAt = new Date().toISOString();
@@ -776,8 +1081,14 @@ export class HarnessRunner {
     const launchProc = () =>
       spawn(commandPath, plan.args, {
         cwd: plan.cwd,
-        env: { ...process.env, ...plan.env, FORCE_COLOR: "0" },
+        env: {
+          ...process.env,
+          PATH: buildEnrichedPath(process.env.PATH),
+          ...plan.env,
+          FORCE_COLOR: "0",
+        },
         stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
       });
     let proc: ReturnType<typeof launchProc>;
     try {
@@ -799,6 +1110,8 @@ export class HarnessRunner {
     let stdoutRemainder = "";
     let stderrBuffer = "";
     let emittedStreamError = false;
+    let lastUpgradeNoticeLine = "";
+    let lastClaudeRetryNoticeKey = "";
     let currentCodexMessageItemId: string | null = null;
     let lastCodexPlanSig = "";
     let lastCodexErrorMsg = "";
@@ -920,12 +1233,27 @@ export class HarnessRunner {
       try {
         obj = JSON.parse(cleanLine) as Record<string, unknown>;
       } catch {
+        if (isCliAutoUpgradeLine(cleanLine)) {
+          if (cleanLine !== lastUpgradeNoticeLine) {
+            lastUpgradeNoticeLine = cleanLine;
+            this.emitEvent(task.id, {
+              id: `evt_${randomUUID().slice(0, 8)}`,
+              taskId: task.id,
+              harnessId,
+              timestamp: new Date().toISOString(),
+              type: "system_notice",
+              level: "info",
+              message: `${adapter.descriptor.displayName} 客户端自动更新提示：${cleanLine}`,
+            });
+          }
+          return;
+        }
         appendText(`${assistantContent ? "\n" : ""}${cleanLine}`);
         return;
       }
 
-      if (harnessId === "claude-code") {
-        this.handleClaudeStreamEvent(task, obj, claudeToolUseMap, {
+      if (harnessId === "claude-code" || harnessId === "ducc") {
+        this.handleClaudeStreamEvent(task, harnessId, obj, claudeToolUseMap, {
           appendText,
           appendThinking,
           setModel,
@@ -947,6 +1275,20 @@ export class HarnessRunner {
           isAborting: () => run.cancelled || run.interruptedForSteer,
           onStreamError: () => {
             emittedStreamError = true;
+          },
+          onApiRetry: (detailKey, noticeMessage) => {
+            if (detailKey !== lastClaudeRetryNoticeKey) {
+              lastClaudeRetryNoticeKey = detailKey;
+              this.emitEvent(task.id, {
+                id: `evt_${randomUUID().slice(0, 8)}`,
+                taskId: task.id,
+                harnessId,
+                timestamp: new Date().toISOString(),
+                type: "system_notice",
+                level: "warn",
+                message: noticeMessage,
+              });
+            }
           },
         });
       } else if (harnessId === "codex") {
@@ -1068,6 +1410,10 @@ export class HarnessRunner {
         clearTimeout(run.killTimer);
         run.killTimer = undefined;
       }
+      if (run.exitDrainTimer) {
+        clearTimeout(run.exitDrainTimer);
+        run.exitDrainTimer = undefined;
+      }
       if (this.activeRuns.get(task.id) !== run) return;
 
       if (
@@ -1102,15 +1448,17 @@ export class HarnessRunner {
         });
       } else if (run.cancelled) {
         task.status = "idle";
-        this.emitEvent(task.id, {
-          id: `evt_${randomUUID().slice(0, 8)}`,
-          taskId: task.id,
-          harnessId,
-          timestamp: new Date().toISOString(),
-          type: "system_notice",
-          level: "warn",
-          message: "已手动停止当前 Agent 执行。",
-        });
+        if (!run.silentCancel) {
+          this.emitEvent(task.id, {
+            id: `evt_${randomUUID().slice(0, 8)}`,
+            taskId: task.id,
+            harnessId,
+            timestamp: new Date().toISOString(),
+            type: "system_notice",
+            level: "warn",
+            message: "已手动停止当前 Agent 执行。",
+          });
+        }
       } else if (errMessage || (exitCode !== null && exitCode !== 0) || emittedStreamError) {
         task.status = "failed";
         if (!emittedStreamError) {
@@ -1130,9 +1478,58 @@ export class HarnessRunner {
         task.status = "completed";
       }
 
+      let triggerBackgroundAiTitle = false;
+      if (
+        shouldAutoTitleThisTurn &&
+        !run.cancelled &&
+        !run.interruptedForSteer &&
+        task.autoTitle &&
+        task.title === lastAutoAssignedTitle
+      ) {
+        const refinedHeuristic = deriveSmartSessionTitle(prompt, assistantContent);
+        if (
+          refinedHeuristic &&
+          (isPlaceholderTaskTitle(task.title) ||
+            prompt.trim().length < 6 ||
+            VAGUE_IMAGE_OR_SHORT_PROMPTS.has(prompt.trim().toLowerCase()))
+        ) {
+          task.title = refinedHeuristic;
+          lastAutoAssignedTitle = refinedHeuristic;
+        }
+
+        const supportsZeroTraceEphemeral =
+          harnessId === "codex" || harnessId === "claude-code" || harnessId === "ducc";
+        if (
+          this.enableAiTitleGeneration &&
+          supportsZeroTraceEphemeral &&
+          task.status === "completed" &&
+          (prompt.trim().length > 0 || assistantContent.trim().length > 0)
+        ) {
+          triggerBackgroundAiTitle = true;
+        } else if (!isPlaceholderTaskTitle(task.title)) {
+          delete task.autoTitle;
+        }
+      }
+
       task.updatedAt = new Date().toISOString();
       this.store.markDirty();
       this.callbacks.onTaskUpdated(task);
+
+      if (triggerBackgroundAiTitle) {
+        void this.refineSessionTitleWithAi({
+          task,
+          harnessId,
+          adapter,
+          detection,
+          cwd: plan.cwd,
+          model: configuredModel,
+          userPrompt: prompt,
+          assistantReply: assistantContent,
+          expectedTitle: lastAutoAssignedTitle,
+        });
+      }
+
+      resolveRunWaiters();
 
       // Priority 1: Immediately dispatch a steering/interrupt follow-up prompt
       const steerItem = this.pendingInterrupts.get(task.id);
@@ -1181,6 +1578,31 @@ export class HarnessRunner {
       this.callbacks.onRunFinished?.(task.id);
     };
 
+    // Safeguard: if the primary CLI process has exited (e.g., after an auto-upgrade or hook),
+    // never hang indefinitely waiting on a leaked grandchild stdout/stderr FD for "close".
+    proc.on("exit", (code) => {
+      if (this.activeRuns.get(task.id) !== run || run.exitDrainTimer) return;
+      const timer = setTimeout(() => {
+        run.exitDrainTimer = undefined;
+        if (this.activeRuns.get(task.id) !== run) return;
+        try {
+          proc.stdout?.destroy();
+          proc.stderr?.destroy();
+        } catch {
+          // ignore
+        }
+        if (process.platform !== "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+          try {
+            process.kill(-proc.pid, "SIGTERM");
+          } catch {
+            // ignore
+          }
+        }
+        finalize(code);
+      }, POST_EXIT_CLOSE_GRACE_MS);
+      timer.unref?.();
+      run.exitDrainTimer = timer;
+    });
     proc.on("close", (code) => finalize(code));
     proc.on("error", (err) => finalize(1, err.message));
 
@@ -1204,6 +1626,7 @@ export class HarnessRunner {
 
   private handleClaudeStreamEvent(
     task: TaskWorkspace,
+    harnessId: "claude-code" | "ducc",
     obj: Record<string, unknown>,
     toolUseMap: Map<string, { name: string; isPlan: boolean }>,
     hooks: {
@@ -1218,16 +1641,60 @@ export class HarnessRunner {
       stopThinking: () => void;
       isAborting: () => boolean;
       onStreamError: () => void;
+      onApiRetry?: (detailKey: string, noticeMessage: string) => void;
     },
   ): void {
     const type = obj.type;
+    const displayName = harnessId === "ducc" ? "Ducc" : "Claude Code";
     if (typeof obj.session_id === "string") {
-      this.recordHarnessSessionId(task, "claude-code", obj.session_id);
+      this.recordHarnessSessionId(task, harnessId, obj.session_id);
     }
 
     if (type === "system") {
       if (typeof obj.model === "string") {
         hooks.setModel(obj.model);
+      }
+      if (obj.subtype === "api_retry" && !hooks.isAborting()) {
+        const attempt = typeof obj.attempt === "number" ? obj.attempt : undefined;
+        const maxRetries = typeof obj.max_retries === "number" ? obj.max_retries : undefined;
+        const status =
+          typeof obj.error_status === "number" || typeof obj.error_status === "string"
+            ? String(obj.error_status)
+            : "";
+        const retryDelayMs =
+          typeof obj.retry_delay_ms === "number" ? obj.retry_delay_ms : undefined;
+        const rawErr =
+          typeof obj.error === "string"
+            ? obj.error.trim()
+            : obj.error &&
+                typeof obj.error === "object" &&
+                typeof (obj.error as { message?: unknown }).message === "string"
+              ? (obj.error as { message: string }).message.trim()
+              : "";
+        const shouldNotify =
+          attempt === undefined || attempt === 1 || attempt === 3 || attempt === maxRetries;
+        if (shouldNotify) {
+          const statusPart = status ? `HTTP ${status}` : "请求异常";
+          const attemptPart =
+            attempt !== undefined
+              ? maxRetries !== undefined
+                ? `第 ${attempt}/${maxRetries} 次重试`
+                : `第 ${attempt} 次重试`
+              : "正在重试";
+          const delayPart =
+            retryDelayMs && retryDelayMs >= 1000
+              ? `，约 ${Math.round(retryDelayMs / 1000)}s 后重试`
+              : "";
+          const errSnippet = rawErr ? `（${summarize(rawErr, 120)}）` : "";
+          const hint =
+            status === "503" || status === "404" || status === "400"
+              ? " — 如当前模型不可用，可点击停止并在下方输入框切换为其他模型。"
+              : "";
+          hooks.onApiRetry?.(
+            `${status}:${attempt ?? 0}`,
+            `${displayName} 接口返回 ${statusPart}（${attemptPart}${delayPart}）${errSnippet}${hint}`,
+          );
+        }
       }
       return;
     }
@@ -1289,7 +1756,7 @@ export class HarnessRunner {
             this.emitEvent(task.id, {
               id: `evt_${randomUUID().slice(0, 8)}`,
               taskId: task.id,
-              harnessId: "claude-code",
+              harnessId,
               timestamp: new Date().toISOString(),
               type: "plan_steps",
               steps: planSteps,
@@ -1298,7 +1765,7 @@ export class HarnessRunner {
             this.emitEvent(task.id, {
               id: `evt_${randomUUID().slice(0, 8)}`,
               taskId: task.id,
-              harnessId: "claude-code",
+              harnessId,
               timestamp: new Date().toISOString(),
               type: "tool_call",
               toolName: block.name,
@@ -1322,7 +1789,7 @@ export class HarnessRunner {
           this.emitEvent(task.id, {
             id: `evt_${randomUUID().slice(0, 8)}`,
             taskId: task.id,
-            harnessId: "claude-code",
+            harnessId,
             timestamp: new Date().toISOString(),
             type: "tool_result",
             toolName: mapped?.name || toolUseId || "tool",
@@ -1337,7 +1804,7 @@ export class HarnessRunner {
     if (type === "result") {
       hooks.stopThinking();
       if (typeof obj.session_id === "string") {
-        this.recordHarnessSessionId(task, "claude-code", obj.session_id);
+        this.recordHarnessSessionId(task, harnessId, obj.session_id);
       }
       if (obj.is_error === true) {
         if (!hooks.isAborting()) {
@@ -1353,11 +1820,11 @@ export class HarnessRunner {
           this.emitEvent(task.id, {
             id: `evt_${randomUUID().slice(0, 8)}`,
             taskId: task.id,
-            harnessId: "claude-code",
+            harnessId,
             timestamp: new Date().toISOString(),
             type: "system_notice",
             level: "error",
-            message: `Claude Code 执行出错：${errDetail}`,
+            message: `${displayName} 执行出错：${errDetail}`,
           });
         }
         return;
@@ -1880,6 +2347,210 @@ export class HarnessRunner {
           message: `Antigravity 执行出错：${res.error.trim()}`,
         });
       }
+    }
+  }
+
+  private async refineSessionTitleWithAi(params: {
+    task: TaskWorkspace;
+    harnessId: HarnessId;
+    adapter: HarnessAdapter;
+    detection: HarnessDetectionResult;
+    cwd: string;
+    model?: string;
+    userPrompt: string;
+    assistantReply: string;
+    expectedTitle: string;
+  }): Promise<void> {
+    const {
+      task,
+      harnessId,
+      adapter,
+      detection,
+      cwd,
+      model,
+      userPrompt,
+      assistantReply,
+      expectedTitle,
+    } = params;
+
+    this.abortTitleGeneration(task.id);
+    const controller = new AbortController();
+    this.activeTitleControllers.set(task.id, controller);
+
+    const finalizeNoChange = () => {
+      if (this.activeTitleControllers.get(task.id) === controller) {
+        this.activeTitleControllers.delete(task.id);
+      }
+      if (!controller.signal.aborted && task.autoTitle && task.title === expectedTitle) {
+        if (!isPlaceholderTaskTitle(task.title)) {
+          delete task.autoTitle;
+          this.store.markDirty();
+          this.callbacks.onTaskUpdated(task);
+        }
+      }
+    };
+
+    try {
+      const promptSnippet = userPrompt.trim().slice(0, 500) || "(图片消息)";
+      const replySnippet = assistantReply.trim().slice(0, 500);
+      const titleInstruction = [
+        "请根据下方首轮对话，起一个简短精炼、一目了然的会话标题（若用户用英文提问则用英文，中文提问则用中文），长度控制在 6 到 18 个字以内。",
+        "只输出单行标题本身，禁止使用引号、书名号、句号、Markdown 或任何前后缀说明，禁止调用任何工具。",
+        "",
+        `用户提问：${promptSnippet}`,
+        replySnippet ? `助手回复摘要：${replySnippet}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const plan = await adapter.buildLaunchPlan({
+        cwd,
+        prompt: titleInstruction,
+        model,
+        transport: "stream-json",
+        readonly: true,
+        ephemeral: true,
+      });
+
+      if (controller.signal.aborted) return;
+
+      const commandPath =
+        detection.binaryPath && detection.binaryName === plan.command
+          ? detection.binaryPath
+          : plan.command;
+
+      const rawOutput = await new Promise<string>((resolveOut) => {
+        let settled = false;
+        let stdoutBuf = "";
+        let extractedText = "";
+        let usedPartial = false;
+        let drainTimer: NodeJS.Timeout | undefined;
+
+        const child = spawn(commandPath, plan.args, {
+          cwd: plan.cwd,
+          env: {
+            ...process.env,
+            PATH: buildEnrichedPath(process.env.PATH),
+            ...plan.env,
+            FORCE_COLOR: "0",
+          },
+          stdio: ["ignore", "pipe", "ignore"],
+          detached: process.platform !== "win32",
+        });
+
+        const done = (val: string) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutTimer);
+          if (drainTimer) clearTimeout(drainTimer);
+          controller.signal.removeEventListener("abort", onAbort);
+          resolveOut(val);
+        };
+
+        const onAbort = () => {
+          sendSignalToProcessTree(child, "SIGTERM");
+          done("");
+        };
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+
+        const timeoutTimer = setTimeout(() => {
+          sendSignalToProcessTree(child, "SIGTERM");
+          done(extractedText);
+        }, AI_TITLE_TIMEOUT_MS);
+        timeoutTimer.unref?.();
+
+        const parseLine = (line: string) => {
+          const clean = stripAnsi(line).trim();
+          if (!clean) return;
+          try {
+            const obj = JSON.parse(clean) as Record<string, unknown>;
+            if (harnessId === "codex") {
+              const item = obj.item as Record<string, unknown> | undefined;
+              if (item?.type === "agent_message" && typeof item.text === "string" && item.text) {
+                extractedText = item.text;
+              }
+            } else if (harnessId === "claude-code" || harnessId === "ducc") {
+              if (obj.type === "stream_event" && obj.event && typeof obj.event === "object") {
+                const ev = obj.event as Record<string, unknown>;
+                const delta = ev.delta as Record<string, unknown> | undefined;
+                if (delta?.type === "text_delta" && typeof delta.text === "string") {
+                  usedPartial = true;
+                  extractedText += delta.text;
+                }
+              } else if (obj.type === "result" && typeof obj.result === "string" && !usedPartial) {
+                extractedText = obj.result;
+              } else if (
+                obj.type === "assistant" &&
+                obj.message &&
+                typeof obj.message === "object" &&
+                !usedPartial
+              ) {
+                const content = (obj.message as { content?: unknown }).content;
+                if (Array.isArray(content)) {
+                  const textBlocks = content
+                    .filter(
+                      (b): b is { type: string; text: string } =>
+                        Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text"),
+                    )
+                    .map((b) => b.text)
+                    .join("");
+                  if (textBlocks) extractedText = textBlocks;
+                }
+              }
+            }
+          } catch {
+            // ignore non-json line
+          }
+        };
+
+        child.stdout?.on("data", (chunk: Buffer) => {
+          stdoutBuf += chunk.toString("utf-8");
+          let idx = stdoutBuf.indexOf("\n");
+          while (idx !== -1) {
+            const line = stdoutBuf.slice(0, idx);
+            stdoutBuf = stdoutBuf.slice(idx + 1);
+            parseLine(line);
+            idx = stdoutBuf.indexOf("\n");
+          }
+        });
+
+        child.on("exit", () => {
+          if (settled || drainTimer) return;
+          drainTimer = setTimeout(() => {
+            try {
+              child.stdout?.destroy();
+            } catch {
+              // ignore
+            }
+            if (stdoutBuf.trim()) parseLine(stdoutBuf);
+            done(extractedText);
+          }, 800);
+          drainTimer.unref?.();
+        });
+        child.on("close", () => {
+          if (stdoutBuf.trim()) parseLine(stdoutBuf);
+          done(extractedText);
+        });
+        child.on("error", () => done(""));
+      });
+
+      if (controller.signal.aborted) return;
+
+      const aiTitle = sanitizeAiSessionTitle(rawOutput);
+      if (aiTitle && task.autoTitle && task.title === expectedTitle) {
+        task.title = aiTitle;
+        delete task.autoTitle;
+        task.updatedAt = new Date().toISOString();
+        this.store.markDirty();
+        this.callbacks.onTaskUpdated(task);
+        if (this.activeTitleControllers.get(task.id) === controller) {
+          this.activeTitleControllers.delete(task.id);
+        }
+        return;
+      }
+      finalizeNoChange();
+    } catch {
+      finalizeNoChange();
     }
   }
 

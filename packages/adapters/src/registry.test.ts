@@ -5,12 +5,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createDefaultHarnessRegistry } from "./registry.js";
 import { parseAgyUsageOutput } from "./harnesses/agy.js";
+import { parseClaudeModelsOutput } from "./harnesses/claude-code.js";
 
-test("default registry registers all five initial target harnesses", () => {
+test("default registry registers all six target harnesses including ducc", () => {
   const registry = createDefaultHarnessRegistry();
   const ids = registry.list().map((adapter) => adapter.descriptor.id);
 
-  assert.deepEqual(ids, ["codex", "claude-code", "agy", "dsh", "opencode"]);
+  assert.deepEqual(ids, ["codex", "claude-code", "ducc", "agy", "dsh", "opencode"]);
 });
 
 test("codex adapter builds workspace-write vs readonly+ephemeral launch plans with top-level flags and -- separator", async () => {
@@ -29,9 +30,15 @@ test("codex adapter builds workspace-write vs readonly+ephemeral launch plans wi
   assert.deepEqual(normalNew.args, [
     "-s",
     "workspace-write",
+    "-a",
+    "never",
+    "-c",
+    "sandbox_workspace_write.network_access=true",
     "--add-dir",
     "/tmp/handoffs",
     "exec",
+    "-c",
+    'approval_policy="never"',
     "-m",
     "gpt-5.3-codex",
     "--json",
@@ -52,16 +59,71 @@ test("codex adapter builds workspace-write vs readonly+ephemeral launch plans wi
   assert.deepEqual(normalResume.args, [
     "-s",
     "workspace-write",
+    "-a",
+    "never",
+    "-c",
+    "sandbox_workspace_write.network_access=true",
     "--add-dir",
     "/tmp/handoffs",
     "exec",
     "resume",
     "thread-abc",
+    "-c",
+    'approval_policy="never"',
     "--json",
     "--skip-git-repo-check",
     "--",
     "# Cross-Agent Handoff Packet",
   ]);
+
+  const tmpMcpDir = mkdtempSync(join(tmpdir(), "hando-codex-mcp-"));
+  const mcpConfigPath = join(tmpMcpDir, "browser-mcp.json");
+  writeFileSync(
+    mcpConfigPath,
+    JSON.stringify({
+      mcpServers: {
+        "hando-browser": {
+          command: "/usr/local/bin/node",
+          args: ["/opt/hando/dist/mcp-browser-stdio.js"],
+          env: { HANDO_DAEMON_URL: "http://127.0.0.1:4310" },
+        },
+      },
+    }),
+    "utf-8",
+  );
+  try {
+    const withBrowserMcp = await codex.buildLaunchPlan({
+      cwd: "/tmp/demo",
+      prompt: "Inspect shared browser page",
+      mcpConfigPath,
+      transport: "stream-json",
+    });
+    assert.ok(withBrowserMcp.args.includes('mcp_servers.hando_browser.command="/usr/local/bin/node"'));
+    assert.ok(
+      withBrowserMcp.args.includes(
+        'mcp_servers.hando_browser.args=["/opt/hando/dist/mcp-browser-stdio.js"]',
+      ),
+    );
+    assert.ok(
+      withBrowserMcp.args.includes(
+        'mcp_servers.hando_browser.env={HANDO_DAEMON_URL="http://127.0.0.1:4310"}',
+      ),
+    );
+    assert.ok(withBrowserMcp.args.includes('projects."/tmp/demo".trust_level="trusted"'));
+
+    const readonlyWithMcp = await codex.buildLaunchPlan({
+      cwd: "/tmp/demo",
+      prompt: "Summarize only",
+      mcpConfigPath,
+      readonly: true,
+      ephemeral: true,
+      transport: "stream-json",
+    });
+    assert.ok(!readonlyWithMcp.args.some((a) => a.includes("mcp_servers.")));
+    assert.ok(!readonlyWithMcp.args.includes("sandbox_workspace_write.network_access=true"));
+  } finally {
+    rmSync(tmpMcpDir, { recursive: true, force: true });
+  }
 
   const readonlySummary = await codex.buildLaunchPlan({
     cwd: "/tmp/demo",
@@ -377,4 +439,52 @@ test("codex fetchQuota computes accurate per-day incremental token deltas, reset
     else process.env.CODEX_HOME = prevCodexHome;
     rmSync(tmpCodexHome, { recursive: true, force: true });
   }
+});
+
+test("ducc adapter builds stream-json launch plan, disables mid-chat auto-update, builds upgrade plan, and parses live model list", async () => {
+  const registry = createDefaultHarnessRegistry();
+  const ducc = registry.get("ducc");
+  assert.ok(ducc);
+
+  const plan = await ducc.buildLaunchPlan({
+    cwd: "/tmp/demo",
+    prompt: "检查当前代码",
+    model: "Opus 5.5",
+    sessionId: "ducc-sess-1",
+    transport: "stream-json",
+  });
+  assert.equal(plan.command, "ducc");
+  assert.equal(plan.transport, "stream-json");
+  assert.equal(plan.env?.DISABLE_BAIDU_CLAUDE_UPDATE, "1");
+  assert.ok(plan.args.includes("--model"));
+  assert.ok(plan.args.includes("Opus 5.5"));
+  assert.ok(plan.args.includes("--resume"));
+  assert.ok(plan.args.includes("ducc-sess-1"));
+
+  const upgrade = await ducc.buildUpgradePlan!({
+    id: "ducc",
+    descriptor: ducc.descriptor,
+    installed: true,
+    binaryName: "ducc",
+    binaryPath: "/Users/test/.baidu-cc/baidu-cc/bin/ducc",
+    detectedTransports: ["stream-json", "pty"],
+    discoveredModels: ["Opus 5.5"],
+    checkedAt: new Date().toISOString(),
+  });
+  assert.ok(upgrade);
+  assert.equal(upgrade.command, "/Users/test/.baidu-cc/baidu-cc/bin/ducc");
+  assert.deepEqual(upgrade.args, ["--auto-update=true", "--version"]);
+  assert.ok(upgrade.unsetEnv?.includes("DISABLE_BAIDU_CLAUDE_UPDATE"));
+
+  const parsedModels = parseClaudeModelsOutput(
+    "\x1b[32mAvailable Models:\x1b[0m\nERNIE-5.5-Flash-内测版, auto, gpt-6.3-astra, MiniMax-M4, Opus 5.5, Kimi K2.6\n",
+  );
+  assert.deepEqual(parsedModels, [
+    "ERNIE-5.5-Flash-内测版",
+    "auto",
+    "gpt-6.3-astra",
+    "MiniMax-M4",
+    "Opus 5.5",
+    "Kimi K2.6",
+  ]);
 });

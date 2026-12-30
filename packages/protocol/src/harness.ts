@@ -1,6 +1,7 @@
 export type HarnessId =
   | "codex"
   | "claude-code"
+  | "ducc"
   | "agy"
   | "dsh"
   | "opencode"
@@ -43,6 +44,27 @@ export interface HarnessDetectionResult {
   discoveredModels: string[];
   defaultModel?: string;
   modelSource?: string;
+  modelListAuthoritative?: boolean;
+  checkedAt: string;
+}
+
+export interface HarnessUpgradePlan {
+  command: string;
+  args: string[];
+  displayCommand: string;
+  env?: Record<string, string>;
+  unsetEnv?: string[];
+}
+
+export interface HarnessUpgradeResult {
+  harnessId: HarnessId;
+  ok: boolean;
+  command: string;
+  previousVersion?: string;
+  currentVersion?: string;
+  upgraded: boolean;
+  output: string;
+  error?: string;
   checkedAt: string;
 }
 

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { buildEnrichedPath } from "@hando/adapters";
 
 const PYTHON_PTY_SHIM = `
 import base64, errno, fcntl, json, os, pty, select, signal, struct, sys, termios
@@ -113,9 +114,26 @@ export class PtyManager {
     const rows = Math.max(8, Math.min(120, options.rows ?? 30));
     const cmdArray = [options.command, ...options.args];
 
+    const cleanEnv: Record<string, string | undefined> = {
+      ...process.env,
+      PATH: buildEnrichedPath(process.env.PATH),
+    };
+    // Strip pnpm-injected npm_config_* variables so shells / npm / codex inside the embedded
+    // terminal don't spam `npm warn Unknown env config "workspace-concurrency" / "stream"`.
+    for (const key of Object.keys(cleanEnv)) {
+      if (
+        /^npm_config_(?:workspace_concurrency|recursive|verify_deps_before_run|stream|npm_globalconfig|_jsr_registry|_baidu_registry)$/i.test(
+          key,
+        ) ||
+        /^npm_(?:lifecycle|package|execpath|node_execpath|command)/i.test(key)
+      ) {
+        delete cleanEnv[key];
+      }
+    }
+
     const proc = spawn("python3", ["-u", "-c", PYTHON_PTY_SHIM, JSON.stringify(cmdArray), String(cols), String(rows)], {
       cwd: options.cwd,
-      env: { ...process.env, ...options.env },
+      env: { ...cleanEnv, ...options.env },
       stdio: ["pipe", "pipe", "pipe"],
     });
 

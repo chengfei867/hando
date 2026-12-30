@@ -14,16 +14,29 @@ function send(msg: Record<string, unknown>): void {
 }
 
 async function handleRequest(req: JsonRpcRequest): Promise<void> {
-  if (req.method === "notifications/initialized") {
+  if (req.method.startsWith("notifications/") || req.id === undefined) {
+    return;
+  }
+
+  if (req.method === "ping") {
+    send({
+      jsonrpc: "2.0",
+      id: req.id ?? null,
+      result: {},
+    });
     return;
   }
 
   if (req.method === "initialize") {
+    const requestedVersion =
+      typeof req.params?.protocolVersion === "string" && req.params.protocolVersion.trim()
+        ? req.params.protocolVersion.trim()
+        : "2024-11-05";
     send({
       jsonrpc: "2.0",
       id: req.id ?? null,
       result: {
-        protocolVersion: "2024-11-05",
+        protocolVersion: requestedVersion,
         capabilities: { tools: {} },
         serverInfo: { name: "hando-browser-mcp", version: "0.1.0" },
       },

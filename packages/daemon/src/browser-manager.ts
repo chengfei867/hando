@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { createServer as createNetServer, Socket, type AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { BrowserContext, CDPSession, Page } from "playwright-core";
@@ -14,6 +15,11 @@ export interface BrowserMcpToolDef {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    openWorldHint?: boolean;
+  };
 }
 
 export const BROWSER_MCP_TOOLS: BrowserMcpToolDef[] = [
@@ -25,11 +31,14 @@ export const BROWSER_MCP_TOOLS: BrowserMcpToolDef[] = [
       properties: { url: { type: "string", description: "Target URL (http/https)" } },
       required: ["url"],
     },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
   {
     name: "browser_get_page_info",
-    description: "Return current URL, title, visible text summary, and interactive elements.",
+    description:
+      "Return current URL, title, live CDP endpoint, visible text summary, and interactive elements of Hando's shared browser.",
     inputSchema: { type: "object", properties: {} },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
   {
     name: "browser_click_selector",
@@ -39,6 +48,7 @@ export const BROWSER_MCP_TOOLS: BrowserMcpToolDef[] = [
       properties: { selector: { type: "string" } },
       required: ["selector"],
     },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
   {
     name: "browser_type_selector",
@@ -52,6 +62,7 @@ export const BROWSER_MCP_TOOLS: BrowserMcpToolDef[] = [
       },
       required: ["selector", "text"],
     },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
   {
     name: "browser_evaluate",
@@ -61,11 +72,13 @@ export const BROWSER_MCP_TOOLS: BrowserMcpToolDef[] = [
       properties: { expression: { type: "string" } },
       required: ["expression"],
     },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
   {
     name: "browser_console_logs",
     description: "Return recent browser console logs captured on the shared page.",
     inputSchema: { type: "object", properties: {} },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
 ];
 
@@ -85,6 +98,62 @@ const SPECIAL_KEY_CODES: Record<string, number> = {
   ArrowDown: 40,
   Delete: 46,
 };
+
+function isPortActivelyListening(port: number, host: string): Promise<boolean> {
+  return new Promise((resolveProbe) => {
+    const socket = new Socket();
+    let settled = false;
+    const finish = (listening: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolveProbe(listening);
+    };
+    socket.setTimeout(150);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+    socket.connect(port, host);
+  });
+}
+
+function tryBindPort(port: number, host: string): Promise<number | null> {
+  return new Promise((resolveBind) => {
+    const srv = createNetServer();
+    srv.unref();
+    srv.once("error", () => {
+      resolveBind(null);
+    });
+    srv.listen({ port, host, exclusive: true }, () => {
+      const addr = srv.address() as AddressInfo | null;
+      const boundPort = addr && typeof addr.port === "number" ? addr.port : port;
+      srv.close(() => resolveBind(boundPort));
+    });
+  });
+}
+
+export async function isLocalPortAvailable(port: number, host = "127.0.0.1"): Promise<boolean> {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return false;
+  if (await isPortActivelyListening(port, host)) {
+    return false;
+  }
+  return (await tryBindPort(port, host)) === port;
+}
+
+export async function findAvailableLocalPort(
+  preferredPort: number,
+  maxProbes = 30,
+  host = "127.0.0.1",
+): Promise<number> {
+  for (let offset = 0; offset < maxProbes; offset += 1) {
+    const candidate = preferredPort + offset;
+    if (candidate > 0 && candidate <= 65535 && (await isLocalPortAvailable(candidate, host))) {
+      return candidate;
+    }
+  }
+  const ephemeral = await tryBindPort(0, host);
+  return ephemeral ?? preferredPort;
+}
 
 function findBrowserExecutable(): string | undefined {
   const candidates = [
@@ -149,6 +218,20 @@ export class BrowserManager {
       viewportHeight: 760,
       consoleLogs: [],
     };
+    void this.refreshIdleCdpEndpoint();
+  }
+
+  private async refreshIdleCdpEndpoint(): Promise<void> {
+    try {
+      const freePort = await findAvailableLocalPort(this.cdpPort);
+      const nextEndpoint = `http://127.0.0.1:${freePort}`;
+      if (this.state.status === "stopped" && this.state.cdpEndpoint !== nextEndpoint) {
+        this.state.cdpEndpoint = nextEndpoint;
+        this.emitState();
+      }
+    } catch {
+      // ignore background port probe failure
+    }
   }
 
   getState(): BrowserStageState {
@@ -217,6 +300,8 @@ export class BrowserManager {
       mkdirSync(this.profileDir, { recursive: true });
       const executablePath = findBrowserExecutable();
       this.state.executablePath = executablePath;
+      const activeCdpPort = await findAvailableLocalPort(this.cdpPort);
+      this.state.cdpEndpoint = `http://127.0.0.1:${activeCdpPort}`;
 
       const context = await chromium.launchPersistentContext(this.profileDir, {
         executablePath,
@@ -226,7 +311,7 @@ export class BrowserManager {
           height: this.state.viewportHeight,
         },
         args: [
-          `--remote-debugging-port=${this.cdpPort}`,
+          `--remote-debugging-port=${activeCdpPort}`,
           "--remote-debugging-address=127.0.0.1",
           "--no-first-run",
           "--no-default-browser-check",
@@ -510,7 +595,11 @@ export class BrowserManager {
           await this.navigate(url);
           return {
             ok: true,
-            content: JSON.stringify({ url: this.state.currentUrl, title: this.state.title }),
+            content: JSON.stringify({
+              url: this.state.currentUrl,
+              title: this.state.title,
+              cdpEndpoint: this.state.cdpEndpoint,
+            }),
           };
         }
         case "browser_get_page_info": {
@@ -526,7 +615,10 @@ export class BrowserManager {
               }));
             return { url: location.href, title: document.title, text, interactiveElements: links };
           });
-          return { ok: true, content: JSON.stringify(info, null, 2) };
+          return {
+            ok: true,
+            content: JSON.stringify({ cdpEndpoint: this.state.cdpEndpoint, ...info }, null, 2),
+          };
         }
         case "browser_click_selector": {
           const selector = String(args.selector ?? "");

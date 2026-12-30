@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type {
   HarnessDescriptor,
+  HarnessDetectionResult,
   HarnessLaunchPlan,
   HarnessLaunchRequest,
+  HarnessUpgradePlan,
 } from "@hando/protocol";
 import { BaseCliHarnessAdapter, dedupeModels, type DiscoveredModelsResult } from "../base.js";
 
@@ -75,6 +77,18 @@ export class OpenCodeAdapter extends BaseCliHarnessAdapter {
       models: dedupeModels([defaultModel, ...models]),
       defaultModel,
       source: sources.join(" · ") || undefined,
+    };
+  }
+
+  override async buildUpgradePlan(
+    detection: HarnessDetectionResult,
+  ): Promise<HarnessUpgradePlan | null> {
+    if (!detection.installed) return null;
+    const bin = detection.binaryPath || detection.binaryName || "opencode";
+    return {
+      command: bin,
+      args: ["upgrade"],
+      displayCommand: "opencode upgrade",
     };
   }
 

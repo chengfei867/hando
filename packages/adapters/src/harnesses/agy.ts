@@ -5,10 +5,12 @@ import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type {
   HarnessDescriptor,
+  HarnessDetectionResult,
   HarnessLaunchPlan,
   HarnessLaunchRequest,
   HarnessQuotaBucket,
   HarnessQuotaSnapshot,
+  HarnessUpgradePlan,
 } from "@hando/protocol";
 
 import {
@@ -277,6 +279,19 @@ export class AntigravityAdapter extends BaseCliHarnessAdapter {
         checkedAt,
       };
     }
+  }
+
+  override async buildUpgradePlan(
+    detection: HarnessDetectionResult,
+  ): Promise<HarnessUpgradePlan | null> {
+    if (!detection.installed) return null;
+    const bin = detection.binaryPath || detection.binaryName || "agy";
+    const isDuagy = basename(bin) === "duagy" || detection.binaryName === "duagy";
+    return {
+      command: bin,
+      args: ["update"],
+      displayCommand: isDuagy ? "duagy update" : "agy update",
+    };
   }
 
   async buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan> {

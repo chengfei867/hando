@@ -81,7 +81,12 @@ interface ChatComposerProps {
   onOpenModelSettings?: () => void;
   queuedItems?: QueuedPromptItem[];
   promptTemplates?: PromptTemplate[];
-  externalDraftSignal?: { seq: number; text: string; append?: boolean };
+  externalDraftSignal?: {
+    seq: number;
+    text: string;
+    append?: boolean;
+    attachments?: ChatAttachment[];
+  };
   onConsumeExternalDraft?: (seq: number) => void;
   isZh: boolean;
   onSubmit: (
@@ -308,13 +313,20 @@ export const ChatComposer = memo(function ChatComposer({
         ? `${liveDraftRef.current.text.replace(/\s+$/, "")} ${externalDraftSignal.text} `
         : `${externalDraftSignal.text} `
       : externalDraftSignal.text;
+    const nextAttachments =
+      externalDraftSignal.attachments !== undefined
+        ? externalDraftSignal.attachments
+        : liveDraftRef.current.attachments;
     setText(nextText);
     setCaretPos(nextText.length);
+    if (externalDraftSignal.attachments !== undefined) {
+      setAttachments(nextAttachments);
+    }
     if (taskId) {
       draftsByTaskRef.current.set(taskId, {
         text: nextText,
         mode: "run",
-        attachments: liveDraftRef.current.attachments,
+        attachments: nextAttachments,
       });
     }
     onConsumeExternalDraftRef.current?.(externalDraftSignal.seq);

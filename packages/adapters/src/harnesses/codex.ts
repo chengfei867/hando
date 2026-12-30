@@ -3,19 +3,66 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
   HarnessDescriptor,
+  HarnessDetectionResult,
   HarnessLaunchPlan,
   HarnessLaunchRequest,
   HarnessQuotaBucket,
   HarnessQuotaSnapshot,
   HarnessTransport,
+  HarnessUpgradePlan,
   HarnessUsageMetric,
 } from "@hando/protocol";
 import {
   BaseCliHarnessAdapter,
   dedupeModels,
   formatCompactTokens,
+  probeBinaryVersion,
+  resolveBinary,
   type DiscoveredModelsResult,
 } from "../base.js";
+
+async function resolveWorkingCodexBinary(): Promise<
+  { path: string; version?: string } | undefined
+> {
+  const envBin = process.env.HANDO_CODEX_BIN?.trim();
+  if (envBin) {
+    if (envBin.includes("/") || envBin.includes("\\")) {
+      if (existsSync(envBin)) {
+        const version = await probeBinaryVersion(envBin);
+        return { path: envBin, version };
+      }
+    } else {
+      const resolved = await resolveBinary(envBin);
+      if (resolved) {
+        const version = await probeBinaryVersion(resolved);
+        return { path: resolved, version };
+      }
+    }
+  }
+
+  const home = homedir();
+  const pathCandidate = await resolveBinary("codex");
+  const candidates = Array.from(
+    new Set(
+      [
+        pathCandidate,
+        "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
+        join(home, ".baidu-cx", "baidu-cx", "codex", "bin", "codex"),
+        join(home, ".comate", ".baidu-cx", "baidu-cx", "bin", "codex"),
+        join(home, ".comate", ".baidu-cx", "baidu-cx", "codex", "bin", "codex"),
+      ].filter((p): p is string => Boolean(p && existsSync(p))),
+    ),
+  );
+
+  for (const candidate of candidates) {
+    const version = await probeBinaryVersion(candidate);
+    if (version) {
+      return { path: candidate, version };
+    }
+  }
+
+  return undefined;
+}
 
 function collectRecentJsonl(dir: string, limit = 20, depth = 0): string[] {
   if (depth > 4 || !existsSync(dir)) return [];
@@ -44,6 +91,60 @@ function collectRecentJsonl(dir: string, limit = 20, depth = 0): string[] {
     .sort((a, b) => b.mtime - a.mtime)
     .slice(0, limit)
     .map((f) => f.path);
+}
+
+function buildCodexMcpConfigArgs(mcpConfigPath: string | undefined, cwd: string): string[] {
+  if (!mcpConfigPath || !existsSync(mcpConfigPath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(mcpConfigPath, "utf-8")) as {
+      mcpServers?: Record<
+        string,
+        {
+          command?: unknown;
+          args?: unknown;
+          env?: Record<string, unknown>;
+        }
+      >;
+    };
+    const servers = parsed.mcpServers;
+    if (!servers || typeof servers !== "object") return [];
+
+    const args: string[] = [];
+    let addedCount = 0;
+    for (const [rawName, entry] of Object.entries(servers)) {
+      if (!entry || typeof entry !== "object") continue;
+      if (typeof entry.command !== "string" || !entry.command.trim()) continue;
+      const key = rawName.replace(/[^a-zA-Z0-9_]/g, "_");
+      if (!key) continue;
+
+      args.push("-c", `mcp_servers.${key}.command=${JSON.stringify(entry.command.trim())}`);
+      if (Array.isArray(entry.args)) {
+        const serializedArgs = entry.args.map((item) => JSON.stringify(String(item))).join(", ");
+        args.push("-c", `mcp_servers.${key}.args=[${serializedArgs}]`);
+      }
+      if (entry.env && typeof entry.env === "object") {
+        const envPairs = Object.entries(entry.env)
+          .filter(([, val]) => typeof val === "string")
+          .map(([envKey, val]) => {
+            const safeKey = /^[A-Za-z_][A-Za-z0-9_]*$/.test(envKey)
+              ? envKey
+              : JSON.stringify(envKey);
+            return `${safeKey}=${JSON.stringify(val)}`;
+          });
+        if (envPairs.length > 0) {
+          args.push("-c", `mcp_servers.${key}.env={${envPairs.join(", ")}}`);
+        }
+      }
+      addedCount += 1;
+    }
+
+    if (addedCount > 0 && cwd.trim()) {
+      args.push("-c", `projects.${JSON.stringify(cwd.trim())}.trust_level="trusted"`);
+    }
+    return args;
+  } catch {
+    return [];
+  }
 }
 
 export class CodexAdapter extends BaseCliHarnessAdapter {
@@ -128,6 +229,50 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
       models: dedupeModels([defaultModel, ...models]),
       defaultModel,
       source: sources.join(" · ") || undefined,
+    };
+  }
+
+  override async detect(): Promise<HarnessDetectionResult> {
+    const checkedAt = new Date().toISOString();
+    const [codexBin, acpPath, discovered] = await Promise.all([
+      resolveWorkingCodexBinary(),
+      resolveBinary("codex-acp"),
+      this.discoverModels().catch((): DiscoveredModelsResult => ({ models: [] })),
+    ]);
+
+    const foundNames: string[] = [];
+    if (codexBin) foundNames.push("codex");
+    if (acpPath) foundNames.push("codex-acp");
+
+    // Require a runnable `codex` CLI binary (not just `codex-acp`) before marking Codex CLI installed,
+    // preventing `spawn codex ENOENT` when only `codex-acp` or a broken npm wrapper exists.
+    if (!codexBin) {
+      return {
+        id: this.descriptor.id,
+        descriptor: this.descriptor,
+        installed: false,
+        detectedTransports: this.inferDetectedTransports(foundNames),
+        discoveredModels: discovered.models,
+        defaultModel: discovered.defaultModel,
+        modelSource: discovered.source,
+        modelListAuthoritative: discovered.authoritative,
+        checkedAt,
+      };
+    }
+
+    return {
+      id: this.descriptor.id,
+      descriptor: this.descriptor,
+      installed: true,
+      binaryName: "codex",
+      binaryPath: codexBin.path,
+      version: codexBin.version,
+      detectedTransports: this.inferDetectedTransports(foundNames),
+      discoveredModels: discovered.models,
+      defaultModel: discovered.defaultModel,
+      modelSource: discovered.source,
+      modelListAuthoritative: discovered.authoritative,
+      checkedAt,
     };
   }
 
@@ -430,6 +575,31 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
     };
   }
 
+  override async buildUpgradePlan(
+    detection: HarnessDetectionResult,
+  ): Promise<HarnessUpgradePlan | null> {
+    if (!detection.installed) return null;
+    const bin = detection.binaryPath || "codex";
+    if (bin.includes(".baidu-cx")) {
+      const ducxPath =
+        join(homedir(), ".baidu-cx", "baidu-cx", "bin", "ducx");
+      if (existsSync(ducxPath)) {
+        return {
+          command: ducxPath,
+          args: ["--auto-update=true", "--version"],
+          displayCommand: "ducx --auto-update=true --version",
+          unsetEnv: ["DISABLE_BAIDU_CODEX_UPDATE", "DISABLE_AUTOUPDATER"],
+        };
+      }
+    }
+    return {
+      command: bin,
+      args: ["update"],
+      displayCommand: "codex update",
+      unsetEnv: ["DISABLE_AUTOUPDATER"],
+    };
+  }
+
   async buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan> {
     const transport = request.transport ?? this.descriptor.defaultTransport;
     const modelArgs = request.model?.trim() ? ["-m", request.model.trim()] : [];
@@ -447,17 +617,34 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
       const imageArgs = (request.images ?? []).flatMap((img) => ["-i", img]);
       const extraDirs = Array.from(new Set((request.additionalDirs ?? []).filter(Boolean)));
       const addDirArgs = extraDirs.flatMap((dir) => ["--add-dir", dir]);
-      const sandboxArgs = ["-s", request.readonly ? "read-only" : "workspace-write"];
-      const ephemeralArgs = request.readonly && request.ephemeral ? ["--ephemeral"] : request.ephemeral ? ["--ephemeral"] : [];
+      const sandboxArgs = request.readonly
+        ? ["-s", "read-only"]
+        : [
+            "-s",
+            "workspace-write",
+            "-a",
+            "never",
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+          ];
+      const mcpArgs = request.readonly
+        ? []
+        : buildCodexMcpConfigArgs(request.mcpConfigPath, request.cwd);
+      const approvalConfigArgs = request.readonly
+        ? []
+        : ["-c", 'approval_policy="never"'];
+      const ephemeralArgs = request.ephemeral ? ["--ephemeral"] : [];
       if (request.sessionId) {
         return {
           command: "codex",
           args: [
             ...sandboxArgs,
+            ...mcpArgs,
             ...addDirArgs,
             "exec",
             "resume",
             request.sessionId,
+            ...approvalConfigArgs,
             ...modelArgs,
             ...imageArgs,
             ...ephemeralArgs,
@@ -468,14 +655,20 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
           ],
           cwd: request.cwd,
           transport: "stream-json",
+          env: {
+            DISABLE_BAIDU_CODEX_UPDATE: "1",
+            DISABLE_AUTOUPDATER: "1",
+          },
         };
       }
       return {
         command: "codex",
         args: [
           ...sandboxArgs,
+          ...mcpArgs,
           ...addDirArgs,
           "exec",
+          ...approvalConfigArgs,
           ...modelArgs,
           ...imageArgs,
           ...ephemeralArgs,
@@ -488,6 +681,10 @@ export class CodexAdapter extends BaseCliHarnessAdapter {
         ],
         cwd: request.cwd,
         transport: "stream-json",
+        env: {
+          DISABLE_BAIDU_CODEX_UPDATE: "1",
+          DISABLE_AUTOUPDATER: "1",
+        },
       };
     }
 

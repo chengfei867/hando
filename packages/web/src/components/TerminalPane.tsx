@@ -24,6 +24,11 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { HarnessDetectionResult, HarnessId, WsClientMessage } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
+import {
+  MOUSE_TRACKING_ONLY_RESET,
+  sanitizeNormalBufferPtyInput,
+  TERMINAL_MODES_RESET,
+} from "../utils/terminalHelpers.js";
 
 export type StageSizeMode = "side" | "wide" | "fullscreen";
 
@@ -196,8 +201,17 @@ export function TerminalPane({
     scheduleSettledFit(140);
     animDoneTimer = window.setTimeout(fitAndMaybePrintBanner, 340);
 
+    const bufferChangeDispose = term.buffer.onBufferChange((buf) => {
+      if (!disposed && buf.type === "normal") {
+        // Automatically turn off mouse-tracking modes when returning from an alternate-screen TUI back to zsh
+        term.write(MOUSE_TRACKING_ONLY_RESET);
+      }
+    });
+
     const dataDispose = term.onData((data) => {
-      sendWs({ type: "pty_input", sessionId, data });
+      const cleaned = sanitizeNormalBufferPtyInput(data, term.buffer.active.type);
+      if (!cleaned) return;
+      sendWs({ type: "pty_input", sessionId, data: cleaned });
     });
 
     const resizeObserver = new ResizeObserver(() => {
@@ -231,6 +245,7 @@ export function TerminalPane({
         setConnected(false);
         setRunningLabel("");
         if (!disposed) {
+          term.write(TERMINAL_MODES_RESET);
           const exitText = isZhRef.current
             ? `[进程已结束，退出码 ${code ?? 0}]`
             : `[Process exited with code ${code ?? 0}]`;
@@ -247,6 +262,7 @@ export function TerminalPane({
       if (openTimer) window.clearTimeout(openTimer);
       unsubscribe();
       resizeObserver.disconnect();
+      bufferChangeDispose.dispose();
       dataDispose.dispose();
       try {
         term.dispose();
@@ -282,14 +298,16 @@ export function TerminalPane({
       const fit = fitRef.current;
       const el = hostRef.current;
       if (term && fit && el && el.offsetWidth >= 180 && el.offsetHeight >= 60) {
-        term.clear();
+        term.reset();
+        term.write(TERMINAL_MODES_RESET);
         try {
           fit.fit();
         } catch {
           // ignore
         }
       } else if (term) {
-        term.clear();
+        term.reset();
+        term.write(TERMINAL_MODES_RESET);
       }
       sendWs({
         type: "pty_open",
@@ -307,6 +325,7 @@ export function TerminalPane({
 
   const disconnectTerminal = useCallback(() => {
     sendWs({ type: "pty_close", sessionId });
+    termRef.current?.write(TERMINAL_MODES_RESET);
     setConnected(false);
     setRunningLabel("");
   }, [sendWs, sessionId]);

@@ -3,6 +3,7 @@ import type { HarnessId } from "@hando/protocol";
 
 export const HARNESS_ACCENTS: Record<HarnessId, { bg: string; fg: string; short: string }> = {
   "claude-code": { bg: "#D97757", fg: "#FFFFFF", short: "CC" },
+  ducc: { bg: "#2932E1", fg: "#FFFFFF", short: "DU" },
   codex: { bg: "#10A37F", fg: "#FFFFFF", short: "CX" },
   agy: { bg: "#1A73E8", fg: "#FFFFFF", short: "AG" },
   dsh: { bg: "#4D6BFE", fg: "#FFFFFF", short: "DS" },

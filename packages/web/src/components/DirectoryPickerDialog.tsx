@@ -47,6 +47,14 @@ function baseName(p: string): string {
   return parts[parts.length - 1] || p;
 }
 
+function parentPathOf(p: string): string | null {
+  const cleaned = p.replace(/\/+$/, "");
+  if (!cleaned || cleaned === "/") return null;
+  const idx = cleaned.lastIndexOf("/");
+  if (idx <= 0) return "/";
+  return cleaned.slice(0, idx);
+}
+
 export function DirectoryPickerDialog({
   open,
   initialPath,
@@ -68,6 +76,19 @@ export function DirectoryPickerDialog({
       const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
       const res = await fetch(`/api/fs/list${qs}`);
       if (!res.ok) {
+        let candidateParent = targetPath ? parentPathOf(targetPath) : null;
+        let hops = 0;
+        while (candidateParent && hops < 4) {
+          const parentRes = await fetch(
+            `/api/fs/list?path=${encodeURIComponent(candidateParent)}`,
+          );
+          if (parentRes.ok) {
+            setData((await parentRes.json()) as FsListResponse);
+            return;
+          }
+          candidateParent = parentPathOf(candidateParent);
+          hops += 1;
+        }
         const fallback = await fetch("/api/fs/list");
         if (fallback.ok) {
           setData((await fallback.json()) as FsListResponse);

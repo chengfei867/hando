@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import {
   createReadStream,
   existsSync,
@@ -11,7 +12,12 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { createDefaultHarnessRegistry, type HarnessRegistry } from "@hando/adapters";
+import {
+  buildEnrichedPath,
+  createDefaultHarnessRegistry,
+  stripAnsi,
+  type HarnessRegistry,
+} from "@hando/adapters";
 import type {
   BrowserTakeoverMode,
   ChatAttachment,
@@ -24,6 +30,7 @@ import type {
   HarnessModelConfig,
   HarnessQuotaSnapshot,
   HarnessTransport,
+  HarnessUpgradeResult,
   PromptTemplateCategory,
   SubagentSummary,
   TaskWorkspace,
@@ -254,6 +261,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
   const QUOTA_CACHE_TTL_MS = 60_000;
   const wsClients = new Set<WebSocket>();
   const activeSummarizations = new Map<string, AbortController>();
+  const activeHarnessUpgrades = new Map<HarnessId, Promise<HarnessUpgradeResult>>();
   const ptyOwnerBySession = new Map<string, WebSocket>();
   const ptySessionsByWs = new Map<WebSocket, Set<string>>();
 
@@ -407,7 +415,10 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         }
       },
     },
-    options.runnerOptions,
+    {
+      enableAiTitleGeneration: !options.registry,
+      ...options.runnerOptions,
+    },
   );
 
   const ptyManager = new PtyManager(
@@ -492,11 +503,164 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
       if (req.method === "GET" && pathname === "/api/harnesses") {
         const refresh = url.searchParams.get("refresh") === "1";
         if (!cachedHarnesses || refresh) {
+          if (refresh) runner.invalidateDetectionCache();
           cachedHarnesses = await registry.detectAll();
         }
         sendJson(res, 200, {
           harnesses: cachedHarnesses,
           harnessModels: store.getHarnessModels(),
+        });
+        return;
+      }
+
+      const upgradeMatch = pathname.match(/^\/api\/harnesses\/([^/]+)\/upgrade$/);
+      if (req.method === "POST" && upgradeMatch) {
+        const harnessId = decodeURIComponent(upgradeMatch[1]) as HarnessId;
+        const adapter = registry.get(harnessId);
+        if (!adapter) {
+          sendJson(res, 404, { error: "Unknown harness adapter" });
+          return;
+        }
+
+        let inflight = activeHarnessUpgrades.get(harnessId);
+        if (!inflight) {
+          inflight = (async (): Promise<HarnessUpgradeResult> => {
+            const beforeDet = await adapter.detect();
+            if (!beforeDet.installed) {
+              throw new HttpError(400, `本机尚未安装 ${adapter.descriptor.displayName}`);
+            }
+            const plan = adapter.buildUpgradePlan
+              ? await adapter.buildUpgradePlan(beforeDet)
+              : null;
+            if (!plan) {
+              throw new HttpError(400, `${adapter.descriptor.displayName} 暂不支持自动升级`);
+            }
+
+            const env: Record<string, string | undefined> = {
+              ...process.env,
+              PATH: buildEnrichedPath(process.env.PATH),
+              FORCE_COLOR: "0",
+              ...plan.env,
+            };
+            for (const unsetKey of plan.unsetEnv ?? []) {
+              delete env[unsetKey];
+            }
+
+            const { exitCode, output, errorMsg } = await new Promise<{
+              exitCode: number | null;
+              output: string;
+              errorMsg?: string;
+            }>((resolveRun) => {
+              let combined = "";
+              let settled = false;
+              let drainTimer: NodeJS.Timeout | undefined;
+              const proc = spawn(plan.command, plan.args, {
+                cwd: workspaceRoot,
+                env,
+                stdio: ["ignore", "pipe", "pipe"],
+                detached: process.platform !== "win32",
+              });
+
+              const finish = (code: number | null, errText?: string) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeoutTimer);
+                if (drainTimer) clearTimeout(drainTimer);
+                resolveRun({ exitCode: code, output: combined.trim(), errorMsg: errText });
+              };
+
+              const timeoutTimer = setTimeout(() => {
+                try {
+                  if (process.platform !== "win32" && proc.pid) {
+                    process.kill(-proc.pid, "SIGTERM");
+                  } else {
+                    proc.kill("SIGTERM");
+                  }
+                } catch {
+                  // ignore
+                }
+                finish(1, "升级命令执行超时（120s）");
+              }, 120_000);
+              timeoutTimer.unref?.();
+
+              const onChunk = (buf: Buffer) => {
+                const clean = stripAnsi(buf.toString("utf-8"));
+                if (!clean) return;
+                combined += clean;
+                if (combined.length > 24_000) {
+                  combined = combined.slice(-24_000);
+                }
+                broadcast({
+                  type: "harness_upgrade_progress",
+                  harnessId,
+                  chunk: clean,
+                });
+              };
+
+              proc.stdout?.on("data", onChunk);
+              proc.stderr?.on("data", onChunk);
+              proc.on("exit", (code) => {
+                if (settled || drainTimer) return;
+                drainTimer = setTimeout(() => {
+                  try {
+                    proc.stdout?.destroy();
+                    proc.stderr?.destroy();
+                  } catch {
+                    // ignore
+                  }
+                  finish(code);
+                }, 1500);
+                drainTimer.unref?.();
+              });
+              proc.on("close", (code) => finish(code));
+              proc.on("error", (err) => finish(1, err.message));
+            });
+
+            runner.invalidateDetectionCache(harnessId);
+            const afterDet = await adapter.detect();
+            cachedHarnesses = await registry.detectAll();
+            broadcast({ type: "harnesses_updated", harnesses: cachedHarnesses });
+            broadcast({
+              type: "harness_upgrade_progress",
+              harnessId,
+              chunk: "",
+              done: true,
+            });
+
+            const versionChanged = Boolean(
+              beforeDet.version &&
+                afterDet.version &&
+                beforeDet.version !== afterDet.version,
+            );
+            const outputIndicatesUpgrade =
+              /updates from \[.+\] to \[.+\] successfully|updated .* to|upgraded .* to|installed latest/i.test(
+                output,
+              );
+            const ok = !errorMsg && (exitCode === 0 || versionChanged || outputIndicatesUpgrade);
+
+            return {
+              harnessId,
+              ok,
+              command: plan.displayCommand,
+              previousVersion: beforeDet.version,
+              currentVersion: afterDet.version,
+              upgraded: versionChanged || outputIndicatesUpgrade,
+              output: output.slice(-4000),
+              error: ok
+                ? undefined
+                : errorMsg || output.split(/\r?\n/).filter(Boolean).slice(-3).join(" ") || `退出码 ${exitCode}`,
+              checkedAt: new Date().toISOString(),
+            };
+          })().finally(() => {
+            activeHarnessUpgrades.delete(harnessId);
+          });
+          activeHarnessUpgrades.set(harnessId, inflight);
+        }
+
+        const result = await inflight;
+        sendJson(res, 200, {
+          result,
+          harnesses: cachedHarnesses ?? (await registry.detectAll()),
         });
         return;
       }
@@ -549,7 +713,10 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           prompt: body.prompt?.trim() || undefined,
           model: body.model?.trim() || store.getHarnessModel(harnessId),
           transport: body.transport,
-          mcpConfigPath: harnessId === "claude-code" ? mcpConfigPath : undefined,
+          mcpConfigPath:
+            harnessId === "claude-code" || harnessId === "ducc" || harnessId === "codex"
+              ? mcpConfigPath
+              : undefined,
         });
         sendJson(res, 200, { plan });
         return;
@@ -656,8 +823,9 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         const isEn = body.locale === "en";
         const timestamp = new Date().toISOString();
         const taskId = `task_${randomUUID().slice(0, 8)}`;
-        const title =
-          body.title?.trim() || (isEn ? "Untitled Agent Task" : "未命名 Agent 任务");
+        const explicitTitle = body.title?.trim() ?? "";
+        const autoTitle = explicitTitle.length === 0;
+        const title = explicitTitle || (isEn ? "New Chat" : "新对话");
         const repoPath = body.repoPath?.trim() || workspaceRoot;
         const activeHarnessId = body.activeHarnessId ?? "claude-code";
 
@@ -682,6 +850,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         const task: TaskWorkspace = {
           id: taskId,
           title,
+          ...(autoTitle ? { autoTitle: true } : {}),
           repoPath,
           worktreePath,
           branch,
@@ -785,7 +954,9 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
         return;
       }
 
-      const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(run|stop|sync|export))?$/);
+      const taskMatch = pathname.match(
+        /^\/api\/tasks\/([^/]+)(?:\/(run|stop|sync|export|rewind))?$/,
+      );
       if (taskMatch) {
         const taskId = decodeURIComponent(taskMatch[1]);
         const subAction = taskMatch[2];
@@ -865,7 +1036,11 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           }
           if (Array.isArray(body.decisions)) task.decisions = body.decisions;
           if (Array.isArray(body.deadEnds)) task.deadEnds = body.deadEnds;
-          if (body.title?.trim()) task.title = body.title.trim();
+          if (body.title?.trim()) {
+            task.title = body.title.trim();
+            delete task.autoTitle;
+            runner.abortTitleGeneration(taskId);
+          }
           if (typeof body.pinned === "boolean") task.pinned = body.pinned;
           task.updatedAt = new Date().toISOString();
           store.markDirty();
@@ -885,6 +1060,118 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
             await removeTaskWorktree(removed.repoPath, removed.worktreePath, removed.branch);
           }
           sendJson(res, 200, { ok: true, deletedId: taskId });
+          return;
+        }
+
+        if (req.method === "POST" && subAction === "rewind") {
+          const body = await readJsonBody<{ eventId?: string }>(req, maxJsonBodyBytes);
+          const targetEventId = body.eventId?.trim();
+          if (!targetEventId) {
+            sendJson(res, 400, { error: "eventId is required" });
+            return;
+          }
+
+          // 1. Pause any active run & clear pending follow-up queue first so no in-flight chunks leak after rewind
+          if (runner.isRunning(taskId)) {
+            await runner.stopAndWait(taskId, { silent: true });
+          }
+          runner.clearQueue(taskId);
+          activeSummarizations.get(taskId)?.abort();
+          activeSummarizations.delete(taskId);
+
+          const currentEvents = store.getEvents(taskId);
+          const targetIdx = currentEvents.findIndex((e) => e.id === targetEventId);
+          if (targetIdx === -1) {
+            sendJson(res, 404, { error: "Target message event not found" });
+            return;
+          }
+          const targetEvt = currentEvents[targetIdx];
+          if (targetEvt.type !== "user_message") {
+            sendJson(res, 400, { error: "Can only rewind to a user_message event" });
+            return;
+          }
+
+          const rewoundPrompt = targetEvt.content
+            .replace(/\n*\[用户附带了本地图片[\s\S]*\]$/, "")
+            .trim();
+          const rewoundAttachments = targetEvt.attachments ? [...targetEvt.attachments] : [];
+          const keptEvents = currentEvents.slice(0, targetIdx);
+          const now = new Date().toISOString();
+
+          // 2. Detach old native CLI session IDs & external watcher so rolled-back turns NEVER pollute subsequent context
+          sessionWatcher.stopTask(taskId);
+          delete task.importedFrom;
+          delete task.harnessSessions;
+
+          const priorConversationalTurns = keptEvents.filter(
+            (e) =>
+              e.type === "user_message" ||
+              (e.type === "assistant_message" && Boolean(e.content.trim())),
+          );
+
+          if (priorConversationalTurns.length === 0) {
+            delete task.pendingContextSeed;
+          } else {
+            const exported = exportCleanedSessionHistory({
+              task,
+              events: keptEvents,
+              handoffsDir: store.handoffsDir,
+              locale: "zh",
+              packetId: `rewind_${task.id}_${Date.now()}`,
+            });
+            // Build compact inline context of the most recent clean turns (up to 10,000 chars) + full file pointer
+            const recentConversational = keptEvents
+              .filter(
+                (e): e is Extract<UnifiedEvent, { type: "user_message" | "assistant_message" }> =>
+                  e.type === "user_message" ||
+                  (e.type === "assistant_message" && Boolean(e.content.trim())),
+              )
+              .slice(-16)
+              .map((e) =>
+                e.type === "user_message"
+                  ? `[User]: ${e.content.trim()}`
+                  : `[Assistant (${e.harnessId})]: ${e.content.trim()}`,
+              )
+              .join("\n\n");
+            const inlineContext =
+              recentConversational.length > 10_000
+                ? `…（更早轮次详见 ${exported.filePath}）\n\n${recentConversational.slice(-10_000)}`
+                : recentConversational;
+
+            task.pendingContextSeed = {
+              filePath: exported.filePath,
+              inlineContext,
+              rewoundAt: now,
+              keptTurns: exported.turnCount,
+            };
+          }
+
+          store.replaceTaskEvents(taskId, keptEvents);
+          task.status = "idle";
+          task.updatedAt = now;
+          store.markDirty();
+
+          broadcast({ type: "task_updated", task });
+          broadcast({
+            type: "task_events_synced",
+            taskId,
+            events: keptEvents,
+            syncedAt: now,
+            watching: false,
+          });
+          broadcast({
+            type: "task_subagents_updated",
+            taskId,
+            subagents: [],
+          });
+
+          sendJson(res, 200, {
+            ok: true,
+            task,
+            events: keptEvents,
+            rewoundPrompt,
+            rewoundAttachments,
+          });
           return;
         }
 
@@ -2213,7 +2500,12 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
                 cwd,
                 model: msg.model?.trim() || store.getHarnessModel(msg.harnessId),
                 transport: "pty",
-                mcpConfigPath: msg.harnessId === "claude-code" ? mcpConfigPath : undefined,
+                mcpConfigPath:
+                  msg.harnessId === "claude-code" ||
+                  msg.harnessId === "ducc" ||
+                  msg.harnessId === "codex"
+                    ? mcpConfigPath
+                    : undefined,
               });
               command = det.binaryPath;
               args = plan.args;

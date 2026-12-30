@@ -4,6 +4,7 @@ import { AntigravityAdapter } from "./harnesses/agy.js";
 import { ClaudeCodeAdapter } from "./harnesses/claude-code.js";
 import { CodexAdapter } from "./harnesses/codex.js";
 import { DeepSeekHarnessAdapter } from "./harnesses/dsh.js";
+import { DuccAdapter } from "./harnesses/ducc.js";
 import { OpenCodeAdapter } from "./harnesses/opencode.js";
 
 export class HarnessRegistry {
@@ -78,6 +79,7 @@ export function createDefaultHarnessRegistry(): HarnessRegistry {
   return new HarnessRegistry()
     .register(new CodexAdapter())
     .register(new ClaudeCodeAdapter())
+    .register(new DuccAdapter())
     .register(new AntigravityAdapter())
     .register(new DeepSeekHarnessAdapter())
     .register(new OpenCodeAdapter());

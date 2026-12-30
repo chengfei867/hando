@@ -757,6 +757,11 @@ export function resolveTaskSessionOrigins(task: TaskWorkspace): ImportedSessionO
     pushOrigin("claude-code", claudeSid, findClaudeSessionById(claudeSid));
   }
 
+  const duccSid = task.harnessSessions?.ducc;
+  if (duccSid) {
+    pushOrigin("ducc", duccSid, findClaudeSessionById(duccSid));
+  }
+
   return origins;
 }
 
@@ -2745,8 +2750,10 @@ export function discoverTaskSubagents(
       found = discoverAgySubagents(task.id, origin.sourcePath, currentTurnOnly);
     } else if (origin.harnessId === "codex") {
       found = discoverCodexSubagents(task.id, origin.sourcePath, currentTurnOnly);
-    } else if (origin.harnessId === "claude-code") {
-      found = discoverClaudeSubagents(task.id, origin.sourcePath, currentTurnOnly);
+    } else if (origin.harnessId === "claude-code" || origin.harnessId === "ducc") {
+      found = discoverClaudeSubagents(task.id, origin.sourcePath, currentTurnOnly).map((sub) =>
+        origin.harnessId === "ducc" ? { ...sub, harnessId: "ducc" as const } : sub,
+      );
     }
 
     for (const sub of found) {
@@ -2768,7 +2775,7 @@ export function getSubagentTimeline(
   const findMatchingSubagent = (list: SubagentSummary[]): SubagentSummary | undefined =>
     list.find((s) => s.id === subagentId) ??
     list.find((s) => {
-      if (s.harnessId !== "claude-code") return false;
+      if (s.harnessId !== "claude-code" && s.harnessId !== "ducc") return false;
       const mappedAgentId = claudeAgentIdByToolUseKey.get(`${task.id}::${s.id}`);
       if (
         mappedAgentId &&

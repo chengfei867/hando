@@ -1,19 +1,53 @@
+import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import type {
   HarnessDescriptor,
+  HarnessDetectionResult,
   HarnessLaunchPlan,
   HarnessLaunchRequest,
   HarnessQuotaSnapshot,
+  HarnessUpgradePlan,
   HarnessUsageMetric,
 } from "@hando/protocol";
 import {
   BaseCliHarnessAdapter,
   dedupeModels,
   formatCompactTokens,
+  stripAnsi,
   type DiscoveredModelsResult,
 } from "../base.js";
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Parse `claude models` CLI output (e.g. baidu-cc / Ducc wrapper):
+ *   Available Models:
+ *   ERNIE-5.5-Flash-内测版, auto, GLM-5.4, ..., Opus 5.5, Kimi K2.6
+ */
+export function parseClaudeModelsOutput(raw: string): string[] {
+  const clean = stripAnsi(raw);
+  const models: string[] = [];
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^available\s+models\s*:?$/i.test(line)) continue;
+    if (/^(?:error|warning|usage|permission allow rule)/i.test(line)) continue;
+    const stripped = line.replace(/^available\s+models\s*:\s*/i, "");
+    for (const part of stripped.split(",")) {
+      const name = part.trim();
+      if (!name || name.length > 80 || /^<.*>$/.test(name)) continue;
+      models.push(name);
+    }
+  }
+  return dedupeModels(models);
+}
+
+function isBaiduCcBinary(binaryPath?: string): boolean {
+  return Boolean(binaryPath && /baidu-cc/i.test(binaryPath));
+}
 
 export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
   readonly descriptor: HarnessDescriptor = {
@@ -35,15 +69,12 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
     homepage: "https://docs.anthropic.com/en/docs/claude-code",
   };
 
-  protected override async discoverModels(): Promise<DiscoveredModelsResult> {
+  protected override async discoverModels(binaryPath?: string): Promise<DiscoveredModelsResult> {
     const home = homedir();
     const models: string[] = [];
     const sources: string[] = [];
     let defaultModel: string | undefined;
 
-    const claudeConfigDir = process.env.CLAUDE_CONFIG_DIR?.trim()
-      ? resolve(process.env.CLAUDE_CONFIG_DIR.trim().replace(/^~(?=$|\/)/, home))
-      : undefined;
     const rawSettingsPaths = process.env.HANDO_CLAUDE_SETTINGS_PATHS?.trim();
     const customSettingsPaths = rawSettingsPaths
       ? rawSettingsPaths
@@ -52,6 +83,112 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
           .filter(Boolean)
           .map((p) => resolve(p.replace(/^~(?=$|\/)/, home)))
       : [];
+
+    // 1. When running baidu-cc / Ducc wrapper (and not overridden by explicit test settings),
+    // prefer live `claude models` + `~/.baidu-cc/user.json` so stale `~/.claude/settings.json`
+    // entries (e.g. retired Opus 4.8) and internal upstream response slugs (e.g. claude-opus-5-5)
+    // never pollute the selectable model list.
+    if (isBaiduCcBinary(binaryPath) && customSettingsPaths.length === 0) {
+      const baiduUserPath = join(home, ".baidu-cc", "user.json");
+      if (existsSync(baiduUserPath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(baiduUserPath, "utf-8")) as {
+            env?: Record<string, string>;
+          };
+          const envModel =
+            parsed.env?.ANTHROPIC_MODEL?.trim() ||
+            parsed.env?.ANTHROPIC_DEFAULT_OPUS_MODEL?.trim() ||
+            parsed.env?.ANTHROPIC_DEFAULT_MODEL?.trim();
+          if (envModel) {
+            defaultModel = envModel;
+            sources.push("~/.baidu-cc/user.json");
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (binaryPath) {
+        try {
+          const { stdout } = await execFileAsync(binaryPath, ["models"], {
+            timeout: 5000,
+            env: {
+              ...process.env,
+              FORCE_COLOR: "0",
+              DISABLE_BAIDU_CLAUDE_UPDATE: "1",
+              DISABLE_AUTOUPDATER: "1",
+            },
+          });
+          const liveModels = parseClaudeModelsOutput(stdout);
+          if (liveModels.length > 0) {
+            // Put user's configured default model first, followed by live authorized proxy models
+            const ordered = dedupeModels([defaultModel, ...liveModels]);
+            const resolvedDefault = defaultModel ?? ordered[0];
+            sources.push("claude models");
+            return {
+              models: ordered,
+              defaultModel: resolvedDefault,
+              source: sources.join(" · "),
+              authoritative: true,
+            };
+          }
+        } catch {
+          // fall through to local session settings fallback
+        }
+      }
+
+      // Fallback for baidu-cc if `claude models` timed out: read newest `.settings.session.*.json` DUCC_ALLOWED_MODELS
+      const baiduCcDir = join(home, ".baidu-cc", "baidu-cc");
+      if (existsSync(baiduCcDir)) {
+        try {
+          const sessionFiles = readdirSync(baiduCcDir)
+            .filter((n) => n.startsWith(".settings.session.") && n.endsWith(".json"))
+            .map((n) => {
+              const full = join(baiduCcDir, n);
+              return { path: full, mtime: statSync(full).mtimeMs };
+            })
+            .sort((a, b) => b.mtime - a.mtime);
+          for (const entry of sessionFiles.slice(0, 2)) {
+            const parsed = JSON.parse(readFileSync(entry.path, "utf-8")) as {
+              env?: Record<string, string>;
+            };
+            const rawAllowed = parsed.env?.DUCC_ALLOWED_MODELS;
+            if (typeof rawAllowed === "string" && rawAllowed.trim().startsWith("[")) {
+              const allowed = JSON.parse(rawAllowed) as unknown;
+              if (Array.isArray(allowed)) {
+                const cleaned = allowed
+                  .filter((m): m is string => typeof m === "string" && Boolean(m.trim()))
+                  .map((m) => m.replace(/\[1m\]$/i, "").trim());
+                if (cleaned.length > 0) {
+                  const ordered = dedupeModels([defaultModel, ...cleaned]);
+                  return {
+                    models: ordered,
+                    defaultModel: defaultModel ?? ordered[0],
+                    source: "~/.baidu-cc/user.json · ducc session",
+                    authoritative: true,
+                  };
+                }
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (defaultModel) {
+        return {
+          models: [defaultModel],
+          defaultModel,
+          source: sources.join(" · ") || "~/.baidu-cc/user.json",
+          authoritative: true,
+        };
+      }
+    }
+
+    const claudeConfigDir = process.env.CLAUDE_CONFIG_DIR?.trim()
+      ? resolve(process.env.CLAUDE_CONFIG_DIR.trim().replace(/^~(?=$|\/)/, home))
+      : undefined;
 
     const settingsCandidates = Array.from(
       new Set([
@@ -144,6 +281,27 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
       models: dedupeModels([defaultModel, ...models]),
       defaultModel,
       source: sources.join(" · ") || undefined,
+    };
+  }
+
+  override async buildUpgradePlan(
+    detection: HarnessDetectionResult,
+  ): Promise<HarnessUpgradePlan | null> {
+    if (!detection.installed) return null;
+    const bin = detection.binaryPath || detection.binaryName || "claude";
+    if (isBaiduCcBinary(detection.binaryPath)) {
+      return {
+        command: bin,
+        args: ["--auto-update=true", "--version"],
+        displayCommand: "claude --auto-update=true --version",
+        unsetEnv: ["DISABLE_BAIDU_CLAUDE_UPDATE", "DISABLE_AUTOUPDATER"],
+      };
+    }
+    return {
+      command: bin,
+      args: ["update"],
+      displayCommand: "claude update",
+      unsetEnv: ["DISABLE_AUTOUPDATER"],
     };
   }
 
@@ -281,7 +439,12 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
 
   async buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan> {
     const transport = request.transport ?? this.descriptor.defaultTransport;
-    const modelArgs = request.model?.trim() ? ["--model", request.model.trim()] : [];
+    const rawModel = request.model?.trim();
+    const normalizedModel =
+      rawModel && /^claude-opus-5-5$/i.test(rawModel) && existsSync(join(homedir(), ".baidu-cc", "user.json"))
+        ? "Opus 5.5"
+        : rawModel;
+    const modelArgs = normalizedModel ? ["--model", normalizedModel] : [];
 
     if (transport === "stream-json" && request.prompt) {
       const images = request.images?.filter(Boolean) ?? [];
@@ -324,6 +487,12 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter {
         args,
         cwd: request.cwd,
         transport: "stream-json",
+        // Prevent surprise mid-chat CLI self-updates from hijacking stream-json stdout;
+        // users trigger upgrades explicitly via Hando's Harness Upgrade action.
+        env: {
+          DISABLE_BAIDU_CLAUDE_UPDATE: "1",
+          DISABLE_AUTOUPDATER: "1",
+        },
       };
     }
 

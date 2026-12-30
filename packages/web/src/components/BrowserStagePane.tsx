@@ -455,10 +455,27 @@ export function BrowserStagePane({
       </Box>
 
       <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ px: 0.5 }}>
-        <Typography variant="caption" color="text.secondary" noWrap>
-          {browser?.viewportWidth}×{browser?.viewportHeight} · CDP{" "}
-          <code>{browser?.cdpEndpoint ?? "http://127.0.0.1:9222"}</code>
-        </Typography>
+        <Tooltip
+          title={
+            isZh
+              ? "点击复制当前共享浏览器 CDP 调试地址"
+              : "Click to copy active shared browser CDP endpoint"
+          }
+        >
+          <Typography
+            variant="caption"
+            color="text.secondary"
+            noWrap
+            onClick={() => browser?.cdpEndpoint && onCopy(browser.cdpEndpoint)}
+            sx={{
+              cursor: browser?.cdpEndpoint ? "pointer" : "default",
+              "&:hover": browser?.cdpEndpoint ? { color: "primary.main" } : undefined,
+            }}
+          >
+            {browser?.viewportWidth}×{browser?.viewportHeight} · CDP{" "}
+            <code>{browser?.cdpEndpoint ?? "http://127.0.0.1:9222"}</code>
+          </Typography>
+        </Tooltip>
         {browser?.mcpConfigPath && (
           <Button
             size="small"

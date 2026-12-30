@@ -15,6 +15,7 @@ export {
 export const FALLBACK_HARNESS_LABELS: Record<string, string> = {
   codex: "Codex CLI",
   "claude-code": "Claude Code",
+  ducc: "Ducc",
   agy: "Antigravity",
   dsh: "DeepSeek Harness",
   opencode: "OpenCode",

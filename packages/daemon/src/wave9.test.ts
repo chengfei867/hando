@@ -1056,7 +1056,8 @@ test("Wave 9.5: shutdown() guards onRunFinished timers, fork-compare catches run
       task: TaskWorkspace;
       events: UnifiedEvent[];
     };
-    assert.equal(enTaskData.task.title, "Untitled Agent Task");
+    assert.equal(enTaskData.task.title, "New Chat");
+    assert.equal(enTaskData.task.autoTitle, true);
     assert.equal(enTaskData.events.length, 1);
     assert.equal(enTaskData.events[0].type, "system_notice");
     assert.match(

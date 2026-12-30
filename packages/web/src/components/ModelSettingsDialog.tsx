@@ -5,6 +5,7 @@ import {
   Box,
   Button,
   Chip,
+  CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
@@ -16,6 +17,7 @@ import {
 } from "@mui/material";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
+import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import type { HarnessDetectionResult, HarnessId, HarnessModelConfig } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
 
@@ -25,6 +27,8 @@ interface ModelSettingsDialogProps {
   harnessModels: HarnessModelConfig;
   refreshing: boolean;
   onRefreshModels: () => void;
+  upgradingHarnessIds?: Record<string, boolean>;
+  onUpgradeHarness?: (harnessId: HarnessId) => void | Promise<void>;
   onClose: () => void;
   onSave: (next: HarnessModelConfig) => Promise<void>;
   isZh: boolean;
@@ -36,6 +40,8 @@ export function ModelSettingsDialog({
   harnessModels,
   refreshing,
   onRefreshModels,
+  upgradingHarnessIds,
+  onUpgradeHarness,
   onClose,
   onSave,
   isZh,
@@ -154,9 +160,21 @@ export function ModelSettingsDialog({
                       {acc.short}
                     </Avatar>
                     <Box minWidth={0}>
-                      <Typography variant="subtitle2" fontWeight={650}>
-                        {h.descriptor.displayName}
-                      </Typography>
+                      <Stack direction="row" spacing={0.75} alignItems="center">
+                        <Typography variant="subtitle2" fontWeight={650}>
+                          {h.descriptor.displayName}
+                        </Typography>
+                        {h.version && (
+                          <Typography
+                            variant="caption"
+                            color="text.disabled"
+                            noWrap
+                            sx={{ fontSize: 11, fontFamily: '"JetBrains Mono", monospace' }}
+                          >
+                            {h.version}
+                          </Typography>
+                        )}
+                      </Stack>
                       {h.modelSource && (
                         <Typography variant="caption" color="text.secondary" noWrap>
                           {h.modelSource}
@@ -165,26 +183,59 @@ export function ModelSettingsDialog({
                     </Box>
                   </Stack>
 
-                  <Chip
-                    size="small"
-                    label={
-                      selectedVal
-                        ? selectedVal
-                        : h.defaultModel
-                          ? `${isZh ? "默认" : "Default"} · ${h.defaultModel}`
+                  <Stack direction="row" spacing={0.75} alignItems="center" flexShrink={0}>
+                    {onUpgradeHarness && (
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        disabled={Boolean(upgradingHarnessIds?.[h.id])}
+                        startIcon={
+                          upgradingHarnessIds?.[h.id] ? (
+                            <CircularProgress size={11} thickness={5} />
+                          ) : (
+                            <ArrowUpwardRoundedIcon sx={{ fontSize: "13px !important" }} />
+                          )
+                        }
+                        onClick={() => void onUpgradeHarness(h.id)}
+                        sx={{
+                          height: 24,
+                          px: 0.95,
+                          fontSize: 11,
+                          borderRadius: "999px",
+                          borderColor: "divider",
+                        }}
+                      >
+                        {upgradingHarnessIds?.[h.id]
+                          ? isZh
+                            ? "升级中…"
+                            : "Upgrading…"
                           : isZh
-                            ? "跟随默认"
-                            : "Default"
-                    }
-                    color={selectedVal ? "primary" : "default"}
-                    variant={selectedVal ? "filled" : "outlined"}
-                    sx={{
-                      height: 24,
-                      maxWidth: 220,
-                      fontSize: 11.5,
-                      fontFamily: '"JetBrains Mono", monospace',
-                    }}
-                  />
+                            ? "升级 CLI"
+                            : "Upgrade"}
+                      </Button>
+                    )}
+
+                    <Chip
+                      size="small"
+                      label={
+                        selectedVal
+                          ? selectedVal
+                          : h.defaultModel
+                            ? `${isZh ? "默认" : "Default"} · ${h.defaultModel}`
+                            : isZh
+                              ? "跟随默认"
+                              : "Default"
+                      }
+                      color={selectedVal ? "primary" : "default"}
+                      variant={selectedVal ? "filled" : "outlined"}
+                      sx={{
+                        height: 24,
+                        maxWidth: 200,
+                        fontSize: 11.5,
+                        fontFamily: '"JetBrains Mono", monospace',
+                      }}
+                    />
+                  </Stack>
                 </Stack>
 
                 {/* Clickable Real Discovered Model Pills */}

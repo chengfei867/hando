@@ -34,6 +34,7 @@ import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
 import PushPinRoundedIcon from "@mui/icons-material/PushPinRounded";
 import PushPinOutlinedIcon from "@mui/icons-material/PushPinOutlined";
+import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import type {
   ForkCompareGroup,
   HarnessDetectionResult,
@@ -71,6 +72,8 @@ interface AgentWorkspaceTreeProps {
   onOpenModelSettings: () => void;
   onOpenQuotas?: (anchor: HTMLElement) => void;
   onRefreshHarnesses: () => void;
+  upgradingHarnessIds?: Record<string, boolean>;
+  onUpgradeHarness?: (harnessId: HarnessId) => void | Promise<void>;
   isZh: boolean;
 }
 
@@ -125,6 +128,8 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
   onOpenModelSettings,
   onOpenQuotas,
   onRefreshHarnesses,
+  upgradingHarnessIds,
+  onUpgradeHarness,
   isZh,
 }: AgentWorkspaceTreeProps) {
   const [filterText, setFilterText] = useState("");
@@ -587,7 +592,13 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                           </IconButton>
                         </Tooltip>
                       )}
-                      <Tooltip title={isZh ? "在该 Agent 下新建会话" : "New session"}>
+                      <Tooltip
+                        title={
+                          isZh
+                            ? `在 ${h.descriptor.displayName} 下直接新建会话（免弹窗）`
+                            : `New ${h.descriptor.displayName} session`
+                        }
+                      >
                         <IconButton
                           className="agent-hover-btn"
                           size="small"
@@ -611,9 +622,17 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                       <Typography
                         variant="caption"
                         color="text.disabled"
-                        sx={{ pl: 1.5, py: 0.4, fontSize: 11.5 }}
+                        onClick={() => onNewTaskForWorkspace(h.id)}
+                        sx={{
+                          pl: 1.5,
+                          py: 0.45,
+                          fontSize: 11.5,
+                          cursor: "pointer",
+                          borderRadius: "6px",
+                          "&:hover": { color: "primary.main", bgcolor: "action.hover" },
+                        }}
                       >
-                        {isZh ? "暂无会话，点击 + 新建或一键导入" : "No sessions yet"}
+                        {isZh ? "暂无会话，点击直接新建" : "No sessions yet — click to start"}
                       </Typography>
                     ) : (
                       Array.from(wsMap.entries()).map(([repoPath, sessionList]) => {
@@ -707,17 +726,25 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                                         <DeleteOutlineRoundedIcon sx={{ fontSize: 13.5 }} />
                                       </IconButton>
                                     </Tooltip>
-                                    <IconButton
-                                      className="ws-hover-btn"
-                                      size="small"
-                                      sx={{ p: 0.15 }}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        onNewTaskForWorkspace(h.id, repoPath);
-                                      }}
+                                    <Tooltip
+                                      title={
+                                        isZh
+                                          ? `在「${workspaceDisplayName(repoPath)}」目录下直接新建会话`
+                                          : `New session in ${workspaceDisplayName(repoPath)}`
+                                      }
                                     >
-                                      <AddRoundedIcon sx={{ fontSize: 14 }} />
-                                    </IconButton>
+                                      <IconButton
+                                        className="ws-hover-btn"
+                                        size="small"
+                                        sx={{ p: 0.15 }}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          onNewTaskForWorkspace(h.id, repoPath);
+                                        }}
+                                      >
+                                        <AddRoundedIcon sx={{ fontSize: 14 }} />
+                                      </IconButton>
+                                    </Tooltip>
                                   </>
                                 )}
                               </Stack>
@@ -1309,9 +1336,25 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                       }}
                     />
                     <Box sx={{ flex: 1, minWidth: 0 }}>
-                      <Typography variant="body2" fontWeight={600} fontSize={12.5} noWrap>
-                        {h.descriptor.displayName}
-                      </Typography>
+                      <Stack direction="row" spacing={0.5} alignItems="center">
+                        <Typography variant="body2" fontWeight={600} fontSize={12.5} noWrap>
+                          {h.descriptor.displayName}
+                        </Typography>
+                        {h.version && (
+                          <Typography
+                            variant="caption"
+                            color="text.disabled"
+                            noWrap
+                            sx={{
+                              fontSize: 10,
+                              fontFamily: '"JetBrains Mono", monospace',
+                              maxWidth: 74,
+                            }}
+                          >
+                            {h.version.replace(/^.*?(\d+\.\d+[\w.-]*).*$/, "v$1")}
+                          </Typography>
+                        )}
+                      </Stack>
                       {activeModel && (
                         <Typography
                           variant="caption"
@@ -1356,6 +1399,46 @@ export const AgentWorkspaceTree = memo(function AgentWorkspaceTree({
                         </Typography>
                       )}
                     </Box>
+                    {onUpgradeHarness && (
+                      <Tooltip
+                        title={
+                          upgradingHarnessIds?.[h.id]
+                            ? isZh
+                              ? "正在升级 CLI…"
+                              : "Upgrading CLI…"
+                            : isZh
+                              ? `一键升级 ${h.descriptor.displayName}`
+                              : `Upgrade ${h.descriptor.displayName}`
+                        }
+                      >
+                        <span>
+                          <IconButton
+                            size="small"
+                            data-hando-upgrade-harness={h.id}
+                            disabled={Boolean(upgradingHarnessIds?.[h.id])}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onUpgradeHarness(h.id);
+                            }}
+                            sx={{
+                              width: 22,
+                              height: 22,
+                              color: "text.secondary",
+                              "&:hover": {
+                                color: "primary.main",
+                                bgcolor: "action.hover",
+                              },
+                            }}
+                          >
+                            {upgradingHarnessIds?.[h.id] ? (
+                              <CircularProgress size={11} thickness={5} />
+                            ) : (
+                              <ArrowUpwardRoundedIcon sx={{ fontSize: 13.5 }} />
+                            )}
+                          </IconButton>
+                        </span>
+                      </Tooltip>
+                    )}
                     <Avatar
                       sx={{
                         width: 20,

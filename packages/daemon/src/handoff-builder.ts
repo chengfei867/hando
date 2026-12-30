@@ -598,7 +598,7 @@ function parseStreamSummaryChunk(
     return;
   }
 
-  if (harnessId === "claude-code") {
+  if (harnessId === "claude-code" || harnessId === "ducc") {
     if (obj.type === "system" && typeof obj.model === "string") {
       state.model = obj.model;
     } else if (obj.type === "stream_event" && obj.event && typeof obj.event === "object") {
@@ -728,6 +728,7 @@ export async function generateSourceAgentSummary(options: {
 
   if (
     sourceHarnessId !== "claude-code" &&
+    sourceHarnessId !== "ducc" &&
     sourceHarnessId !== "codex" &&
     sourceHarnessId !== "agy"
   ) {
@@ -746,7 +747,10 @@ export async function generateSourceAgentSummary(options: {
   // Only resume native sessions on adapters that support traceless/ephemeral resume
   // (--no-session-persistence on Claude Code, --ephemeral on Codex). For agy, run single-shot
   // read-only against the cleaned history file so the user's real transcript.jsonl is never polluted!
-  const supportsTracelessResume = sourceHarnessId === "claude-code" || sourceHarnessId === "codex";
+  const supportsTracelessResume =
+    sourceHarnessId === "claude-code" ||
+    sourceHarnessId === "ducc" ||
+    sourceHarnessId === "codex";
   const effectiveSessionId = supportsTracelessResume ? nativeSessionId : undefined;
   const usedNativeSession = Boolean(effectiveSessionId);
 

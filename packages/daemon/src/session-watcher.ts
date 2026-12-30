@@ -217,6 +217,7 @@ export class SessionWatcher {
       Boolean(
         task.harnessSessions?.codex ||
           task.harnessSessions?.["claude-code"] ||
+          task.harnessSessions?.ducc ||
           task.harnessSessions?.agy,
       );
 

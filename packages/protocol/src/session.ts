@@ -30,14 +30,23 @@ export interface DiscoveredExternalSession {
   alreadyImported: boolean;
 }
 
+export interface TaskContextSeed {
+  filePath?: string;
+  inlineContext?: string;
+  rewoundAt: string;
+  keptTurns: number;
+}
+
 export interface TaskWorkspace {
   id: string;
   title: string;
+  autoTitle?: boolean;
   repoPath: string;
   worktreePath?: string;
   branch?: string;
   activeHarnessId: HarnessId;
   harnessSessions?: Partial<Record<HarnessId, string>>;
+  pendingContextSeed?: TaskContextSeed;
   decisions: string[];
   deadEnds: string[];
   pinned?: boolean;

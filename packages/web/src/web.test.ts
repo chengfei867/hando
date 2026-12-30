@@ -19,6 +19,7 @@ import {
 import {
   isFindKeyShortcut,
 } from "./utils/keyboardHelpers.js";
+import { sanitizeNormalBufferPtyInput } from "./utils/terminalHelpers.js";
 import {
   buildDiffPatchFilename,
   findInUnifiedDiff,
@@ -3115,4 +3116,17 @@ test("selectCurrentTurnSubagents clears finished subagents from earlier turns wh
     ).map((s) => s.id),
     ["sub_turn1_still_running", "sub_turn2_done"],
   );
+});
+
+test("sanitizeNormalBufferPtyInput blocks leaked SGR mouse-move bursts on normal shell buffer while preserving TUI alternate buffer mouse input", () => {
+  const sgrBurst = "\x1b[<35;88;1M\x1b[<35;86;2M\x1b[<0;42;10m\x1b[I\x1b[O";
+  assert.equal(sanitizeNormalBufferPtyInput(sgrBurst, "normal"), "");
+  assert.equal(
+    sanitizeNormalBufferPtyInput(`git status\x1b[<35;70;12M\r`, "normal"),
+    "git status\r",
+  );
+  // Inside alternate-screen TUIs (vim, claude, ducc, codex, htop), mouse events pass through untouched
+  assert.equal(sanitizeNormalBufferPtyInput(sgrBurst, "alternate"), sgrBurst);
+  // Arrow keys & normal ANSI cursor keys on normal buffer MUST remain untouched
+  assert.equal(sanitizeNormalBufferPtyInput("\x1b[A\x1b[B", "normal"), "\x1b[A\x1b[B");
 });

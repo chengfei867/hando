@@ -92,7 +92,7 @@ export class StateStore {
           const eventsByTask: Record<string, UnifiedEvent[]> = {};
           for (const [tid, list] of Object.entries(rawEventsByTask)) {
             if (!Array.isArray(list)) continue;
-            eventsByTask[tid] = list.map((evt) => {
+            const cleanedList = list.map((evt) => {
               if (
                 evt &&
                 evt.type === "assistant_message" &&
@@ -106,6 +106,20 @@ export class StateStore {
               }
               return evt;
             });
+            while (cleanedList.length > 0) {
+              const tail = cleanedList[cleanedList.length - 1];
+              if (
+                tail &&
+                tail.type === "assistant_message" &&
+                !tail.content.trim() &&
+                !(tail.thinking && tail.thinking.trim())
+              ) {
+                cleanedList.pop();
+              } else {
+                break;
+              }
+            }
+            eventsByTask[tid] = cleanedList;
           }
 
           return {
@@ -238,6 +252,12 @@ export class StateStore {
     list.push(event);
     this.state.eventsByTask[taskId] = list;
     this.scheduleSave();
+  }
+
+  replaceTaskEvents(taskId: string, events: UnifiedEvent[]): UnifiedEvent[] {
+    this.state.eventsByTask[taskId] = [...events];
+    this.scheduleSave();
+    return this.state.eventsByTask[taskId];
   }
 
   patchAssistantEvent(

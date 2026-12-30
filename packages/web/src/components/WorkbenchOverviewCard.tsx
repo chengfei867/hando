@@ -4,6 +4,7 @@ import {
   Box,
   Button,
   Chip,
+  CircularProgress,
   IconButton,
   Paper,
   Stack,
@@ -24,6 +25,7 @@ import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineR
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
 import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
+import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import type {
   ForkCompareGroup,
   HarnessDetectionResult,
@@ -61,6 +63,8 @@ export interface WorkbenchOverviewCardProps {
   onSelectTask?: (taskId: string) => void;
   onTogglePinTask?: (taskId: string) => void;
   onOpenCommandPalette?: () => void;
+  upgradingHarnessIds?: Record<string, boolean>;
+  onUpgradeHarness?: (harnessId: HarnessId) => void | Promise<void>;
 }
 
 function repoBaseName(repoPath: string): string {
@@ -89,6 +93,8 @@ export const WorkbenchOverviewCard = memo(function WorkbenchOverviewCard({
   onSelectTask,
   onTogglePinTask,
   onOpenCommandPalette,
+  upgradingHarnessIds,
+  onUpgradeHarness,
 }: WorkbenchOverviewCardProps) {
   const installedHarnesses = useMemo(
     () => harnesses.filter((h) => h.installed),
@@ -860,36 +866,78 @@ export const WorkbenchOverviewCard = memo(function WorkbenchOverviewCard({
                     </Box>
                   </Stack>
 
-                  {snap?.summary ? (
-                    <Chip
-                      size="small"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenQuotas(e.currentTarget);
-                      }}
-                      label={snap.summary}
-                      sx={{
-                        height: 22,
-                        maxWidth: 165,
-                        fontSize: 10.5,
-                        fontWeight: 600,
-                        fontFamily: '"JetBrains Mono", monospace',
-                        bgcolor: (t) =>
-                          snap.status === "ok"
-                            ? alpha(t.palette[quotaColor].main, 0.11)
-                            : "action.hover",
-                        color: snap.status === "ok" ? `${quotaColor}.main` : "text.secondary",
-                        "& .MuiChip-label": { px: 0.85 },
-                      }}
-                    />
-                  ) : (
-                    <Chip
-                      size="small"
-                      variant="outlined"
-                      label={isZh ? "+ 新建" : "+ New"}
-                      sx={{ height: 21, fontSize: 10.5 }}
-                    />
-                  )}
+                  <Stack direction="row" spacing={0.65} alignItems="center" flexShrink={0}>
+                    {onUpgradeHarness && (
+                      <Tooltip
+                        title={
+                          upgradingHarnessIds?.[h.id]
+                            ? isZh
+                              ? "正在升级 CLI…"
+                              : "Upgrading CLI…"
+                            : isZh
+                              ? `一键升级 ${h.descriptor.displayName}`
+                              : `Upgrade ${h.descriptor.displayName}`
+                        }
+                      >
+                        <span>
+                          <IconButton
+                            size="small"
+                            disabled={Boolean(upgradingHarnessIds?.[h.id])}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onUpgradeHarness(h.id);
+                            }}
+                            sx={{
+                              width: 24,
+                              height: 24,
+                              color: "text.secondary",
+                              "&:hover": {
+                                color: "primary.main",
+                                bgcolor: "action.hover",
+                              },
+                            }}
+                          >
+                            {upgradingHarnessIds?.[h.id] ? (
+                              <CircularProgress size={11} thickness={5} />
+                            ) : (
+                              <ArrowUpwardRoundedIcon sx={{ fontSize: 14 }} />
+                            )}
+                          </IconButton>
+                        </span>
+                      </Tooltip>
+                    )}
+
+                    {snap?.summary ? (
+                      <Chip
+                        size="small"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenQuotas(e.currentTarget);
+                        }}
+                        label={snap.summary}
+                        sx={{
+                          height: 22,
+                          maxWidth: 165,
+                          fontSize: 10.5,
+                          fontWeight: 600,
+                          fontFamily: '"JetBrains Mono", monospace',
+                          bgcolor: (t) =>
+                            snap.status === "ok"
+                              ? alpha(t.palette[quotaColor].main, 0.11)
+                              : "action.hover",
+                          color: snap.status === "ok" ? `${quotaColor}.main` : "text.secondary",
+                          "& .MuiChip-label": { px: 0.85 },
+                        }}
+                      />
+                    ) : (
+                      <Chip
+                        size="small"
+                        variant="outlined"
+                        label={isZh ? "+ 新建" : "+ New"}
+                        sx={{ height: 21, fontSize: 10.5 }}
+                      />
+                    )}
+                  </Stack>
                 </Paper>
               );
             })}

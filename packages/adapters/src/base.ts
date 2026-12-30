@@ -1,4 +1,7 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import type {
   HarnessDescriptor,
@@ -7,6 +10,7 @@ import type {
   HarnessLaunchRequest,
   HarnessQuotaSnapshot,
   HarnessTransport,
+  HarnessUpgradePlan,
 } from "@hando/protocol";
 
 const execFileAsync = promisify(execFile);
@@ -22,12 +26,14 @@ export interface DiscoveredModelsResult {
   models: string[];
   defaultModel?: string;
   source?: string;
+  authoritative?: boolean;
 }
 
 export interface HarnessAdapter {
   readonly descriptor: HarnessDescriptor;
   detect(): Promise<HarnessDetectionResult>;
   buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan>;
+  buildUpgradePlan?(detection: HarnessDetectionResult): Promise<HarnessUpgradePlan | null>;
   fetchQuota?(): Promise<HarnessQuotaSnapshot>;
 }
 
@@ -39,10 +45,44 @@ export function formatCompactTokens(tokens: number): string {
   return String(Math.round(tokens));
 }
 
+export function buildEnrichedPath(basePath = process.env.PATH ?? ""): string {
+  if (process.platform === "win32") return basePath;
+  const home = homedir();
+  const extraDirs = [
+    join(home, ".local", "bin"),
+    join(home, ".baidu-cc", "baidu-cc", "bin"),
+    join(home, ".comate", "baidu-cc", "bin"),
+    join(home, ".baidu-cx", "baidu-cx", "bin"),
+    join(home, ".baidu-cx", "baidu-cx", "codex", "bin"),
+    "/Applications/Codex.app/Contents/Resources/codex-cli/bin",
+    join(home, ".antigravity", "antigravity", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    join(home, ".cargo", "bin"),
+    join(home, ".bun", "bin"),
+    join(home, ".opencode", "bin"),
+  ];
+  const existing = basePath.split(delimiter).filter(Boolean);
+  const seen = new Set(existing);
+  for (const dir of extraDirs) {
+    if (!seen.has(dir) && existsSync(dir)) {
+      seen.add(dir);
+      existing.push(dir);
+    }
+  }
+  return existing.join(delimiter);
+}
+
 export async function resolveBinary(binaryName: string): Promise<string | undefined> {
   const lookupCmd = process.platform === "win32" ? "where" : "which";
   try {
-    const { stdout } = await execFileAsync(lookupCmd, [binaryName], { timeout: 2000 });
+    const { stdout } = await execFileAsync(lookupCmd, [binaryName], {
+      timeout: 2000,
+      env: {
+        ...process.env,
+        PATH: buildEnrichedPath(),
+      },
+    });
     const firstLine = stdout
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -55,7 +95,17 @@ export async function resolveBinary(binaryName: string): Promise<string | undefi
 
 export async function probeBinaryVersion(binaryPath: string): Promise<string | undefined> {
   try {
-    const { stdout, stderr } = await execFileAsync(binaryPath, ["--version"], { timeout: 2500 });
+    const { stdout, stderr } = await execFileAsync(binaryPath, ["--version"], {
+      timeout: 2500,
+      env: {
+        ...process.env,
+        PATH: buildEnrichedPath(),
+        FORCE_COLOR: "0",
+        DISABLE_AUTOUPDATER: "1",
+        DISABLE_BAIDU_CLAUDE_UPDATE: "1",
+        DISABLE_BAIDU_CODEX_UPDATE: "1",
+      },
+    });
     const output = (stdout || stderr)
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -106,6 +156,7 @@ export abstract class BaseCliHarnessAdapter implements HarnessAdapter {
         discoveredModels: discovered.models,
         defaultModel: discovered.defaultModel,
         modelSource: discovered.source,
+        modelListAuthoritative: discovered.authoritative,
         checkedAt,
       };
     }
@@ -126,6 +177,7 @@ export abstract class BaseCliHarnessAdapter implements HarnessAdapter {
       discoveredModels: discovered.models,
       defaultModel: discovered.defaultModel,
       modelSource: discovered.source,
+      modelListAuthoritative: discovered.authoritative,
       checkedAt,
     };
   }
@@ -146,6 +198,10 @@ export abstract class BaseCliHarnessAdapter implements HarnessAdapter {
       metrics: [],
       checkedAt: new Date().toISOString(),
     };
+  }
+
+  async buildUpgradePlan(_detection: HarnessDetectionResult): Promise<HarnessUpgradePlan | null> {
+    return null;
   }
 
   abstract buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan>;

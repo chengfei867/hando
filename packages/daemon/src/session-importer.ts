@@ -1258,7 +1258,7 @@ export function reparseExternalSession(
 
   if (origin.harnessId === "codex") {
     parsed = parseCodexSessionFile(origin.sourcePath, emptyImported, true, isSubagent);
-  } else if (origin.harnessId === "claude-code") {
+  } else if (origin.harnessId === "claude-code" || origin.harnessId === "ducc") {
     parsed = parseClaudeSessionFile(
       origin.sourcePath,
       basename(dirname(origin.sourcePath)),
@@ -1266,6 +1266,10 @@ export function reparseExternalSession(
       true,
       isSubagent,
     );
+    if (parsed && origin.harnessId === "ducc") {
+      parsed.meta.harnessId = "ducc";
+      parsed.events = parsed.events.map((e) => ({ ...e, harnessId: "ducc" }));
+    }
   } else if (origin.harnessId === "agy") {
     parsed = parseAgyTranscriptFile(
       origin.sourcePath,

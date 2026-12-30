@@ -1,4 +1,9 @@
-import type { HarnessId, HarnessModelConfig, HarnessQuotaSnapshot } from "./harness.js";
+import type {
+  HarnessDetectionResult,
+  HarnessId,
+  HarnessModelConfig,
+  HarnessQuotaSnapshot,
+} from "./harness.js";
 import type {
   ForkCompareGroup,
   PromptTemplate,
@@ -75,6 +80,13 @@ export type WsServerMessage =
   | { type: "fork_group_updated"; group: ForkCompareGroup }
   | { type: "prompt_templates_updated"; templates: PromptTemplate[] }
   | { type: "models_updated"; harnessModels: HarnessModelConfig }
+  | { type: "harnesses_updated"; harnesses: HarnessDetectionResult[] }
+  | {
+      type: "harness_upgrade_progress";
+      harnessId: HarnessId;
+      chunk: string;
+      done?: boolean;
+    }
   | { type: "quotas_updated"; quotas: Record<string, HarnessQuotaSnapshot> }
   | { type: "task_event"; taskId: string; event: UnifiedEvent }
   | {

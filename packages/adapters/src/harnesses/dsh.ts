@@ -3,8 +3,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
   HarnessDescriptor,
+  HarnessDetectionResult,
   HarnessLaunchPlan,
   HarnessLaunchRequest,
+  HarnessUpgradePlan,
 } from "@hando/protocol";
 import { BaseCliHarnessAdapter, dedupeModels, type DiscoveredModelsResult } from "../base.js";
 
@@ -63,6 +65,18 @@ export class DeepSeekHarnessAdapter extends BaseCliHarnessAdapter {
     }
 
     return { models: dedupeModels(models), defaultModel, source };
+  }
+
+  override async buildUpgradePlan(
+    detection: HarnessDetectionResult,
+  ): Promise<HarnessUpgradePlan | null> {
+    if (!detection.installed) return null;
+    const bin = detection.binaryPath || detection.binaryName || "dsh";
+    return {
+      command: bin,
+      args: ["update"],
+      displayCommand: "dsh update",
+    };
   }
 
   async buildLaunchPlan(request: HarnessLaunchRequest): Promise<HarnessLaunchPlan> {

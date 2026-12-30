@@ -4,6 +4,7 @@ import {
   Avatar,
   Box,
   Button,
+  Chip,
   Dialog,
   DialogActions,
   DialogContent,
@@ -11,15 +12,21 @@ import {
   Paper,
   Stack,
   Switch,
-  TextField,
   Typography,
 } from "@mui/material";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
+import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
+import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import type { HarnessDetectionResult, HarnessId, HarnessModelConfig } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
 import { DirectoryPickerDialog } from "./DirectoryPickerDialog.js";
+
+function folderBaseName(p: string): string {
+  const parts = p.replace(/\/+$/, "").split("/");
+  return parts[parts.length - 1] || p;
+}
 
 interface NewTaskDialogProps {
   open: boolean;
@@ -30,7 +37,7 @@ interface NewTaskDialogProps {
   recentWorkspaces: string[];
   onClose: () => void;
   onCreate: (input: {
-    title: string;
+    title?: string;
     repoPath: string;
     activeHarnessId: HarnessId;
     useWorktree: boolean;
@@ -52,7 +59,6 @@ export function NewTaskDialog({
   const installedHarnesses = harnesses.filter((h) => h.installed);
   const availableHarnesses = installedHarnesses.length > 0 ? installedHarnesses : harnesses;
 
-  const [title, setTitle] = useState("");
   const [repoPath, setRepoPath] = useState(defaultRepoPath);
   const [harnessId, setHarnessId] = useState<HarnessId>(
     defaultHarnessId ?? availableHarnesses[0]?.id ?? "codex",
@@ -79,17 +85,15 @@ export function NewTaskDialog({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!title.trim()) return;
     setBusy(true);
     setSubmitError(null);
     try {
       await onCreate({
-        title: title.trim(),
+        title: "",
         repoPath: repoPath.trim() || defaultRepoPath,
         activeHarnessId: harnessId,
         useWorktree,
       });
-      setTitle("");
       setUseWorktree(false);
       onClose();
     } catch (err) {
@@ -128,26 +132,7 @@ export function NewTaskDialog({
                 </Alert>
               )}
 
-              {/* 1. Title */}
-              <Box>
-                <Typography variant="caption" fontWeight={600} color="text.secondary" sx={{ mb: 0.75, display: "block" }}>
-                  {isZh ? "会话标题" : "Session Title"}
-                </Typography>
-                <TextField
-                  autoFocus
-                  fullWidth
-                  size="small"
-                  placeholder={
-                    isZh ? "例如：重构支付回调重试逻辑并补齐单测" : "e.g. Refactor webhook retries"
-                  }
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  required
-                  sx={{ "& .MuiOutlinedInput-root": { borderRadius: "10px" } }}
-                />
-              </Box>
-
-              {/* 2. Workspace Directory with Click-to-Pick Modal */}
+              {/* 1. Workspace Directory with Click-to-Pick Modal + Quick Recent Folders */}
               <Box>
                 <Typography variant="caption" fontWeight={600} color="text.secondary" sx={{ mb: 0.75, display: "block" }}>
                   {isZh ? "所属工作区 / 本地项目目录" : "Workspace Directory"}
@@ -197,6 +182,26 @@ export function NewTaskDialog({
                     {isZh ? "选择目录" : "Browse"}
                   </Button>
                 </Paper>
+                {recentWorkspaces.length > 1 && (
+                  <Stack direction="row" spacing={0.65} flexWrap="wrap" useFlexGap sx={{ mt: 0.9 }}>
+                    {recentWorkspaces.slice(0, 6).map((ws) => {
+                      const active = (repoPath || defaultRepoPath) === ws;
+                      return (
+                        <Chip
+                          key={ws}
+                          size="small"
+                          clickable
+                          icon={<FolderOutlinedIcon sx={{ fontSize: "13px !important" }} />}
+                          label={folderBaseName(ws)}
+                          color={active ? "primary" : "default"}
+                          variant={active ? "filled" : "outlined"}
+                          onClick={() => setRepoPath(ws)}
+                          sx={{ height: 23, fontSize: 11.5 }}
+                        />
+                      );
+                    })}
+                  </Stack>
+                )}
               </Box>
 
               {/* 3. Visual Harness Selector Cards */}
@@ -313,6 +318,15 @@ export function NewTaskDialog({
                   onChange={(e) => setUseWorktree(e.target.checked)}
                 />
               </Paper>
+
+              <Stack direction="row" spacing={0.75} alignItems="center" sx={{ px: 0.5 }}>
+                <AutoAwesomeRoundedIcon sx={{ fontSize: 14, color: "primary.main", opacity: 0.85 }} />
+                <Typography variant="caption" color="text.secondary" sx={{ fontSize: 11.5 }}>
+                  {isZh
+                    ? "无需手填标题，发送首条消息后将由 AI 自动生成会话标题（支持左侧双击随时改名）。"
+                    : "No manual title needed — AI will automatically title this session from your first message."}
+                </Typography>
+              </Stack>
             </Stack>
           </DialogContent>
 
@@ -320,7 +334,7 @@ export function NewTaskDialog({
             <Button onClick={onClose} color="inherit" disabled={busy}>
               {isZh ? "取消" : "Cancel"}
             </Button>
-            <Button type="submit" variant="contained" disabled={busy || !title.trim()} sx={{ px: 2.5 }}>
+            <Button type="submit" variant="contained" disabled={busy} sx={{ px: 2.5 }}>
               {busy ? (isZh ? "创建中…" : "Creating…") : isZh ? "创建会话" : "Create Session"}
             </Button>
           </DialogActions>

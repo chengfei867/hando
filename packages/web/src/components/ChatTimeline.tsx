@@ -901,6 +901,7 @@ const TimelineEventRow = memo(function TimelineEventRow({
   onSelectTask,
   onPreviewImage,
   onRetryPrompt,
+  onRewindToEvent,
   isZh,
 }: {
   evt: UnifiedEvent;
@@ -914,6 +915,7 @@ const TimelineEventRow = memo(function TimelineEventRow({
   onSelectTask: (taskId: string) => void;
   onPreviewImage: (att: ChatAttachment) => void;
   onRetryPrompt?: (promptText: string, attachments?: ChatAttachment[]) => void;
+  onRewindToEvent?: (eventId: string) => void;
   isZh: boolean;
 }) {
   const [handoffExpanded, setHandoffExpanded] = useState(searchHitInHandoff);
@@ -1069,13 +1071,64 @@ const TimelineEventRow = memo(function TimelineEventRow({
             </Typography>
           )}
         </Paper>
-        {(userTsText || (Boolean(onCopy) && Boolean(trimmed))) && (
+        {(userTsText || (Boolean(onCopy) && Boolean(trimmed)) || Boolean(onRewindToEvent)) && (
           <Stack
             direction="row"
-            spacing={0.35}
+            spacing={0.4}
             alignItems="center"
-            sx={{ mt: 0.3, pr: 0.5, minHeight: 20 }}
+            sx={{ mt: 0.3, pr: 0.5, minHeight: 22 }}
           >
+            {onRewindToEvent && (
+              <Tooltip
+                enterDelay={220}
+                title={
+                  isTaskRunning
+                    ? isZh
+                      ? "暂停当前执行并撤回此轮及后续对话（不污染上下文）"
+                      : "Stop active run & rewind before this message (clean context)"
+                    : isZh
+                      ? "撤回此轮及后续对话，退回输入框重新编辑（不污染上下文）"
+                      : "Rewind to before this message & edit in composer (clean context)"
+                }
+              >
+                <Button
+                  size="small"
+                  color="inherit"
+                  data-hando-rewind-event={evt.id}
+                  startIcon={<ReplayRoundedIcon sx={{ fontSize: "12.5px !important" }} />}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRewindToEvent(evt.id);
+                  }}
+                  sx={{
+                    height: 20,
+                    px: 0.75,
+                    minWidth: 0,
+                    borderRadius: "6px",
+                    fontSize: 11,
+                    fontWeight: 500,
+                    color: "text.secondary",
+                    opacity: 0,
+                    transition:
+                      "opacity 140ms ease, color 140ms ease, background-color 140ms ease",
+                    ".hando-user-turn:hover &, &:focus-visible": {
+                      opacity: 0.78,
+                    },
+                    "@media (hover: none)": {
+                      opacity: 0.65,
+                    },
+                    "& .MuiButton-startIcon": { mr: 0.35, ml: 0 },
+                    "&:hover": {
+                      opacity: "1 !important",
+                      color: "primary.main",
+                      bgcolor: "action.hover",
+                    },
+                  }}
+                >
+                  {isZh ? "回退" : "Rewind"}
+                </Button>
+              </Tooltip>
+            )}
             {Boolean(onCopy) && Boolean(trimmed) && (
               <TurnCopyIconButton
                 text={displayContent}
@@ -1337,6 +1390,7 @@ interface ChatTimelineProps {
   onCopy: (text: string) => void;
   onSelectTask: (taskId: string) => void;
   onRetryPrompt?: (promptText: string, attachments?: ChatAttachment[]) => void;
+  onRewindToEvent?: (eventId: string) => void;
   isZh: boolean;
 }
 
@@ -1352,6 +1406,7 @@ export const ChatTimeline = memo(function ChatTimeline({
   onCopy,
   onSelectTask,
   onRetryPrompt,
+  onRewindToEvent,
   isZh,
 }: ChatTimelineProps) {
   const [previewAttachment, setPreviewAttachment] = useState<ChatAttachment | null>(null);
@@ -1481,6 +1536,7 @@ export const ChatTimeline = memo(function ChatTimeline({
                   onSelectTask={onSelectTask}
                   onPreviewImage={setPreviewAttachment}
                   onRetryPrompt={onRetryPrompt}
+                  onRewindToEvent={onRewindToEvent}
                   isZh={isZh}
                 />
               )}

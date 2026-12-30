@@ -62,6 +62,7 @@ import type {
   HarnessId,
   HarnessModelConfig,
   HarnessQuotaSnapshot,
+  HarnessUpgradeResult,
   PromptTemplate,
   PromptTemplateCategory,
   QueuedPromptItem,
@@ -414,7 +415,13 @@ export function App() {
   const [overviewOpen, setOverviewOpen] = useState(false);
   const composerDraftSeqRef = useRef(0);
   const [composerDraftSignal, setComposerDraftSignal] = useState<
-    { seq: number; text: string; append?: boolean } | undefined
+    | {
+        seq: number;
+        text: string;
+        append?: boolean;
+        attachments?: ChatAttachment[];
+      }
+    | undefined
   >(undefined);
   const [selectedTaskId, setSelectedTaskId] = useState<string>(() => readSavedTaskId());
   const [workspaceRoot, setWorkspaceRoot] = useState<string>("");
@@ -424,6 +431,9 @@ export function App() {
   const [wsConnected, setWsConnected] = useState(false);
   const [wsReconnecting, setWsReconnecting] = useState(false);
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
+  const [upgradingHarnessIds, setUpgradingHarnessIds] = useState<Record<string, boolean>>({});
+  const upgradingHarnessIdsRef = useRef<Record<string, boolean>>({});
+  upgradingHarnessIdsRef.current = upgradingHarnessIds;
 
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [newTaskPreset, setNewTaskPreset] = useState<{
@@ -1391,6 +1401,11 @@ export function App() {
           return;
         }
 
+        if (msg.type === "harnesses_updated") {
+          setHarnesses(msg.harnesses);
+          return;
+        }
+
         if (msg.type === "quotas_updated") {
           setQuotas(msg.quotas);
           return;
@@ -1950,7 +1965,7 @@ export function App() {
   }, []);
 
   async function handleCreateTask(input: {
-    title: string;
+    title?: string;
     repoPath: string;
     activeHarnessId: HarnessId;
     useWorktree: boolean;
@@ -1958,7 +1973,7 @@ export function App() {
     const res = await fetch("/api/tasks", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...input, locale }),
+      body: JSON.stringify({ ...input, title: input.title?.trim() ?? "", locale }),
     });
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -1972,7 +1987,23 @@ export function App() {
     setOverviewOpen(false);
     setActiveArenaGroupId(null);
     setSelectedTaskId(data.task.id);
-    setToast(isZh ? `已创建任务「${data.task.title}」` : `Created "${data.task.title}"`);
+    setComposerDraftSignal({
+      seq: ++composerDraftSeqRef.current,
+      text: "",
+      attachments: [],
+    });
+    const folderLabel =
+      data.task.repoPath.replace(/\/+$/, "").split("/").pop() || data.task.repoPath;
+    const agentLabel = getHarnessLabel(data.task.activeHarnessId);
+    setToast(
+      input.title?.trim()
+        ? isZh
+          ? `已创建任务「${data.task.title}」`
+          : `Created "${data.task.title}"`
+        : isZh
+          ? `已在「${folderLabel}」下新建 ${agentLabel} 会话`
+          : `New ${agentLabel} session in ${folderLabel}`,
+    );
   }
 
   const handleSelectTask = useCallback((id: string) => {
@@ -2261,12 +2292,52 @@ export function App() {
     [purgeTasksFromClientState],
   );
 
+  const quickCreatingRef = useRef(false);
+
   const handleNewTaskForWorkspace = useCallback(
     (harnessId: HarnessId, repoPath?: string) => {
-      setNewTaskPreset({ harnessId, repoPath: repoPath ?? workspaceRoot });
-      setNewTaskOpen(true);
+      if (quickCreatingRef.current) return;
+      const allTasks = tasksRef.current;
+      const currSelected = allTasks.find((t) => t.id === selectedTaskIdRef.current) ?? null;
+
+      let resolvedRepoPath = repoPath?.trim() || "";
+      if (!resolvedRepoPath) {
+        if (currSelected?.activeHarnessId === harnessId && currSelected.repoPath) {
+          resolvedRepoPath = currSelected.repoPath;
+        } else {
+          const latestForAgent = allTasks
+            .filter((t) => t.activeHarnessId === harnessId && Boolean(t.repoPath))
+            .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
+          resolvedRepoPath =
+            latestForAgent?.repoPath ||
+            currSelected?.repoPath ||
+            allTasks[0]?.repoPath ||
+            workspaceRoot;
+        }
+      }
+
+      quickCreatingRef.current = true;
+      void handleCreateTask({
+        title: "",
+        repoPath: resolvedRepoPath || workspaceRoot,
+        activeHarnessId: harnessId,
+        useWorktree: false,
+      })
+        .catch((err) => {
+          setToast(
+            err instanceof Error && err.message
+              ? err.message
+              : isZhRef.current
+                ? "创建会话失败，请确认本地守护进程在线"
+                : "Failed to create session",
+          );
+        })
+        .finally(() => {
+          quickCreatingRef.current = false;
+        });
     },
-    [workspaceRoot],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [workspaceRoot, locale, isZh],
   );
 
   const handleOpenForkGroup = useCallback((groupId: string) => {
@@ -2520,6 +2591,76 @@ export function App() {
     void refreshHarnessesOnly();
   }, [refreshHarnessesOnly]);
 
+  const handleUpgradeHarness = useCallback(
+    async (harnessId: HarnessId) => {
+      if (upgradingHarnessIdsRef.current[harnessId]) return;
+      const label = getHarnessLabel(harnessId);
+      setUpgradingHarnessIds((prev) => ({ ...prev, [harnessId]: true }));
+      setToast(
+        isZhRef.current
+          ? `正在检查并升级 ${label}…`
+          : `Checking & upgrading ${label}…`,
+      );
+      try {
+        const res = await fetch(`/api/harnesses/${encodeURIComponent(harnessId)}/upgrade`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          result?: HarnessUpgradeResult;
+          harnesses?: HarnessDetectionResult[];
+          error?: string;
+        };
+        if (Array.isArray(data.harnesses)) {
+          setHarnesses(data.harnesses);
+        }
+        if (!res.ok || !data.result) {
+          setToast(
+            data.error ||
+              (isZhRef.current ? `${label} 升级失败` : `Failed to upgrade ${label}`),
+          );
+          return;
+        }
+        const r = data.result;
+        if (!r.ok) {
+          setToast(
+            isZhRef.current
+              ? `${label} 升级异常：${r.error || "请检查网络或权限"}`
+              : `${label} upgrade failed: ${r.error || "check permissions"}`,
+          );
+        } else if (r.upgraded) {
+          setToast(
+            isZhRef.current
+              ? `${label} 已升级至最新（${r.currentVersion || "latest"}）`
+              : `${label} upgraded to ${r.currentVersion || "latest"}`,
+          );
+        } else {
+          setToast(
+            isZhRef.current
+              ? `${label} 当前已是最新版本${r.currentVersion ? `（${r.currentVersion}）` : ""}`
+              : `${label} is already up to date`,
+          );
+        }
+      } catch (err) {
+        setToast(
+          err instanceof Error
+            ? err.message
+            : isZhRef.current
+              ? `${label} 升级请求失败`
+              : `Failed to upgrade ${label}`,
+        );
+      } finally {
+        setUpgradingHarnessIds((prev) => {
+          const next = { ...prev };
+          delete next[harnessId];
+          return next;
+        });
+      }
+    },
+    [getHarnessLabel],
+  );
+
   async function handleSwitchHarness(nextHarnessId: HarnessId) {
     const target = paletteTargetTask;
     if (!target || target.activeHarnessId === nextHarnessId) return;
@@ -2660,6 +2801,55 @@ export function App() {
     },
     [handleComposerSubmit],
   );
+
+  const handleRewindToEvent = useCallback(async (eventId: string) => {
+    const taskId = selectedTaskIdRef.current;
+    if (!taskId) return;
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/rewind`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ eventId }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setToast(
+          err.error ||
+            (isZhRef.current ? "回退对话失败" : "Failed to rewind conversation"),
+        );
+        return;
+      }
+      const data = (await res.json()) as {
+        task: TaskWorkspace;
+        events: UnifiedEvent[];
+        rewoundPrompt: string;
+        rewoundAttachments?: ChatAttachment[];
+      };
+      setTasks((prev) => prev.map((t) => (t.id === data.task.id ? data.task : t)));
+      setEventsByTask((prev) => ({ ...prev, [taskId]: data.events }));
+      setQueuedByTask((prev) => ({ ...prev, [taskId]: [] }));
+      setSubagentsByTask((prev) => {
+        if (!(taskId in prev)) return prev;
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+      setInspectorState((curr) => (curr?.taskId === taskId ? null : curr));
+      setComposerDraftSignal({
+        seq: ++composerDraftSeqRef.current,
+        text: data.rewoundPrompt,
+        append: false,
+        attachments: data.rewoundAttachments ?? [],
+      });
+      setToast(
+        isZhRef.current
+          ? "已撤回该轮及后续对话，原消息已退回输入框（上下文已净化）"
+          : "Rewound conversation; message restored to composer with clean context",
+      );
+    } catch {
+      setToast(isZhRef.current ? "回退对话请求失败" : "Failed to rewind conversation");
+    }
+  }, []);
 
   const handleRemoveNote = useCallback(
     async (taskId: string, kind: "decision" | "deadEnd", index: number) => {
@@ -3637,6 +3827,8 @@ export function App() {
                     onOpenModelSettings={handleOpenModelSettings}
                     onOpenQuotas={handleOpenQuotas}
                     onRefreshHarnesses={handleRefreshHarnesses}
+                    upgradingHarnessIds={upgradingHarnessIds}
+                    onUpgradeHarness={handleUpgradeHarness}
                     isZh={isZh}
                   />
                 </Box>
@@ -3728,9 +3920,18 @@ export function App() {
                   activeTask={selectedTask}
                   isZh={isZh}
                   onNewSession={(preset) => {
+                    if (preset?.harnessId || preset?.repoPath) {
+                      const fallbackHarnessId =
+                        preset.harnessId ??
+                        selectedTask?.activeHarnessId ??
+                        harnesses.find((h) => h.installed)?.id ??
+                        "codex";
+                      handleNewTaskForWorkspace(fallbackHarnessId, preset.repoPath);
+                      return;
+                    }
                     setNewTaskPreset({
-                      harnessId: preset?.harnessId ?? selectedTask?.activeHarnessId,
-                      repoPath: preset?.repoPath ?? selectedTask?.repoPath ?? workspaceRoot,
+                      harnessId: selectedTask?.activeHarnessId,
+                      repoPath: selectedTask?.repoPath ?? workspaceRoot,
                     });
                     setNewTaskOpen(true);
                   }}
@@ -3749,6 +3950,8 @@ export function App() {
                   onSelectTask={handleSelectTask}
                   onTogglePinTask={(id) => void handleTogglePinTask(id)}
                   onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+                  upgradingHarnessIds={upgradingHarnessIds}
+                  onUpgradeHarness={handleUpgradeHarness}
                 />
               </Paper>
             ) : (
@@ -4189,6 +4392,7 @@ export function App() {
                       onCopy={copyText}
                       onSelectTask={handleSelectTask}
                       onRetryPrompt={handleRetryTurnPrompt}
+                      onRewindToEvent={handleRewindToEvent}
                       isZh={isZh}
                     />
                   )}
@@ -4901,6 +5105,8 @@ export function App() {
               harnessModels={harnessModels}
               refreshing={scanningHarnesses}
               onRefreshModels={handleRefreshHarnesses}
+              upgradingHarnessIds={upgradingHarnessIds}
+              onUpgradeHarness={handleUpgradeHarness}
               onClose={() => setModelSettingsOpen(false)}
               onSave={handleSaveModels}
               isZh={isZh}
