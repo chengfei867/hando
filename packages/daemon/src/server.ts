@@ -563,7 +563,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
             t.importedFrom?.sourcePath ||
             (t.harnessSessions && Object.keys(t.harnessSessions).length > 0)
           ) {
-            const subs = discoverTaskSubagents(t);
+            const subs = discoverTaskSubagents(t, { currentTurnOnly: true });
             if (subs.length > 0) {
               subagentsByTask[t.id] = subs;
               sessionWatcher.trackRunningSubagents(t.id, subs);
@@ -767,7 +767,7 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           return;
         }
         if (!subagentId) {
-          const subagents = discoverTaskSubagents(task);
+          const subagents = discoverTaskSubagents(task, { currentTurnOnly: true });
           sessionWatcher.trackRunningSubagents(task.id, subagents);
           sendJson(res, 200, { taskId: task.id, subagents });
           return;

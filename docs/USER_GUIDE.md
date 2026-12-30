@@ -6,7 +6,7 @@ Welcome to **Hando** — the local-first multi-agent orchestration, lossless con
 
 ## 1. Multi-Agent Workbench Overview & Session Management
 
-- **Workbench Overview Dashboard**: Click the top-left **`Hando`** logo (or run `Workbench Overview` from `⌘K`) anytime to inspect all auto-detected local harnesses (`Codex CLI`, `Claude Code`, `Antigravity`, `DeepSeek Harness`, `OpenCode`), live remaining quota buckets & 7-day token telemetry, running sessions & active subagent counts, and one-click workspace session launchers.
+- **Workbench Overview Dashboard**: Click the top-left **`Hando`** logo (or run `Workbench Overview` from `⌘K`) anytime to inspect all auto-detected local harnesses (`Codex CLI`, `Claude Code`, `Antigravity`, `DeepSeek Harness`, `OpenCode`), **1-click Quick-Resume cards for Running, Pinned & Recent Sessions** (with inline pin/unpin toggling and active subagent badges), live remaining quota buckets & 7-day token telemetry, and one-click workspace session launchers.
 - **Three-Level Workspace Tree & Session Pinning**: Sessions are organized under `Agent → Workspace Folder → Session`. Hover any session to **Pin** it to the top of its folder and `⌘K` jump list, double-click to rename inline, or batch-select sessions for cleanup.
 - **One-Click Local CLI Import & Lazy Live Sync**: Click **Import (`一键导入`)** to scan local transcripts from `Codex CLI`, `Claude Code`, and `Antigravity`. While an imported session is open in Hando, a zero-idle-cost incremental watcher streams live CLI updates in real time and releases file handles immediately when you switch away.
 - **1-Click Failed / Interrupted Turn Recovery**: Whenever a turn fails or is manually interrupted, clean inline actions appear directly on the notice banner:
@@ -53,8 +53,8 @@ Hando automatically discovers and tracks parallel subagents spawned by parent se
 ### 4-Tab Right Stage (`Side` / `Wide` / `Fullscreen`)
 1. **Browser (`浏览器`)**: Persistent CDP Chromium screencast with built-in `hando-browser` MCP tools. Click **Take Over (`人工接管`)** to log in or complete complex UI interactions directly in the canvas, then **Hand Back (`交还给 Agent`)** without losing cookies or DOM state.
 2. **Terminal (`终端`)**: Keep-alive `xterm.js` PTY shell for running native agent TUIs or zsh commands without C++ addon compilation.
-3. **Diff (`代码变更`) — 2-Mode Workbench (`未提交变更` ↔ `最近提交`)**:
-   - **Working Tree (`未提交变更`)**: Per-file dual-line-number Git Diff reviewer covering modified, staged, renamed, deleted, and untracked files, with collapsible hunks and 1-click **"Review Changes"**.
+3. **Diff (`代码变更`) — 2-Mode Workbench (`未提交变更` ↔ `最近提交` with In-Diff `⌘F` & `.diff` Export)**:
+   - **Working Tree (`未提交变更`)**: Per-file dual-line-number Git Diff reviewer covering modified, staged, renamed, deleted, and untracked files, with changed-file quick filtering (`>= 4` files), **In-Diff `⌘F` search (automatically uncollapsing matched hunks)**, collapsible hunks, **1-click `.diff` patch file download**, and 1-click **"Review Changes"**.
    - **Recent Commits (`最近提交`)**: Inspect the last 20 Git commits, commit metadata/diffstat overview, and per-file dual-line diffs even after an Agent commits its changes and leaves a clean working tree — plus 1-click **"Ask Agent to Review Commit" (`请 Agent 审查此提交`)**.
    - **Clickable Inline Commit `sha` Pills in Chat**: Click any backticked commit hash in chat (e.g. `` `302e658` ``) to open `代码变更 · 最近提交` focused directly on that commit's diff.
 4. **Files (`代码浏览`), In-File `⌘F` Search, Markdown `Preview ↔ Source` Mode & Clickable Inline `file:line` Pills**: Fast workspace code & documentation viewer with fuzzy file search (`:line` / `file:line` quick jump), instant **`O(N)` In-File Code Search (`⌘F` / `Ctrl+F` inside Files or click the search icon to highlight matches and cycle with `Enter` / `Shift+Enter`)**, and syntax-aligned line numbers:
@@ -78,16 +78,13 @@ Hando automatically discovers and tracks parallel subagents spawned by parent se
 
 ---
 
-## 6. Keyboard Shortcuts Cheat-Sheet (`?`)
-
-Press **`?`** anywhere outside text inputs to open the interactive shortcuts modal in the workbench.
+## 6. Common Keyboard Shortcuts
 
 | Shortcut | Scope | Action |
 | --- | --- | --- |
 | `⌘K` (`Ctrl+K`) | Global | Open Global Command & Session Palette |
 | `⌘⇧F` (`Ctrl+Shift+F`) | Global | Open Command Palette focused for **Global Cross-Session Full-Text Search** |
-| `⌘F` (`Ctrl+F`) | Conversation | Search in active conversation (auto-expands matched traces) |
-| `?` | Global (outside inputs) | Open Keyboard Shortcuts Cheat-Sheet |
+| `⌘F` (`Ctrl+F`) | Conversation / Files / Diff | Search in active conversation, open source file, or diff view |
 | `@file` | Composer | Fuzzy-search and cite workspace files |
 | `/template` | Composer | Trigger slash prompt templates (supports `{{branch}}`, `{{workspace}}`, `{{changed_files}}`) |
 | `Enter` | Composer / Search | Send prompt (auto-queues while running) / Next search match |

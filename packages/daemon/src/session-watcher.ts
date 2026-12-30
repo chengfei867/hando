@@ -267,7 +267,7 @@ export class SessionWatcher {
     }
 
     const now = Date.now();
-    const subagents = discoverTaskSubagents(task);
+    const subagents = discoverTaskSubagents(task, { currentTurnOnly: true });
     const flags = computeSubagentWatchFlags(subagents);
     this.trackRunningSubagents(taskId, subagents);
 
@@ -379,7 +379,7 @@ export class SessionWatcher {
       // Ensure background monitor retains any actively running subagents after unwatch
       const task = this.store.getTask(taskId);
       if (task) {
-        const subagents = discoverTaskSubagents(task);
+        const subagents = discoverTaskSubagents(task, { currentTurnOnly: true });
         this.trackRunningSubagents(taskId, subagents);
       }
       this.teardownEntry(entry);
@@ -489,7 +489,7 @@ export class SessionWatcher {
       return [];
     }
 
-    const subagents = precomputed ?? discoverTaskSubagents(task);
+    const subagents = precomputed ?? discoverTaskSubagents(task, { currentTurnOnly: true });
     const flags = computeSubagentWatchFlags(subagents);
 
     if (flags.hasRunningSubagents) {
@@ -550,7 +550,7 @@ export class SessionWatcher {
   refreshTaskSubagents(taskId: string, precomputedSubagents?: SubagentSummary[]): SubagentSummary[] {
     const task = this.store.getTask(taskId);
     if (!task) return [];
-    const subagents = precomputedSubagents ?? discoverTaskSubagents(task);
+    const subagents = precomputedSubagents ?? discoverTaskSubagents(task, { currentTurnOnly: true });
     const flags = computeSubagentWatchFlags(subagents);
     const nextJson = JSON.stringify(subagents);
     const trackedPaths = collectTaskAndSubagentPaths(task, subagents);
@@ -717,7 +717,7 @@ export class SessionWatcher {
             continue;
           }
 
-          const nextSubagents = discoverTaskSubagents(task);
+          const nextSubagents = discoverTaskSubagents(task, { currentTurnOnly: true });
           const nextFlags = computeSubagentWatchFlags(nextSubagents);
           const nextPaths = collectTaskAndSubagentPaths(task, nextSubagents);
           const pathsUnchanged =

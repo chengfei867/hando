@@ -1126,11 +1126,12 @@ function parseManageSubagentsList(content: string): Array<Record<string, unknown
 function discoverAgySubagents(
   parentTaskId: string,
   parentSourcePath: string,
+  currentTurnOnly = false,
 ): SubagentSummary[] {
   const resolvedParentPath = resolve(parentSourcePath);
   const now = Date.now();
   const freshnessBucket = Math.floor(now / DISCOVERY_FRESHNESS_BUCKET_MS);
-  const cacheKey = `${parentTaskId}::${resolvedParentPath}`;
+  const cacheKey = `${parentTaskId}::${resolvedParentPath}::ct=${currentTurnOnly ? 1 : 0}`;
 
   let raw: string;
   let parentMtimeMs = 0;
@@ -1187,6 +1188,7 @@ function discoverAgySubagents(
 
   const lines = raw.split(/\r?\n/);
   let seqStep = 0;
+  let lastRealUserStep = -1;
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -1202,6 +1204,15 @@ function discoverAgySubagents(
     seqStep = Math.max(seqStep + 1, stepIndex + 1);
     const ts = typeof obj.created_at === "string" ? obj.created_at : undefined;
     const type = obj.type;
+
+    if (
+      type === "USER_INPUT" ||
+      (obj.source === "USER" &&
+        typeof obj.content === "string" &&
+        obj.content.includes("<USER_REQUEST>"))
+    ) {
+      lastRealUserStep = Math.max(lastRealUserStep, stepIndex);
+    }
 
     if (type === "PLANNER_RESPONSE" && Array.isArray(obj.tool_calls)) {
       for (const rawTc of obj.tool_calls) {
@@ -1511,7 +1522,10 @@ function discoverAgySubagents(
     const latestActivityMs =
       child.mtimeMs || manageStepTsMs || dispatchTimeMs || parentMtimeMs || 0;
     const isFresh = latestActivityMs > 0 && now - latestActivityMs < ACTIVE_WINDOW_MS;
-    const isPendingFresh = parentMtimeMs > 0 && now - parentMtimeMs < PENDING_INVOKE_WINDOW_MS;
+    const isPendingFresh =
+      item.lastDispatchStep >= lastRealUserStep &&
+      parentMtimeMs > 0 &&
+      now - parentMtimeMs < PENDING_INVOKE_WINDOW_MS;
     const manageSaysRunning =
       item.manageState?.toLowerCase() === "running" &&
       item.manageStep >= item.lastDispatchStep &&
@@ -1562,7 +1576,16 @@ function discoverAgySubagents(
 
     const updatedAt = child.exists
       ? child.updatedAt
-      : item.manageLastStepTime ?? item.lastDispatchAt ?? parentMtimeIso;
+      : item.manageLastStepTime ?? item.lastDispatchAt ?? item.startedAt ?? parentMtimeIso;
+
+    if (
+      currentTurnOnly &&
+      lastRealUserStep >= 0 &&
+      item.lastDispatchStep < lastRealUserStep &&
+      status !== "running"
+    ) {
+      continue;
+    }
 
     summaries.push({
       id: item.id,
@@ -1900,12 +1923,13 @@ function inspectCodexChildRollout(filePath: string): CodexChildInspection {
 function discoverCodexSubagents(
   parentTaskId: string,
   parentSourcePath: string,
+  currentTurnOnly = false,
 ): SubagentSummary[] {
   const resolvedParentPath = resolve(parentSourcePath);
   const parentDirPath = dirname(resolvedParentPath);
   const now = Date.now();
   const freshnessBucket = Math.floor(now / DISCOVERY_FRESHNESS_BUCKET_MS);
-  const cacheKey = `${parentTaskId}::${resolvedParentPath}`;
+  const cacheKey = `${parentTaskId}::${resolvedParentPath}::ct=${currentTurnOnly ? 1 : 0}`;
 
   let raw: string;
   let parentMtimeMs = 0;
@@ -1978,13 +2002,18 @@ function discoverCodexSubagents(
     agentType?: string;
     prompt?: string;
     timestamp?: string;
+    lineIdx: number;
     outputAgentId?: string;
     outputTaskPath?: string;
   }> = [];
   const spawnByCallId = new Map<string, (typeof spawns)[number]>();
 
   let sawParentSessionMeta = false;
+  let lineIdx = 0;
+  let lastUserTurnLineIdx = -1;
+  let lastUserTurnTsMs = 0;
   for (const line of raw.split(/\r?\n/)) {
+    lineIdx += 1;
     const trimmed = line.trim();
     if (!trimmed) continue;
     let obj: Record<string, unknown>;
@@ -1997,6 +2026,45 @@ function discoverCodexSubagents(
     const payload = (obj.payload && typeof obj.payload === "object"
       ? obj.payload
       : {}) as Record<string, unknown>;
+
+    if (
+      obj.type === "event_msg" &&
+      payload.type === "user_message" &&
+      typeof payload.message === "string" &&
+      payload.message.trim()
+    ) {
+      lastUserTurnLineIdx = lineIdx;
+      if (ts) lastUserTurnTsMs = Date.parse(ts) || lastUserTurnTsMs;
+    } else if (
+      obj.type === "response_item" &&
+      payload.type === "message" &&
+      payload.role === "user"
+    ) {
+      const userContent = Array.isArray(payload.content)
+        ? payload.content
+            .map((b) =>
+              b && typeof b === "object" && typeof (b as { text?: unknown }).text === "string"
+                ? (b as { text: string }).text
+                : "",
+            )
+            .filter(Boolean)
+            .join("\n")
+        : typeof payload.content === "string"
+          ? payload.content
+          : "";
+      const tc = userContent.trim();
+      if (
+        tc &&
+        !tc.startsWith("<environment_context>") &&
+        !tc.startsWith("<permissions instructions>") &&
+        !tc.startsWith("<collaboration_mode>") &&
+        !tc.startsWith("# AGENTS.md instructions") &&
+        !tc.startsWith("<INSTRUCTIONS>")
+      ) {
+        lastUserTurnLineIdx = lineIdx;
+        if (ts) lastUserTurnTsMs = Date.parse(ts) || lastUserTurnTsMs;
+      }
+    }
 
     if (obj.type === "session_meta") {
       if (!sawParentSessionMeta) {
@@ -2036,6 +2104,7 @@ function discoverCodexSubagents(
         agentType,
         prompt,
         timestamp: ts,
+        lineIdx,
       };
       spawns.push(item);
       if (callId) spawnByCallId.set(callId, item);
@@ -2159,6 +2228,14 @@ function discoverCodexSubagents(
 
     if (matchedChild) {
       const inspected = inspectCodexChildRollout(matchedChild.filePath);
+      if (
+        currentTurnOnly &&
+        lastUserTurnLineIdx >= 0 &&
+        sp.lineIdx < lastUserTurnLineIdx &&
+        inspected.status !== "running"
+      ) {
+        continue;
+      }
       summaries.push({
         id: matchedChild.threadId,
         parentTaskId,
@@ -2176,6 +2253,15 @@ function discoverCodexSubagents(
       });
     } else {
       const isFresh = Date.now() - parentMtimeMs < ACTIVE_WINDOW_MS;
+      const status = isFresh ? "running" : "completed";
+      if (
+        currentTurnOnly &&
+        lastUserTurnLineIdx >= 0 &&
+        sp.lineIdx < lastUserTurnLineIdx &&
+        status !== "running"
+      ) {
+        continue;
+      }
       summaries.push({
         id: sp.outputAgentId ?? `codex_sub_${idx + 1}_${sp.shortTaskName || sp.taskName}`,
         parentTaskId,
@@ -2183,7 +2269,7 @@ function discoverCodexSubagents(
         role: sp.shortTaskName || sp.taskName,
         typeName: sp.agentType,
         prompt: sp.prompt,
-        status: isFresh ? "running" : "completed",
+        status,
         currentActivity: isFresh ? "已派发子 Agent 任务…" : "已完成派发",
         stepCount: 1,
         startedAt: sp.timestamp,
@@ -2196,6 +2282,13 @@ function discoverCodexSubagents(
   for (const extra of childRollouts) {
     if (usedChildFiles.has(extra.filePath)) continue;
     const inspected = inspectCodexChildRollout(extra.filePath);
+    if (currentTurnOnly && lastUserTurnLineIdx >= 0 && inspected.status !== "running") {
+      const extraStartMs = extra.startedAt ? Date.parse(extra.startedAt) || 0 : 0;
+      const effectiveExtraMs = Math.max(extraStartMs, extra.mtimeMs || 0);
+      if (lastUserTurnTsMs <= 0 || effectiveExtraMs < lastUserTurnTsMs - 2000) {
+        continue;
+      }
+    }
     summaries.push({
       id: extra.threadId,
       parentTaskId,
@@ -2366,11 +2459,12 @@ function extractClaudeToolResultText(content: unknown): string {
 function discoverClaudeSubagents(
   parentTaskId: string,
   parentSourcePath: string,
+  currentTurnOnly = false,
 ): SubagentSummary[] {
   const resolvedParentPath = resolve(parentSourcePath);
   const now = Date.now();
   const freshnessBucket = Math.floor(now / DISCOVERY_FRESHNESS_BUCKET_MS);
-  const cacheKey = `${parentTaskId}::${resolvedParentPath}`;
+  const cacheKey = `${parentTaskId}::${resolvedParentPath}::ct=${currentTurnOnly ? 1 : 0}`;
 
   let raw: string;
   let parentMtimeMs = 0;
@@ -2414,12 +2508,16 @@ function discoverClaudeSubagents(
     isError: boolean;
     resultText?: string;
     agentId?: string;
+    lineIdx: number;
   }
 
   const calls: ClaudeTaskCall[] = [];
   const callById = new Map<string, ClaudeTaskCall>();
+  let lineIdx = 0;
+  let lastUserPromptLineIdx = -1;
 
   for (const line of raw.split(/\r?\n/)) {
+    lineIdx += 1;
     const trimmed = line.trim();
     if (!trimmed) continue;
     let obj: Record<string, unknown>;
@@ -2463,6 +2561,7 @@ function discoverClaudeSubagents(
               startedAt: ts,
               hasResult: false,
               isError: false,
+              lineIdx,
             };
             calls.push(entry);
             callById.set(toolUseId, entry);
@@ -2475,7 +2574,21 @@ function discoverClaudeSubagents(
         obj.toolUseResult && typeof obj.toolUseResult === "object"
           ? (obj.toolUseResult as Record<string, unknown>)
           : undefined;
-      if (Array.isArray(msg.content)) {
+      if (typeof msg.content === "string") {
+        const txt = msg.content.trim();
+        if (txt && !txt.startsWith("<command-name>") && !txt.startsWith("<local-command-")) {
+          lastUserPromptLineIdx = lineIdx;
+        }
+      } else if (Array.isArray(msg.content)) {
+        const hasRealUserBlock = msg.content.some(
+          (b) =>
+            b &&
+            typeof b === "object" &&
+            (b as { type?: unknown }).type !== "tool_result",
+        );
+        if (hasRealUserBlock) {
+          lastUserPromptLineIdx = lineIdx;
+        }
         for (const block of msg.content) {
           if (!block || typeof block !== "object") continue;
           const b = block as Record<string, unknown>;
@@ -2533,60 +2646,71 @@ function discoverClaudeSubagents(
   subagentFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
   const usedFiles = new Set<string>();
 
-  const summaries = calls.map((call) => {
-    const matchedFile =
-      (call.agentId
-        ? subagentFiles.find(
-            (f) =>
-              !usedFiles.has(f.path) &&
-              (f.name === call.agentId || f.name === `agent-${call.agentId}`),
-          )
-        : undefined) ?? subagentFiles.find((f) => !usedFiles.has(f.path));
+  const summaries = calls
+    .map((call) => {
+      const matchedFile =
+        (call.agentId
+          ? subagentFiles.find(
+              (f) =>
+                !usedFiles.has(f.path) &&
+                (f.name === call.agentId || f.name === `agent-${call.agentId}`),
+            )
+          : undefined) ?? subagentFiles.find((f) => !usedFiles.has(f.path));
 
-    if (matchedFile) {
-      usedFiles.add(matchedFile.path);
-    }
+      if (matchedFile) {
+        usedFiles.add(matchedFile.path);
+      }
 
-    const child = matchedFile ? inspectClaudeSubagentFile(matchedFile.path) : null;
-    const latestMs = child?.mtimeMs ?? parentMtimeMs;
-    const isFresh = now - latestMs < ACTIVE_WINDOW_MS;
+      const child = matchedFile ? inspectClaudeSubagentFile(matchedFile.path) : null;
+      const latestMs = child?.mtimeMs ?? parentMtimeMs;
+      const isFresh = now - latestMs < ACTIVE_WINDOW_MS;
 
-    let status: SubagentStatus;
-    if (call.hasResult) {
-      status = call.isError ? "failed" : "completed";
-    } else if (isFresh) {
-      status = "running";
-    } else {
-      status = "failed";
-    }
+      let status: SubagentStatus;
+      if (call.hasResult) {
+        status = call.isError ? "failed" : "completed";
+      } else if (isFresh) {
+        status = "running";
+      } else {
+        status = "failed";
+      }
 
-    const currentActivity =
-      status === "completed"
-        ? truncatePreview(call.resultText || child?.latestActivity || "已完成子任务", 90)
-        : status === "failed"
-          ? truncatePreview(call.resultText || "子任务执行失败", 90)
-          : child?.latestActivity ?? "正在执行子任务…";
+      if (
+        currentTurnOnly &&
+        lastUserPromptLineIdx >= 0 &&
+        call.lineIdx < lastUserPromptLineIdx &&
+        status !== "running"
+      ) {
+        return null;
+      }
 
-    if (call.agentId) {
-      claudeAgentIdByToolUseKey.set(`${parentTaskId}::${call.toolUseId}`, call.agentId);
-    }
+      const currentActivity =
+        status === "completed"
+          ? truncatePreview(call.resultText || child?.latestActivity || "已完成子任务", 90)
+          : status === "failed"
+            ? truncatePreview(call.resultText || "子任务执行失败", 90)
+            : child?.latestActivity ?? "正在执行子任务…";
 
-    return {
-      id: call.toolUseId,
-      parentTaskId,
-      harnessId: "claude-code" as const,
-      role: call.role,
-      typeName: call.typeName,
-      prompt: call.prompt,
-      status,
-      currentActivity,
-      stepCount: child?.stepCount ?? (call.hasResult ? 2 : 1),
-      model: child?.model ?? call.model,
-      sourcePath: matchedFile?.path,
-      startedAt: call.startedAt,
-      updatedAt: child?.updatedAt ?? call.completedAt ?? call.startedAt ?? parentUpdatedIso,
-    };
-  });
+      if (call.agentId) {
+        claudeAgentIdByToolUseKey.set(`${parentTaskId}::${call.toolUseId}`, call.agentId);
+      }
+
+      return {
+        id: call.toolUseId,
+        parentTaskId,
+        harnessId: "claude-code" as const,
+        role: call.role,
+        typeName: call.typeName,
+        prompt: call.prompt,
+        status,
+        currentActivity,
+        stepCount: child?.stepCount ?? (call.hasResult ? 2 : 1),
+        model: child?.model ?? call.model,
+        sourcePath: matchedFile?.path,
+        startedAt: call.startedAt,
+        updatedAt: child?.updatedAt ?? call.completedAt ?? call.startedAt ?? parentUpdatedIso,
+      };
+    })
+    .filter((s): s is NonNullable<typeof s> => s !== null);
 
   claudeDiscoveryCache.set(cacheKey, {
     parentMtimeMs,
@@ -2604,9 +2728,13 @@ function discoverClaudeSubagents(
 // Public Entry Points
 // ============================================================================
 
-export function discoverTaskSubagents(task: TaskWorkspace): SubagentSummary[] {
+export function discoverTaskSubagents(
+  task: TaskWorkspace,
+  options?: { currentTurnOnly?: boolean },
+): SubagentSummary[] {
   const origins = resolveTaskSessionOrigins(task);
   if (origins.length === 0) return [];
+  const currentTurnOnly = Boolean(options?.currentTurnOnly);
 
   const merged: SubagentSummary[] = [];
   const seenIds = new Set<string>();
@@ -2614,11 +2742,11 @@ export function discoverTaskSubagents(task: TaskWorkspace): SubagentSummary[] {
   for (const origin of origins) {
     let found: SubagentSummary[] = [];
     if (origin.harnessId === "agy") {
-      found = discoverAgySubagents(task.id, origin.sourcePath);
+      found = discoverAgySubagents(task.id, origin.sourcePath, currentTurnOnly);
     } else if (origin.harnessId === "codex") {
-      found = discoverCodexSubagents(task.id, origin.sourcePath);
+      found = discoverCodexSubagents(task.id, origin.sourcePath, currentTurnOnly);
     } else if (origin.harnessId === "claude-code") {
-      found = discoverClaudeSubagents(task.id, origin.sourcePath);
+      found = discoverClaudeSubagents(task.id, origin.sourcePath, currentTurnOnly);
     }
 
     for (const sub of found) {

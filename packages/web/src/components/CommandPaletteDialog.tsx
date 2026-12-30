@@ -37,7 +37,6 @@ import PushPinRoundedIcon from "@mui/icons-material/PushPinRounded";
 import PushPinOutlinedIcon from "@mui/icons-material/PushPinOutlined";
 import CodeRoundedIcon from "@mui/icons-material/CodeRounded";
 import DataObjectRoundedIcon from "@mui/icons-material/DataObjectRounded";
-import KeyboardRoundedIcon from "@mui/icons-material/KeyboardRounded";
 import AutoAwesomeOutlinedIcon from "@mui/icons-material/AutoAwesomeOutlined";
 import DashboardCustomizeOutlinedIcon from "@mui/icons-material/DashboardCustomizeOutlined";
 import type {
@@ -116,7 +115,6 @@ interface CommandPaletteDialogProps {
   onToggleTheme: () => void;
   onToggleLocale: () => void;
   onOpenGuide: () => void;
-  onOpenShortcuts?: () => void;
   onOpenOverview?: () => void;
   focusSignal?: number;
   onJumpToSearchHit?: (hit: CrossTaskSearchHit, query: string) => void;
@@ -193,7 +191,6 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
   onToggleTheme,
   onToggleLocale,
   onOpenGuide,
-  onOpenShortcuts,
   onOpenOverview,
   focusSignal = 0,
   onJumpToSearchHit,
@@ -765,21 +762,6 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       onExecute: onToggleLocale,
     });
 
-    if (onOpenShortcuts) {
-      items.push({
-        id: "view:shortcuts",
-        group: "workbench",
-        title: isZh ? "键盘快捷键一览 (?)" : "Keyboard Shortcuts (?)",
-        subtitle: isZh
-          ? "查看 ⌘K、⌘⇧F、⌘F、@file、/template、[ / ] 等全部快捷键"
-          : "View all keyboard shortcuts (⌘K, ⌘⇧F, ⌘F, @file, /template, [ / ], ?)",
-        searchText: "shortcuts hotkeys keybindings keyboard 键盘 快捷键 一览 热键 ?",
-        icon: <KeyboardRoundedIcon fontSize="small" />,
-        shortcut: "?",
-        onExecute: onOpenShortcuts,
-      });
-    }
-
     items.push({
       id: "view:guide",
       group: "workbench",
@@ -827,7 +809,6 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     onToggleTheme,
     onToggleLocale,
     onOpenGuide,
-    onOpenShortcuts,
     onOpenOverview,
   ]);
 

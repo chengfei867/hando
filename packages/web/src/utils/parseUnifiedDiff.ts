@@ -17,6 +17,16 @@ export interface ParsedDiffHunk {
   lines: ParsedDiffLine[];
 }
 
+export type DiffLine = ParsedDiffLine;
+export type DiffHunk = ParsedDiffHunk;
+
+export interface InDiffMatch {
+  hunkIndex: number;
+  lineIndex: number;
+  colStart: number;
+  colEnd: number;
+}
+
 export interface ParsedUnifiedDiff {
   oldPath?: string;
   newPath?: string;
@@ -205,4 +215,101 @@ export function parseUnifiedDiff(rawDiff: string): ParsedUnifiedDiff {
   }
 
   return result;
+}
+
+/**
+ * Pure O(N) literal case-insensitive substring search across parsed unified diff hunks.
+ * Never constructs `new RegExp(rawQuery)` so special characters (`(`, `[`, `*`, `\`, etc.)
+ * never throw or backtrack. Caps stored matches at `maxMatches` (`300` by default)
+ * while tracking exact `totalMatches` and `truncated: totalMatches > cap`.
+ */
+export function findInUnifiedDiff(
+  hunks: DiffHunk[],
+  rawQuery: string,
+  maxMatches = 300,
+): { matches: InDiffMatch[]; totalMatches: number; truncated: boolean } {
+  if (!rawQuery || rawQuery.length === 0 || !Array.isArray(hunks) || hunks.length === 0) {
+    return { matches: [], totalMatches: 0, truncated: false };
+  }
+
+  const needle = rawQuery.toLowerCase();
+  const needleLen = needle.length;
+  if (needleLen === 0) {
+    return { matches: [], totalMatches: 0, truncated: false };
+  }
+
+  const step = Math.max(1, needleLen);
+  const cap = Math.max(0, Math.floor(maxMatches));
+  const matches: InDiffMatch[] = [];
+  let totalMatches = 0;
+
+  for (let hIdx = 0; hIdx < hunks.length; hIdx++) {
+    const lines = hunks[hIdx]?.lines;
+    if (!lines || lines.length === 0) continue;
+
+    for (let lIdx = 0; lIdx < lines.length; lIdx++) {
+      const content = lines[lIdx]?.content;
+      if (!content || content.length < needleLen) continue;
+
+      const lowerContent = content.toLowerCase();
+      let fromIdx = 0;
+      let idx = lowerContent.indexOf(needle, fromIdx);
+      while (idx !== -1) {
+        totalMatches += 1;
+        if (matches.length < cap) {
+          matches.push({
+            hunkIndex: hIdx,
+            lineIndex: lIdx,
+            colStart: idx,
+            colEnd: idx + needleLen,
+          });
+        }
+        fromIdx = idx + step;
+        idx = lowerContent.indexOf(needle, fromIdx);
+      }
+    }
+  }
+
+  return {
+    matches,
+    totalMatches,
+    truncated: totalMatches > cap,
+  };
+}
+
+/**
+ * Builds a safe downloadable `.diff` patch filename from `filePath` and optional `commitSha`.
+ * Strips directory slashes, replaces unsafe characters `[^A-Za-z0-9._-]` with `-` (fallback `"changes"`),
+ * and prefixes the first 7 hex chars of `commitSha` when provided (e.g. `"7bf0617-App.tsx.diff"`).
+ */
+export function buildDiffPatchFilename(filePath: string, commitSha?: string): string {
+  const cleanedPath = (filePath ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const rawBase = cleanedPath.includes("/")
+    ? cleanedPath.slice(cleanedPath.lastIndexOf("/") + 1)
+    : cleanedPath;
+  const sanitizedBase = rawBase
+    .replace(/[^A-Za-z0-9._-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const safeBase =
+    !sanitizedBase || /^\.+$/.test(sanitizedBase) ? "changes" : sanitizedBase;
+
+  const trimmedSha = (commitSha ?? "").trim();
+  let shortSha = "";
+  if (trimmedSha) {
+    if (/^[0-9a-fA-F]+$/.test(trimmedSha)) {
+      shortSha = trimmedSha.slice(0, 7).toLowerCase();
+    } else {
+      const hexRun = /[0-9a-fA-F]{7,}/.exec(trimmedSha);
+      shortSha = hexRun
+        ? hexRun[0].slice(0, 7).toLowerCase()
+        : trimmedSha
+            .replace(/[^A-Za-z0-9._-]/g, "")
+            .replace(/^-+|-+$/g, "")
+            .slice(0, 7)
+            .toLowerCase();
+    }
+  }
+
+  return shortSha ? `${shortSha}-${safeBase}.diff` : `${safeBase}.diff`;
 }

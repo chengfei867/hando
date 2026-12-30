@@ -1,9 +1,10 @@
-import { memo, useMemo } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   Avatar,
   Box,
   Button,
   Chip,
+  IconButton,
   Paper,
   Stack,
   Tooltip,
@@ -13,9 +14,11 @@ import { alpha } from "@mui/material/styles";
 import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import CloudDownloadOutlinedIcon from "@mui/icons-material/CloudDownloadOutlined";
 import CallSplitRoundedIcon from "@mui/icons-material/CallSplitRounded";
-import KeyboardRoundedIcon from "@mui/icons-material/KeyboardRounded";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import PushPinRoundedIcon from "@mui/icons-material/PushPinRounded";
+import PushPinOutlinedIcon from "@mui/icons-material/PushPinOutlined";
+import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import ScheduleRoundedIcon from "@mui/icons-material/ScheduleRounded";
 import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
 import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
@@ -32,6 +35,10 @@ import type {
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
 import { localizeQuotaSnapshot } from "../i18n.js";
+import {
+  formatOverviewRelativeTime,
+  selectOverviewQuickResumeTasks,
+} from "../utils/overviewHelpers.js";
 import { getQuotaColor } from "./QuotaPopover.js";
 
 export interface WorkbenchOverviewCardProps {
@@ -41,6 +48,7 @@ export interface WorkbenchOverviewCardProps {
   tasks: TaskWorkspace[];
   runningTaskIds: Set<string>;
   subagentsByTask: Record<string, SubagentSummary[]>;
+  latestTimestampByTask?: Record<string, string>;
   forkGroups: ForkCompareGroup[];
   recentWorkspaces: string[];
   activeTask: TaskWorkspace | null;
@@ -48,9 +56,11 @@ export interface WorkbenchOverviewCardProps {
   onNewSession: (preset?: { harnessId?: HarnessId; repoPath?: string }) => void;
   onImportSessions: () => void;
   onOpenForkArena: () => void;
-  onOpenShortcuts: () => void;
   onOpenQuotas: (anchor: HTMLElement) => void;
   onResumeActiveTask?: () => void;
+  onSelectTask?: (taskId: string) => void;
+  onTogglePinTask?: (taskId: string) => void;
+  onOpenCommandPalette?: () => void;
 }
 
 function repoBaseName(repoPath: string): string {
@@ -66,6 +76,7 @@ export const WorkbenchOverviewCard = memo(function WorkbenchOverviewCard({
   tasks,
   runningTaskIds,
   subagentsByTask,
+  latestTimestampByTask,
   forkGroups,
   recentWorkspaces,
   activeTask,
@@ -73,13 +84,41 @@ export const WorkbenchOverviewCard = memo(function WorkbenchOverviewCard({
   onNewSession,
   onImportSessions,
   onOpenForkArena,
-  onOpenShortcuts,
   onOpenQuotas,
   onResumeActiveTask,
+  onSelectTask,
+  onTogglePinTask,
+  onOpenCommandPalette,
 }: WorkbenchOverviewCardProps) {
   const installedHarnesses = useMemo(
     () => harnesses.filter((h) => h.installed),
     [harnesses],
+  );
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const showQuickResume = tasks.length > 0 && Boolean(onSelectTask);
+
+  useEffect(() => {
+    if (!showQuickResume) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [showQuickResume, tasks, latestTimestampByTask]);
+
+  const quickResumeItems = useMemo(
+    () =>
+      showQuickResume
+        ? selectOverviewQuickResumeTasks({
+            tasks,
+            runningTaskIds,
+            subagentsByTask,
+            latestTimestampByTask,
+            limit: 6,
+          })
+        : [],
+    [showQuickResume, tasks, runningTaskIds, subagentsByTask, latestTimestampByTask],
   );
 
   const stats = useMemo(() => {
@@ -111,7 +150,7 @@ export const WorkbenchOverviewCard = memo(function WorkbenchOverviewCard({
   return (
     <Box
       sx={{
-        flex: 1,
+        flex: "1 0 auto",
         display: "flex",
         flexDirection: "column",
         justifyContent: "center",
@@ -122,6 +161,10 @@ export const WorkbenchOverviewCard = memo(function WorkbenchOverviewCard({
         "@keyframes handoOverviewFadeIn": {
           from: { opacity: 0, transform: "translate3d(0, 10px, 0)" },
           to: { opacity: 1, transform: "translate3d(0, 0, 0)" },
+        },
+        "@keyframes handoOverviewLivePulse": {
+          "0%, 100%": { opacity: 1, transform: "scale(1)" },
+          "50%": { opacity: 0.48, transform: "scale(0.86)" },
         },
         animation: "handoOverviewFadeIn 320ms cubic-bezier(0.22, 1, 0.36, 1) both",
       }}
@@ -265,25 +308,6 @@ export const WorkbenchOverviewCard = memo(function WorkbenchOverviewCard({
         >
           {isZh ? "分叉对比竞技场" : "Fork Compare Arena"}
         </Button>
-
-        <Button
-          variant="outlined"
-          startIcon={<KeyboardRoundedIcon sx={{ fontSize: "16px !important" }} />}
-          onClick={onOpenShortcuts}
-          sx={{
-            height: 36,
-            px: 1.6,
-            borderRadius: "999px",
-            fontWeight: 600,
-            fontSize: 12.5,
-            borderColor: "divider",
-            color: "text.secondary",
-            bgcolor: "background.paper",
-            "&:hover": { color: "primary.main", borderColor: "primary.main" },
-          }}
-        >
-          {isZh ? "快捷键一览 ?" : "Shortcuts ?"}
-        </Button>
       </Stack>
 
       {/* 4 Compact Workbench Metric Cards */}
@@ -401,12 +425,341 @@ export const WorkbenchOverviewCard = memo(function WorkbenchOverviewCard({
             {stats.activeSubagents}
           </Typography>
           <Typography variant="caption" color="text.disabled" fontSize={11}>
-            {isZh
-              ? `累计发现 ${stats.totalSubagents} 个子任务`
-              : `${stats.totalSubagents} discovered total`}
+            {isZh ? "仅展示当前轮次子任务" : "Current-turn subagents"}
           </Typography>
         </Paper>
       </Box>
+
+      {/* Running, Pinned & Recent Active Sessions Quick-Resume Card */}
+      {tasks.length > 0 && onSelectTask && (
+        <Paper
+          variant="outlined"
+          data-hando-overview-sessions="true"
+          sx={{
+            p: 1.75,
+            borderRadius: "16px",
+            mb: installedHarnesses.length > 0 || recentWorkspaces.length > 0 ? 2 : 0,
+            bgcolor: (t) =>
+              t.palette.mode === "dark" ? "rgba(255,255,255,0.015)" : "#FFFFFF",
+          }}
+        >
+          <Stack
+            direction="row"
+            alignItems="center"
+            justifyContent="space-between"
+            spacing={1}
+            sx={{ mb: 1.25 }}
+          >
+            <Typography variant="caption" fontWeight={700} color="text.secondary" fontSize={12}>
+              {isZh ? "运行中、置顶与最近活跃会话" : "Running, Pinned & Recent Sessions"}
+            </Typography>
+
+            {onOpenCommandPalette && (
+              <Button
+                size="small"
+                data-hando-overview-search-all="true"
+                startIcon={<SearchRoundedIcon sx={{ fontSize: "14px !important" }} />}
+                onClick={onOpenCommandPalette}
+                sx={{
+                  height: 24,
+                  px: 1.1,
+                  fontSize: 11.5,
+                  borderRadius: "999px",
+                  flexShrink: 0,
+                }}
+              >
+                {isZh
+                  ? `检索全部 ${tasks.length} 个会话 (⌘K)`
+                  : `Search all ${tasks.length} sessions (⌘K)`}
+              </Button>
+            )}
+          </Stack>
+
+          <Box
+            sx={{
+              display: "grid",
+              gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" },
+              gap: 1,
+            }}
+          >
+            {quickResumeItems.map((item) => {
+              const acc = HARNESS_ACCENTS[item.task.activeHarnessId] ?? HARNESS_ACCENTS.custom;
+              const isCurrentActive = activeTask?.id === item.task.id;
+              const isPinned = Boolean(item.task.pinned);
+              const branchName = item.task.branch?.trim() || "";
+              const relTime = formatOverviewRelativeTime(item.sortTimestamp, nowMs, isZh);
+              const displayTitle =
+                item.task.title?.trim() || (isZh ? "未命名会话" : "Untitled Session");
+              const runningLabel = isZh
+                ? item.activeSubagentCount > 0
+                  ? `${item.activeSubagentCount} 子 Agent 运行中`
+                  : "运行中"
+                : item.activeSubagentCount > 0
+                  ? `${item.activeSubagentCount} subagents`
+                  : "Running";
+
+              return (
+                <Paper
+                  key={item.task.id}
+                  variant="outlined"
+                  role="button"
+                  tabIndex={0}
+                  data-hando-overview-task={item.task.id}
+                  onClick={() => onSelectTask(item.task.id)}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectTask(item.task.id);
+                    }
+                  }}
+                  sx={{
+                    px: 1.35,
+                    py: 1.05,
+                    borderRadius: "12px",
+                    cursor: "pointer",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 1,
+                    minWidth: 0,
+                    borderColor: (t) =>
+                      item.isRunning
+                        ? alpha(t.palette.success.main, 0.42)
+                        : isCurrentActive
+                          ? alpha(t.palette.primary.main, 0.42)
+                          : t.palette.divider,
+                    bgcolor: (t) =>
+                      item.isRunning
+                        ? alpha(t.palette.success.main, t.palette.mode === "dark" ? 0.05 : 0.03)
+                        : isCurrentActive
+                          ? alpha(t.palette.primary.main, t.palette.mode === "dark" ? 0.06 : 0.035)
+                          : "transparent",
+                    transition: "border-color 150ms ease, background-color 150ms ease",
+                    "&:hover": {
+                      borderColor: "primary.main",
+                      bgcolor: "action.hover",
+                    },
+                    "&:focus-visible": {
+                      outline: "2px solid",
+                      outlineColor: "primary.main",
+                      outlineOffset: "1px",
+                    },
+                    "& .hando-overview-pin-unpinned": {
+                      opacity: 0,
+                      transition: "opacity 150ms ease",
+                    },
+                    "&:hover .hando-overview-pin-unpinned, &:focus-within .hando-overview-pin-unpinned":
+                      {
+                        opacity: 0.72,
+                      },
+                    "@media (hover: none)": {
+                      "& .hando-overview-pin-unpinned": {
+                        opacity: 0.55,
+                      },
+                    },
+                  }}
+                >
+                  <Stack
+                    direction="row"
+                    spacing={1}
+                    alignItems="center"
+                    sx={{ minWidth: 0, flex: 1 }}
+                  >
+                    <Avatar
+                      sx={{
+                        width: 26,
+                        height: 26,
+                        bgcolor: acc.bg,
+                        color: acc.fg,
+                        fontSize: 10.5,
+                        fontWeight: 700,
+                        flexShrink: 0,
+                      }}
+                    >
+                      {acc.short}
+                    </Avatar>
+
+                    <Box sx={{ minWidth: 0, flex: 1 }}>
+                      <Stack
+                        direction="row"
+                        spacing={0.75}
+                        alignItems="center"
+                        sx={{ minWidth: 0, mb: 0.2 }}
+                      >
+                        <Typography
+                          variant="body2"
+                          fontWeight={600}
+                          fontSize={13}
+                          noWrap
+                          sx={{ minWidth: 0, flex: 1 }}
+                        >
+                          {displayTitle}
+                        </Typography>
+
+                        {item.isRunning && (
+                          <Box
+                            sx={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 0.55,
+                              px: 0.8,
+                              height: 19,
+                              borderRadius: "999px",
+                              flexShrink: 0,
+                              bgcolor: (t) => alpha(t.palette.success.main, 0.13),
+                              color: "success.main",
+                            }}
+                          >
+                            <Box
+                              sx={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: "50%",
+                                bgcolor: "success.main",
+                                boxShadow: (t) =>
+                                  `0 0 0 2px ${alpha(t.palette.success.main, 0.22)}`,
+                                animation: "handoOverviewLivePulse 1.6s ease-in-out infinite",
+                                flexShrink: 0,
+                              }}
+                            />
+                            <Typography
+                              component="span"
+                              sx={{
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                lineHeight: 1,
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {runningLabel}
+                            </Typography>
+                          </Box>
+                        )}
+                      </Stack>
+
+                      <Stack
+                        direction="row"
+                        spacing={0.75}
+                        alignItems="center"
+                        sx={{ minWidth: 0, color: "text.secondary" }}
+                      >
+                        <Stack
+                          direction="row"
+                          spacing={0.35}
+                          alignItems="center"
+                          sx={{ minWidth: 0, maxWidth: branchName ? "46%" : "68%" }}
+                        >
+                          <FolderOutlinedIcon
+                            sx={{ fontSize: 12, color: "text.disabled", flexShrink: 0 }}
+                          />
+                          <Typography variant="caption" fontSize={11} color="text.secondary" noWrap>
+                            {repoBaseName(item.task.repoPath)}
+                          </Typography>
+                        </Stack>
+
+                        {branchName && (
+                          <Stack
+                            direction="row"
+                            spacing={0.3}
+                            alignItems="center"
+                            sx={{ minWidth: 0, maxWidth: "40%" }}
+                          >
+                            <AccountTreeOutlinedIcon
+                              sx={{ fontSize: 11.5, color: "text.disabled", flexShrink: 0 }}
+                            />
+                            <Typography
+                              variant="caption"
+                              noWrap
+                              sx={{
+                                fontSize: 10.5,
+                                color: "text.secondary",
+                                fontFamily: '"JetBrains Mono", monospace',
+                              }}
+                            >
+                              {branchName}
+                            </Typography>
+                          </Stack>
+                        )}
+
+                        {relTime && (
+                          <Stack
+                            direction="row"
+                            spacing={0.3}
+                            alignItems="center"
+                            sx={{ flexShrink: 0, ml: "auto !important" }}
+                          >
+                            <ScheduleRoundedIcon sx={{ fontSize: 11, color: "text.disabled" }} />
+                            <Typography
+                              variant="caption"
+                              sx={{
+                                fontSize: 10.5,
+                                color: "text.disabled",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {relTime}
+                            </Typography>
+                          </Stack>
+                        )}
+                      </Stack>
+                    </Box>
+                  </Stack>
+
+                  <Tooltip
+                    title={
+                      isPinned
+                        ? isZh
+                          ? "取消置顶"
+                          : "Unpin session"
+                        : isZh
+                          ? "置顶会话"
+                          : "Pin session"
+                    }
+                  >
+                    <IconButton
+                      size="small"
+                      data-hando-overview-pin={item.task.id}
+                      className={isPinned ? undefined : "hando-overview-pin-unpinned"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTogglePinTask?.(item.task.id);
+                      }}
+                      sx={{
+                        p: 0.45,
+                        flexShrink: 0,
+                        color: isPinned ? "primary.main" : "text.secondary",
+                        "&:hover": {
+                          opacity: "1 !important",
+                          color: "primary.main",
+                          bgcolor: (t) => alpha(t.palette.primary.main, 0.1),
+                        },
+                      }}
+                    >
+                      {isPinned ? (
+                        <PushPinRoundedIcon
+                          sx={{
+                            fontSize: 15,
+                            color: "primary.main",
+                            transform: "rotate(32deg)",
+                          }}
+                        />
+                      ) : (
+                        <PushPinOutlinedIcon
+                          sx={{
+                            fontSize: 15,
+                            transform: "rotate(32deg)",
+                          }}
+                        />
+                      )}
+                    </IconButton>
+                  </Tooltip>
+                </Paper>
+              );
+            })}
+          </Box>
+        </Paper>
+      )}
 
       {/* Detected Agent Harnesses + Live Quota Summary Pills */}
       {installedHarnesses.length > 0 && (

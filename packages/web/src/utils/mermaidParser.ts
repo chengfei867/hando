@@ -200,14 +200,38 @@ function isIdentifierWordChar(ch: string | undefined): boolean {
   return Boolean(ch && /[A-Za-z0-9_\u4e00-\u9fff]/.test(ch));
 }
 
+interface UnclosedQuotesMemo {
+  double?: boolean;
+  single?: boolean;
+}
+
+function isBackslashEscapedAt(text: string, idx: number): boolean {
+  let backslashes = 0;
+  for (let p = idx - 1; p >= 0 && text[p] === "\\"; p--) {
+    backslashes += 1;
+  }
+  return (backslashes & 1) === 1;
+}
+
 /**
- * Amortized O(N) quote-open check:
- * 1. Never treats an English contraction/possessive apostrophe (`User's`, `Don't`) as opening a quote.
- * 2. Requires a matching unescaped closing quote within `[idx + 1 .. limit)` so stray `"` / `'` never swallow delimiters.
+ * Strict O(N) quote-open check across an entire scan loop:
+ * 1. Rejects backslash-escaped quotes (`\"`, `\'`) at `idx`.
+ * 2. Never treats an English contraction/possessive apostrophe (`User's`, `Don't`) as opening a quote.
+ * 3. Remembers per-pass `unclosedQuotes` so repeated escaped/unclosed quotes never degrade to O(N^2).
  */
-function canOpenQuoteAt(text: string, idx: number, limit = text.length): boolean {
+function canOpenQuoteAt(
+  text: string,
+  idx: number,
+  limit = text.length,
+  unclosed?: UnclosedQuotesMemo,
+): boolean {
   const q = text[idx];
   if (q !== '"' && q !== "'") return false;
+  if (q === '"' && unclosed?.double) return false;
+  if (q === "'" && unclosed?.single) return false;
+  if (idx > 0 && text[idx - 1] === "\\" && isBackslashEscapedAt(text, idx)) {
+    return false;
+  }
   if (q === "'" && idx > 0 && isIdentifierWordChar(text[idx - 1])) {
     return false;
   }
@@ -219,6 +243,10 @@ function canOpenQuoteAt(text: string, idx: number, limit = text.length): boolean
     }
     if (ch === q) return true;
   }
+  if (unclosed) {
+    if (q === '"') unclosed.double = true;
+    else unclosed.single = true;
+  }
   return false;
 }
 
@@ -227,6 +255,7 @@ function canOpenQuoteAt(text: string, idx: number, limit = text.length): boolean
  */
 function stripLineComment(line: string): string {
   let quote: '"' | "'" | null = null;
+  const unclosed: UnclosedQuotesMemo = {};
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (quote) {
@@ -239,7 +268,7 @@ function stripLineComment(line: string): string {
       }
       continue;
     }
-    if ((ch === '"' || ch === "'") && canOpenQuoteAt(line, i)) {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(line, i, line.length, unclosed)) {
       quote = ch;
       continue;
     }
@@ -256,6 +285,7 @@ function stripLineComment(line: string): string {
 function splitTopLevelStatements(line: string): string[] {
   const out: string[] = [];
   let quote: '"' | "'" | null = null;
+  const unclosed: UnclosedQuotesMemo = {};
   let bracketDepth = 0;
   let inPipe = false;
   let start = 0;
@@ -270,7 +300,7 @@ function splitTopLevelStatements(line: string): string[] {
       if (ch === quote) quote = null;
       continue;
     }
-    if ((ch === '"' || ch === "'") && canOpenQuoteAt(line, i)) {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(line, i, line.length, unclosed)) {
       quote = ch;
       continue;
     }
@@ -318,6 +348,7 @@ function readTrailingPipeLabel(
   if (text[idx] !== "|") return null;
 
   let quote: '"' | "'" | null = null;
+  const unclosed: UnclosedQuotesMemo = {};
   for (let j = idx + 1; j < text.length; j++) {
     const ch = text[j];
     if (quote) {
@@ -328,7 +359,7 @@ function readTrailingPipeLabel(
       if (ch === quote) quote = null;
       continue;
     }
-    if ((ch === '"' || ch === "'") && canOpenQuoteAt(text, j)) {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(text, j, text.length, unclosed)) {
       quote = ch;
       continue;
     }
@@ -369,6 +400,7 @@ function scanInlineLabeledEdge(
 
   const scanLimit = Math.min(slice.length, labelStart + MAX_INLINE_EDGE_LABEL_SCAN);
   let quote: '"' | "'" | null = null;
+  const unclosed: UnclosedQuotesMemo = {};
 
   for (let j = labelStart; j < scanLimit; j++) {
     const ch = slice[j];
@@ -380,7 +412,7 @@ function scanInlineLabeledEdge(
       if (ch === quote) quote = null;
       continue;
     }
-    if ((ch === '"' || ch === "'") && canOpenQuoteAt(slice, j, scanLimit)) {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(slice, j, scanLimit, unclosed)) {
       quote = ch;
       continue;
     }
@@ -648,6 +680,7 @@ function scanFlowchartChain(stmt: string): {
   const nodeSegments: string[] = [];
   const operators: Omit<RawEdgeOperator, "consumed">[] = [];
   let quote: '"' | "'" | null = null;
+  const unclosed: UnclosedQuotesMemo = {};
   let bracketDepth = 0;
   let segStart = 0;
 
@@ -661,7 +694,7 @@ function scanFlowchartChain(stmt: string): {
       if (ch === quote) quote = null;
       continue;
     }
-    if ((ch === '"' || ch === "'") && canOpenQuoteAt(stmt, i)) {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(stmt, i, stmt.length, unclosed)) {
       quote = ch;
       continue;
     }
@@ -705,6 +738,7 @@ function scanFlowchartChain(stmt: string): {
 function splitTopLevelAmpersand(segment: string): string[] {
   const parts: string[] = [];
   let quote: '"' | "'" | null = null;
+  const unclosed: UnclosedQuotesMemo = {};
   let bracketDepth = 0;
   let start = 0;
 
@@ -718,7 +752,7 @@ function splitTopLevelAmpersand(segment: string): string[] {
       if (ch === quote) quote = null;
       continue;
     }
-    if ((ch === '"' || ch === "'") && canOpenQuoteAt(segment, i)) {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(segment, i, segment.length, unclosed)) {
       quote = ch;
       continue;
     }
@@ -1154,6 +1188,7 @@ function parseSequenceMessageStatement(
   knownParticipants?: ReadonlyMap<string, MermaidSequenceParticipant>,
 ): { from: string; arrow: string; to: string; msgText: string } | null {
   let quote: '"' | "'" | null = null;
+  const unclosed: UnclosedQuotesMemo = {};
   let colonIdx = -1;
   for (let i = 0; i < stmt.length; i++) {
     const ch = stmt[i];
@@ -1165,7 +1200,7 @@ function parseSequenceMessageStatement(
       if (ch === quote) quote = null;
       continue;
     }
-    if ((ch === '"' || ch === "'") && canOpenQuoteAt(stmt, i)) {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(stmt, i, stmt.length, unclosed)) {
       quote = ch;
       continue;
     }

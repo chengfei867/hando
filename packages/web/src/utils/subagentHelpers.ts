@@ -1,4 +1,52 @@
-import type { SubagentStatus, SubagentSummary, TaskWorkspace } from "@hando/protocol";
+import type {
+  SubagentStatus,
+  SubagentSummary,
+  TaskWorkspace,
+  UnifiedEvent,
+} from "@hando/protocol";
+
+/**
+ * Filters a task's subagent list down to ONLY subagents belonging to the CURRENT conversation turn
+ * (i.e. spawned/active at or after the latest `user_message` event, plus any actively `running` subagents),
+ * so completed subagents from previous turns never accumulate forever in the UI.
+ */
+export function selectCurrentTurnSubagents(
+  subagents: readonly SubagentSummary[] | undefined,
+  events: readonly UnifiedEvent[] | undefined,
+): SubagentSummary[] {
+  if (!subagents || subagents.length === 0) {
+    return [];
+  }
+
+  if (!events || events.length === 0) {
+    return subagents as SubagentSummary[];
+  }
+
+  let lastUserTimestamp: string | undefined;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i]?.type === "user_message") {
+      lastUserTimestamp = events[i].timestamp;
+      break;
+    }
+  }
+
+  if (!lastUserTimestamp) {
+    return subagents as SubagentSummary[];
+  }
+
+  const turnStartMs = Date.parse(lastUserTimestamp);
+  if (!Number.isFinite(turnStartMs)) {
+    return subagents as SubagentSummary[];
+  }
+
+  return subagents.filter((sub) => {
+    if (sub.status === "running") return true;
+    const startMs = sub.startedAt ? Date.parse(sub.startedAt) || 0 : 0;
+    const updateMs = sub.updatedAt ? Date.parse(sub.updatedAt) || 0 : 0;
+    const effectiveMs = Math.max(startMs, updateMs);
+    return effectiveMs >= turnStartMs - 1500;
+  });
+}
 
 export type SubagentStatusFilter = "all" | "running" | "completed" | "abnormal";
 

@@ -48,3 +48,31 @@ export function isEditableElement(target: EventTarget | null): boolean {
   }
   return false;
 }
+
+export interface FindKeyEventLike {
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  target: EventTarget | null;
+}
+
+/**
+ * Platform-aware `⌘F` (macOS) / `Ctrl+F` (Windows/Linux) check that never hijacks
+ * macOS Cocoa `Ctrl+F` (caret forward 1 char inside editable text fields) or `Cmd+Ctrl+F` (macOS fullscreen).
+ */
+export function isFindKeyShortcut(
+  e: FindKeyEventLike,
+  nav?: { platform?: string; userAgent?: string },
+): boolean {
+  if (e.shiftKey || e.altKey || e.key.toLowerCase() !== "f") {
+    return false;
+  }
+  const isMac = isMacPlatform(nav);
+  const inEditable = isEditableElement(e.target);
+  return (
+    (e.metaKey && !e.ctrlKey) ||
+    (e.ctrlKey && !e.metaKey && !(isMac && inEditable))
+  );
+}

@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import {
   Alert,
   Box,
@@ -18,7 +26,10 @@ import AccountTreeRoundedIcon from "@mui/icons-material/AccountTreeRounded";
 import RateReviewOutlinedIcon from "@mui/icons-material/RateReviewOutlined";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
+import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import KeyboardArrowUpRoundedIcon from "@mui/icons-material/KeyboardArrowUpRounded";
+import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
@@ -31,7 +42,14 @@ import ArrowForwardRoundedIcon from "@mui/icons-material/ArrowForwardRounded";
 import PersonOutlineRoundedIcon from "@mui/icons-material/PersonOutlineRounded";
 import ScheduleRoundedIcon from "@mui/icons-material/ScheduleRounded";
 import type { GitChangedFile, GitFileDiffResponse, GitFileStatusCode } from "@hando/protocol";
-import { parseUnifiedDiff, type ParsedDiffHunk } from "../utils/parseUnifiedDiff.js";
+import {
+  buildDiffPatchFilename,
+  findInUnifiedDiff,
+  parseUnifiedDiff,
+  type InDiffMatch,
+  type ParsedDiffHunk,
+} from "../utils/parseUnifiedDiff.js";
+import { isFindKeyShortcut } from "../utils/keyboardHelpers.js";
 import {
   buildCommitReviewPrompt,
   formatConciseCommitTimestamp,
@@ -137,24 +155,321 @@ export function splitFilePath(filePath: string): { dir: string; base: string } {
   return { dir: cleaned.slice(0, idx + 1), base: cleaned.slice(idx + 1) };
 }
 
+const EMPTY_HUNKS: ParsedDiffHunk[] = [];
+const EMPTY_DIFF_FIND_RESULT: {
+  matches: InDiffMatch[];
+  totalMatches: number;
+  truncated: boolean;
+} = {
+  matches: [],
+  totalMatches: 0,
+  truncated: false,
+};
+
+function renderDiffContentWithSearchMarks(
+  content: string,
+  rawQuery: string | undefined,
+  activeMatchColStart: number | undefined,
+  fallbackSpace: boolean,
+): ReactNode {
+  if (!content) {
+    return fallbackSpace ? " " : "";
+  }
+  if (!rawQuery || rawQuery.length === 0 || content.length < rawQuery.length) {
+    return content;
+  }
+
+  const needle = rawQuery.toLowerCase();
+  const needleLen = needle.length;
+  const step = Math.max(1, needleLen);
+  const lower = content.toLowerCase();
+  let idx = lower.indexOf(needle, 0);
+  if (idx === -1) {
+    return content;
+  }
+
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  while (idx !== -1) {
+    if (idx > cursor) {
+      nodes.push(content.slice(cursor, idx));
+    }
+    const end = idx + needleLen;
+    const isActive = activeMatchColStart === idx;
+    nodes.push(
+      <Box
+        key={`m-${idx}`}
+        component="mark"
+        data-hando-diff-match="true"
+        data-hando-diff-match-active={isActive ? "true" : undefined}
+        sx={(t) => {
+          const dark = t.palette.mode === "dark";
+          return isActive
+            ? {
+                bgcolor: "#F59E0B",
+                color: "#111827",
+                fontWeight: 700,
+                borderRadius: "3px",
+                p: 0,
+                boxShadow: dark
+                  ? "0 0 0 1.5px rgba(253, 224, 71, 0.92)"
+                  : "0 0 0 1.5px rgba(180, 83, 9, 0.55)",
+              }
+            : {
+                bgcolor: dark
+                  ? "rgba(250, 204, 21, 0.34)"
+                  : "rgba(250, 204, 21, 0.48)",
+                color: dark ? "#FEF08A" : "#1E293B",
+                borderRadius: "2px",
+                p: 0,
+              };
+        }}
+      >
+        {content.slice(idx, end)}
+      </Box>,
+    );
+    cursor = end;
+    idx = lower.indexOf(needle, idx + step);
+  }
+
+  if (cursor < content.length) {
+    nodes.push(content.slice(cursor));
+  }
+
+  return nodes;
+}
+
+function InDiffFindBar({
+  inputRef,
+  query,
+  matchCount,
+  activeIndex,
+  truncated,
+  onQueryChange,
+  onStep,
+  onClose,
+  isZh,
+}: {
+  inputRef: RefObject<HTMLInputElement | null>;
+  query: string;
+  matchCount: number;
+  activeIndex: number;
+  truncated: boolean;
+  onQueryChange: (nextQuery: string) => void;
+  onStep: (delta: -1 | 1) => void;
+  onClose: () => void;
+  isZh: boolean;
+}) {
+  return (
+    <Stack
+      data-hando-diff-find-bar="true"
+      direction="row"
+      alignItems="center"
+      spacing={0.6}
+      sx={{
+        px: 1.35,
+        py: 0.65,
+        borderBottom: "1px solid",
+        borderColor: "divider",
+        bgcolor: (t) =>
+          t.palette.mode === "dark" ? "rgba(255,255,255,0.02)" : "rgba(248,250,253,0.92)",
+        flexShrink: 0,
+      }}
+    >
+      <Box
+        sx={{
+          flex: 1,
+          minWidth: 0,
+          maxWidth: 320,
+          display: "flex",
+          alignItems: "center",
+          gap: 0.6,
+          px: 0.85,
+          height: 26,
+          borderRadius: "7px",
+          border: "1px solid",
+          borderColor:
+            query && matchCount === 0 ? "error.main" : "primary.main",
+          bgcolor: (t) =>
+            t.palette.mode === "dark"
+              ? "rgba(18, 20, 26, 0.88)"
+              : "rgba(255, 255, 255, 0.96)",
+        }}
+      >
+        <SearchRoundedIcon
+          sx={{ fontSize: 13.5, color: "text.secondary", flexShrink: 0 }}
+        />
+        <InputBase
+          data-hando-diff-find-input="true"
+          inputRef={inputRef}
+          autoFocus
+          fullWidth
+          value={query}
+          onChange={(e) => onQueryChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (
+              e.nativeEvent.isComposing ||
+              e.keyCode === 229 ||
+              e.nativeEvent.keyCode === 229
+            ) {
+              return;
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+              return;
+            }
+            if (e.key === "Enter") {
+              e.preventDefault();
+              e.stopPropagation();
+              onStep(e.shiftKey ? -1 : 1);
+            }
+          }}
+          placeholder={
+            isZh ? "在当前 Diff 中查找…" : "Find in current diff…"
+          }
+          inputProps={{
+            "aria-label": isZh ? "在当前 Diff 中查找" : "Find in current diff",
+          }}
+          sx={{
+            fontSize: 11.5,
+            fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+            "& input": { p: 0 },
+          }}
+        />
+        {query && (
+          <IconButton
+            size="small"
+            aria-label={isZh ? "清空查找内容" : "Clear find query"}
+            onClick={() => {
+              onQueryChange("");
+              inputRef.current?.focus();
+            }}
+            sx={{ p: 0.2 }}
+          >
+            <CloseRoundedIcon sx={{ fontSize: 12.5 }} />
+          </IconButton>
+        )}
+      </Box>
+
+      <Typography
+        variant="caption"
+        data-hando-diff-find-count="true"
+        sx={{
+          minWidth: 52,
+          px: 0.5,
+          textAlign: "center",
+          fontFamily: '"JetBrains Mono", monospace',
+          fontSize: 11,
+          fontWeight: 600,
+          whiteSpace: "nowrap",
+          color: !query
+            ? "text.disabled"
+            : matchCount === 0
+              ? "error.main"
+              : "text.secondary",
+        }}
+      >
+        {!query
+          ? ""
+          : matchCount === 0
+            ? isZh
+              ? "无匹配"
+              : "0 / 0"
+            : `${activeIndex + 1} / ${truncated ? `${matchCount}+` : matchCount}`}
+      </Typography>
+
+      <Tooltip
+        title={isZh ? "上一个匹配 (Shift+Enter)" : "Previous match (Shift+Enter)"}
+      >
+        <span>
+          <IconButton
+            size="small"
+            data-hando-diff-find-prev="true"
+            aria-label={isZh ? "上一个匹配" : "Previous match"}
+            disabled={matchCount === 0}
+            onClick={() => onStep(-1)}
+            sx={{
+              width: 24,
+              height: 24,
+              borderRadius: "6px",
+              border: "1px solid",
+              borderColor: "divider",
+            }}
+          >
+            <KeyboardArrowUpRoundedIcon sx={{ fontSize: 15 }} />
+          </IconButton>
+        </span>
+      </Tooltip>
+
+      <Tooltip title={isZh ? "下一个匹配 (Enter)" : "Next match (Enter)"}>
+        <span>
+          <IconButton
+            size="small"
+            data-hando-diff-find-next="true"
+            aria-label={isZh ? "下一个匹配" : "Next match"}
+            disabled={matchCount === 0}
+            onClick={() => onStep(1)}
+            sx={{
+              width: 24,
+              height: 24,
+              borderRadius: "6px",
+              border: "1px solid",
+              borderColor: "divider",
+            }}
+          >
+            <KeyboardArrowDownRoundedIcon sx={{ fontSize: 15 }} />
+          </IconButton>
+        </span>
+      </Tooltip>
+
+      <Tooltip title={isZh ? "关闭查找栏 (Esc)" : "Close find bar (Esc)"}>
+        <IconButton
+          size="small"
+          data-hando-diff-find-close="true"
+          aria-label={isZh ? "关闭查找栏" : "Close find bar"}
+          onClick={onClose}
+          sx={{
+            width: 24,
+            height: 24,
+            borderRadius: "6px",
+          }}
+        >
+          <CloseRoundedIcon sx={{ fontSize: 14.5 }} />
+        </IconButton>
+      </Tooltip>
+    </Stack>
+  );
+}
+
 function DualLineHunkView({
   hunks,
   collapsedMap,
   onToggleHunk,
   isZh,
+  searchQuery,
+  matchedLinesByHunk,
+  searchTruncated,
+  activeMatch,
 }: {
   hunks: ParsedDiffHunk[];
   collapsedMap: Record<number, boolean>;
   onToggleHunk: (idx: number) => void;
   isZh: boolean;
+  searchQuery?: string;
+  matchedLinesByHunk?: Map<number, Set<number>>;
+  searchTruncated?: boolean;
+  activeMatch?: InDiffMatch | null;
 }) {
   return (
-    <Box sx={{ width: "100%", overflowX: "auto" }}>
+    <Box data-hando-diff-horiz-scroll="true" sx={{ width: "100%", overflowX: "auto" }}>
       <Box sx={{ minWidth: "100%", width: "max-content" }}>
         {hunks.map((hunk, hIdx) => {
           const collapsed = Boolean(collapsedMap[hIdx]);
           const hunkAdds = hunk.lines.filter((l) => l.type === "add").length;
           const hunkDels = hunk.lines.filter((l) => l.type === "del").length;
+          const hunkMatchedLines = matchedLinesByHunk?.get(hIdx);
           return (
             <Box
               key={`${hIdx}-${hunk.oldStart}-${hunk.newStart}`}
@@ -244,15 +559,26 @@ function DualLineHunkView({
                     const isDel = line.type === "del";
                     const isMeta = line.type === "meta";
                     const prefixChar = isAdd ? "+" : isDel ? "-" : isMeta ? "" : " ";
+                    const shouldHighlightRow = Boolean(
+                      searchQuery && (searchTruncated || hunkMatchedLines?.has(lIdx)),
+                    );
+                    const isActiveMatchRow =
+                      activeMatch?.hunkIndex === hIdx && activeMatch?.lineIndex === lIdx;
+                    const rowActiveColStart = isActiveMatchRow
+                      ? activeMatch?.colStart
+                      : undefined;
 
                     return (
                       <Box
                         key={lIdx}
+                        data-diff-row={`${hIdx}-${lIdx}`}
+                        data-diff-match-row={isActiveMatchRow ? "true" : undefined}
                         sx={{
                           display: "grid",
                           gridTemplateColumns: "44px 44px minmax(0, 1fr)",
                           alignItems: "stretch",
                           lineHeight: 1.58,
+                          boxShadow: isActiveMatchRow ? "inset 3px 0 0 #F59E0B" : "none",
                           bgcolor: (t) => {
                             const dark = t.palette.mode === "dark";
                             if (isAdd) return dark ? "rgba(46, 160, 67, 0.15)" : "#E6FFEC";
@@ -289,6 +615,7 @@ function DualLineHunkView({
                             textAlign: "right",
                             userSelect: "none",
                             fontSize: 10.5,
+                            boxShadow: isActiveMatchRow ? "inset 3px 0 0 #F59E0B" : "none",
                             color: (t) =>
                               isDel
                                 ? t.palette.mode === "dark"
@@ -356,7 +683,14 @@ function DualLineHunkView({
                           }}
                         >
                           {isMeta ? (
-                            line.content
+                            shouldHighlightRow
+                              ? renderDiffContentWithSearchMarks(
+                                  line.content,
+                                  searchQuery,
+                                  rowActiveColStart,
+                                  false,
+                                )
+                              : line.content
                           ) : (
                             <>
                               <Box
@@ -375,7 +709,14 @@ function DualLineHunkView({
                               >
                                 {prefixChar}
                               </Box>
-                              {line.content || " "}
+                              {shouldHighlightRow
+                                ? renderDiffContentWithSearchMarks(
+                                    line.content,
+                                    searchQuery,
+                                    rowActiveColStart,
+                                    true,
+                                  )
+                                : line.content || " "}
                             </>
                           )}
                         </Box>
@@ -457,6 +798,16 @@ export function DiffStagePane({
   const [copiedCommitFileDiff, setCopiedCommitFileDiff] = useState(false);
   const [commitRefreshNonce, setCommitRefreshNonce] = useState(0);
 
+  // In-Diff ⌘F search state
+  const [diffFindOpen, setDiffFindOpen] = useState(false);
+  const [diffFindQuery, setDiffFindQuery] = useState("");
+  const [diffFindActiveIdx, setDiffFindActiveIdx] = useState(0);
+  const [pendingDiffScroll, setPendingDiffScroll] = useState<{
+    seq: number;
+    hunkIndex: number;
+    lineIndex: number;
+  } | null>(null);
+
   const diffCacheRef = useRef<Map<string, GitFileDiffResponse>>(new Map());
   const commitDetailCacheRef = useRef<Map<string, GitCommitDetailResponse>>(new Map());
   const commitFileDiffCacheRef = useRef<Map<string, GitCommitFileDiffResponse>>(new Map());
@@ -465,6 +816,11 @@ export function DiffStagePane({
   const copyCommitDiffTimerRef = useRef<number | null>(null);
   const lastHandledCommitSeqRef = useRef<number>(0);
   const commitListScrollRef = useRef<HTMLDivElement | null>(null);
+  const workingDiffScrollRef = useRef<HTMLDivElement | null>(null);
+  const commitDiffScrollRef = useRef<HTMLDivElement | null>(null);
+  const diffFindInputRef = useRef<HTMLInputElement | null>(null);
+  const diffFindActiveIdxRef = useRef<number>(0);
+  const diffScrollSeqRef = useRef<number>(0);
 
   const effectiveWorkspacePath = workspacePath || worktreePath || git?.repoPath || "";
   const commitReviewHandler = onRequestCommitReview ?? onRequestAgentReview;
@@ -1132,11 +1488,302 @@ export function DiffStagePane({
     }, 1600);
   }, [activeCommitFileDiff?.diff, writeToClipboard]);
 
+  const handleDownloadDiffPatch = useCallback(
+    (rawDiff: string, filePath: string, commitSha?: string) => {
+      if (!rawDiff || !rawDiff.trim()) return;
+      const content = rawDiff.endsWith("\n") ? rawDiff : `${rawDiff}\n`;
+      const filename = buildDiffPatchFilename(filePath, commitSha);
+      const blob = new Blob([content], { type: "text/x-diff;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = filename;
+        anchor.style.display = "none";
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+      } finally {
+        window.setTimeout(() => {
+          URL.revokeObjectURL(url);
+        }, 1200);
+      }
+    },
+    [],
+  );
+
+  const isWorkingSingleDiffWithHunks = Boolean(
+    mode === "working" &&
+      selectedFile &&
+      !loadingFileDiff &&
+      !fileDiffError &&
+      !activeFileDiff?.isBinary &&
+      parsedSingleDiff &&
+      parsedSingleDiff.hunks.length > 0,
+  );
+
+  const isCommitSingleDiffWithHunks = Boolean(
+    mode === "commits" &&
+      activeCommitDetail &&
+      selectedCommitFile &&
+      !loadingCommitFileDiff &&
+      !commitFileDiffError &&
+      !activeCommitFileDiff?.isBinary &&
+      parsedCommitSingleDiff &&
+      parsedCommitSingleDiff.hunks.length > 0,
+  );
+
+  const hasVisibleActiveFileHunks =
+    isWorkingSingleDiffWithHunks || isCommitSingleDiffWithHunks;
+
+  const activeVisibleHunks = isWorkingSingleDiffWithHunks
+    ? parsedSingleDiff!.hunks
+    : isCommitSingleDiffWithHunks
+      ? parsedCommitSingleDiff!.hunks
+      : EMPTY_HUNKS;
+
+  // Reset active match cursor when switching mode, workspace, commit, or selected file
+  useEffect(() => {
+    diffFindActiveIdxRef.current = 0;
+    setDiffFindActiveIdx(0);
+  }, [
+    mode,
+    effectiveWorkspacePath,
+    selectedFile,
+    selectedCommitSha,
+    selectedCommitFile,
+  ]);
+
+  const diffFindResult = useMemo(
+    () =>
+      diffFindOpen && diffFindQuery && activeVisibleHunks.length > 0
+        ? findInUnifiedDiff(activeVisibleHunks, diffFindQuery)
+        : EMPTY_DIFF_FIND_RESULT,
+    [diffFindOpen, diffFindQuery, activeVisibleHunks],
+  );
+
+  const matchedLinesByHunk = useMemo(() => {
+    const map = new Map<number, Set<number>>();
+    for (const m of diffFindResult.matches) {
+      let set = map.get(m.hunkIndex);
+      if (!set) {
+        set = new Set<number>();
+        map.set(m.hunkIndex, set);
+      }
+      set.add(m.lineIndex);
+    }
+    return map;
+  }, [diffFindResult.matches]);
+
+  const safeDiffFindActiveIdx =
+    diffFindResult.matches.length === 0
+      ? 0
+      : Math.min(diffFindActiveIdx, diffFindResult.matches.length - 1);
+
+  const activeDiffMatch: InDiffMatch | null =
+    diffFindOpen && diffFindQuery && diffFindResult.matches.length > 0
+      ? (diffFindResult.matches[safeDiffFindActiveIdx] ?? null)
+      : null;
+
+  const uncollapseHunkInCurrentMode = useCallback(
+    (hunkIdx: number) => {
+      if (mode === "working") {
+        setCollapsedHunks((prev) =>
+          prev[hunkIdx] ? { ...prev, [hunkIdx]: false } : prev,
+        );
+      } else {
+        setCommitCollapsedHunks((prev) =>
+          prev[hunkIdx] ? { ...prev, [hunkIdx]: false } : prev,
+        );
+      }
+    },
+    [mode],
+  );
+
+  const queueScrollToDiffMatch = useCallback(
+    (match: InDiffMatch) => {
+      uncollapseHunkInCurrentMode(match.hunkIndex);
+      diffScrollSeqRef.current += 1;
+      setPendingDiffScroll({
+        seq: diffScrollSeqRef.current,
+        hunkIndex: match.hunkIndex,
+        lineIndex: match.lineIndex,
+      });
+    },
+    [uncollapseHunkInCurrentMode],
+  );
+
+  const openDiffFindBar = useCallback(() => {
+    setDiffFindOpen(true);
+    if (diffFindQuery && activeVisibleHunks.length > 0) {
+      const res = findInUnifiedDiff(activeVisibleHunks, diffFindQuery);
+      if (res.matches.length > 0) {
+        const idx =
+          diffFindActiveIdxRef.current >= 0 &&
+          diffFindActiveIdxRef.current < res.matches.length
+            ? diffFindActiveIdxRef.current
+            : 0;
+        diffFindActiveIdxRef.current = idx;
+        setDiffFindActiveIdx(idx);
+        queueScrollToDiffMatch(res.matches[idx]);
+      }
+    }
+    diffFindInputRef.current?.focus();
+    diffFindInputRef.current?.select();
+    window.requestAnimationFrame(() => {
+      diffFindInputRef.current?.focus();
+      diffFindInputRef.current?.select();
+    });
+  }, [diffFindQuery, activeVisibleHunks, queueScrollToDiffMatch]);
+
+  const diffPaneRootRef = useRef<HTMLDivElement | null>(null);
+
+  const closeDiffFindBar = useCallback(() => {
+    setDiffFindOpen(false);
+    window.requestAnimationFrame(() => {
+      diffPaneRootRef.current?.focus({ preventScroll: true });
+    });
+  }, []);
+
+  const handleToggleDiffFindBar = useCallback(() => {
+    if (diffFindOpen) {
+      closeDiffFindBar();
+    } else {
+      openDiffFindBar();
+    }
+  }, [diffFindOpen, closeDiffFindBar, openDiffFindBar]);
+
+  const handleDiffFindQueryChange = useCallback(
+    (nextQuery: string) => {
+      setDiffFindQuery(nextQuery);
+      diffFindActiveIdxRef.current = 0;
+      setDiffFindActiveIdx(0);
+    },
+    [],
+  );
+
+  const stepDiffFindMatch = useCallback(
+    (delta: -1 | 1) => {
+      const matches = diffFindResult.matches;
+      if (matches.length === 0) return;
+      const curr =
+        diffFindActiveIdxRef.current >= 0 &&
+        diffFindActiveIdxRef.current < matches.length
+          ? diffFindActiveIdxRef.current
+          : 0;
+      const nextIdx = (curr + delta + matches.length) % matches.length;
+      diffFindActiveIdxRef.current = nextIdx;
+      setDiffFindActiveIdx(nextIdx);
+      const target = matches[nextIdx];
+      if (target) {
+        queueScrollToDiffMatch(target);
+      }
+    },
+    [diffFindResult.matches, queueScrollToDiffMatch],
+  );
+
+  // Auto-uncollapse matched hunk & queue smooth scroll whenever active match target changes
+  useEffect(() => {
+    if (!diffFindOpen || !activeDiffMatch) return;
+    queueScrollToDiffMatch(activeDiffMatch);
+  }, [
+    diffFindOpen,
+    activeDiffMatch?.hunkIndex,
+    activeDiffMatch?.lineIndex,
+    activeDiffMatch?.colStart,
+    activeVisibleHunks,
+    queueScrollToDiffMatch,
+  ]);
+
+  // Execute smooth scroll once target hunk is uncollapsed and diff row is mounted
+  useEffect(() => {
+    if (!pendingDiffScroll || !hasVisibleActiveFileHunks) return;
+    const activeCollapsedMap =
+      mode === "working" ? collapsedHunks : commitCollapsedHunks;
+    if (activeCollapsedMap[pendingDiffScroll.hunkIndex]) {
+      return;
+    }
+
+    const targetSeq = pendingDiffScroll.seq;
+    const rowSelector = `[data-diff-row="${pendingDiffScroll.hunkIndex}-${pendingDiffScroll.lineIndex}"]`;
+
+    const raf = window.requestAnimationFrame(() => {
+      const container =
+        mode === "working"
+          ? workingDiffScrollRef.current
+          : commitDiffScrollRef.current;
+      if (!container) return;
+
+      const rowEl = container.querySelector<HTMLElement>(rowSelector);
+      if (rowEl) {
+        if (container.clientHeight > 0) {
+          const containerRect = container.getBoundingClientRect();
+          const rowRect = rowEl.getBoundingClientRect();
+          const targetTop =
+            container.scrollTop +
+            (rowRect.top - containerRect.top) -
+            container.clientHeight / 2 +
+            rowRect.height / 2;
+          container.scrollTo({
+            top: Math.max(0, targetTop),
+            behavior: "smooth",
+          });
+
+          const activeMarkEl = rowEl.querySelector<HTMLElement>(
+            '[data-hando-diff-match-active="true"]',
+          );
+          const horizContainer = rowEl.closest<HTMLElement>(
+            '[data-hando-diff-horiz-scroll="true"]',
+          );
+          if (activeMarkEl && horizContainer && horizContainer.clientWidth > 0) {
+            const hRect = horizContainer.getBoundingClientRect();
+            const mRect = activeMarkEl.getBoundingClientRect();
+            const stickyGutterWidth = 96;
+            if (
+              mRect.left < hRect.left + stickyGutterWidth ||
+              mRect.right > hRect.right - 16
+            ) {
+              const targetLeft =
+                horizContainer.scrollLeft +
+                (mRect.left - hRect.left) -
+                Math.max(stickyGutterWidth + 24, horizContainer.clientWidth / 2);
+              horizContainer.scrollTo({
+                left: Math.max(0, targetLeft),
+                behavior: "smooth",
+              });
+            }
+          }
+        } else if (typeof rowEl.scrollIntoView === "function") {
+          rowEl.scrollIntoView({ block: "center", behavior: "smooth" });
+        }
+      }
+
+      setPendingDiffScroll((curr) => (curr?.seq === targetSeq ? null : curr));
+    });
+
+    return () => window.cancelAnimationFrame(raf);
+  }, [
+    pendingDiffScroll,
+    mode,
+    collapsedHunks,
+    commitCollapsedHunks,
+    hasVisibleActiveFileHunks,
+  ]);
+
   const activeBranchLabel = git?.branch || commitLog?.branch || "main";
 
   return (
     <Box
+      ref={diffPaneRootRef}
+      tabIndex={-1}
       data-hando-diff-stage-mode={mode}
+      onKeyDownCapture={(e) => {
+        if (isFindKeyShortcut(e) && hasVisibleActiveFileHunks) {
+          e.preventDefault();
+          e.stopPropagation();
+          openDiffFindBar();
+        }
+      }}
       sx={{
         display: "flex",
         flexDirection: "column",
@@ -1144,6 +1791,7 @@ export function DiffStagePane({
         minHeight: 0,
         gap: 1.15,
         overflow: "hidden",
+        outline: "none",
       }}
     >
       {/* Top Bar: 2-Mode Segmented Pill Toggle, Branch/Commit Badges, Review CTA, Refresh */}
@@ -1523,7 +2171,7 @@ export function DiffStagePane({
                   )}
                 </Stack>
 
-                {normalizedFiles.length > 5 && (
+                {normalizedFiles.length >= 4 && (
                   <Box
                     sx={{
                       display: "flex",
@@ -1533,15 +2181,33 @@ export function DiffStagePane({
                       py: 0.2,
                       borderRadius: "8px",
                       bgcolor: "action.hover",
-                      minWidth: 135,
-                      maxWidth: 195,
+                      minWidth: 145,
+                      maxWidth: 210,
                     }}
                   >
                     <SearchRoundedIcon sx={{ fontSize: 13.5, color: "text.secondary" }} />
                     <InputBase
+                      data-hando-diff-file-filter="true"
                       value={fileFilter}
                       onChange={(e) => setFileFilter(e.target.value)}
-                      placeholder={isZh ? "筛选变更文件…" : "Filter files…"}
+                      onKeyDown={(e) => {
+                        if (
+                          e.nativeEvent.isComposing ||
+                          e.keyCode === 229 ||
+                          e.nativeEvent.keyCode === 229
+                        ) {
+                          return;
+                        }
+                        if (e.key === "Escape" && fileFilter) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setFileFilter("");
+                        }
+                      }}
+                      placeholder={isZh ? "筛选变更文件…" : "Filter changed files…"}
+                      inputProps={{
+                        "aria-label": isZh ? "筛选变更文件" : "Filter changed files",
+                      }}
                       sx={{ fontSize: 11.5, flex: 1 }}
                     />
                     {fileFilter && (
@@ -1811,7 +2477,7 @@ export function DiffStagePane({
                       direction="row"
                       spacing={0.75}
                       alignItems="center"
-                      sx={{ minWidth: 0, flex: 1 }}
+                      sx={{ minWidth: 180, flex: "1 1 200px" }}
                     >
                       {(() => {
                         const st = activeFileDiff?.status ?? selectedFileMeta?.status ?? "M";
@@ -1899,6 +2565,37 @@ export function DiffStagePane({
                     </Stack>
 
                     <Stack direction="row" spacing={0.5} alignItems="center" flexShrink={0}>
+                      {isWorkingSingleDiffWithHunks && (
+                        <Tooltip
+                          title={
+                            isZh ? "在当前 Diff 中查找 (⌘F)" : "Find in current diff (⌘F)"
+                          }
+                        >
+                          <IconButton
+                            size="small"
+                            data-hando-diff-find-toggle="true"
+                            aria-label={isZh ? "在当前 Diff 中查找" : "Find in current diff"}
+                            onClick={handleToggleDiffFindBar}
+                            sx={{
+                              width: 25,
+                              height: 25,
+                              borderRadius: "7px",
+                              border: "1px solid",
+                              borderColor: diffFindOpen ? "primary.main" : "divider",
+                              color: diffFindOpen ? "primary.main" : "text.secondary",
+                              bgcolor: diffFindOpen
+                                ? (t) =>
+                                    t.palette.mode === "dark"
+                                      ? "rgba(138, 180, 248, 0.14)"
+                                      : "rgba(26, 115, 232, 0.08)"
+                                : "transparent",
+                            }}
+                          >
+                            <SearchRoundedIcon sx={{ fontSize: 14 }} />
+                          </IconButton>
+                        </Tooltip>
+                      )}
+
                       <Tooltip
                         title={
                           isZh ? "复制该文件完整 Unified Diff" : "Copy this file's Unified Diff"
@@ -1937,6 +2634,45 @@ export function DiffStagePane({
                         </span>
                       </Tooltip>
 
+                      {Boolean(
+                        activeFileDiff?.diff &&
+                          activeFileDiff.diff.trim().length > 0 &&
+                          !activeFileDiff.isBinary,
+                      ) && (
+                        <Tooltip
+                          title={
+                            isZh
+                              ? "下载统一 Diff 补丁文件 (.diff)"
+                              : "Download unified diff patch (.diff)"
+                          }
+                        >
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            data-hando-diff-download="true"
+                            startIcon={
+                              <FileDownloadOutlinedIcon sx={{ fontSize: "13.5px !important" }} />
+                            }
+                            onClick={() =>
+                              handleDownloadDiffPatch(
+                                activeFileDiff!.diff,
+                                activeFileDiff!.path || selectedFile,
+                              )
+                            }
+                            sx={{
+                              height: 25,
+                              px: 0.9,
+                              fontSize: 11,
+                              borderRadius: "7px",
+                              borderColor: "divider",
+                              color: "text.secondary",
+                            }}
+                          >
+                            {isZh ? "导出 .diff" : "Export .diff"}
+                          </Button>
+                        </Tooltip>
+                      )}
+
                       {onRequestAgentReview && (
                         <Tooltip
                           title={
@@ -1968,8 +2704,22 @@ export function DiffStagePane({
                     </Stack>
                   </Stack>
 
+                  {diffFindOpen && isWorkingSingleDiffWithHunks && (
+                    <InDiffFindBar
+                      inputRef={diffFindInputRef}
+                      query={diffFindQuery}
+                      matchCount={diffFindResult.matches.length}
+                      activeIndex={safeDiffFindActiveIdx}
+                      truncated={diffFindResult.truncated}
+                      onQueryChange={handleDiffFindQueryChange}
+                      onStep={stepDiffFindMatch}
+                      onClose={closeDiffFindBar}
+                      isZh={isZh}
+                    />
+                  )}
+
                   {/* Single-File Diff Body */}
-                  <Box sx={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+                  <Box ref={workingDiffScrollRef} sx={{ flex: 1, minHeight: 0, overflow: "auto" }}>
                     {loadingFileDiff ? (
                       <Stack
                         alignItems="center"
@@ -2042,6 +2792,18 @@ export function DiffStagePane({
                             collapsedMap={collapsedHunks}
                             onToggleHunk={handleToggleHunk}
                             isZh={isZh}
+                            searchQuery={
+                              diffFindOpen && diffFindQuery ? diffFindQuery : undefined
+                            }
+                            matchedLinesByHunk={
+                              diffFindOpen && diffFindQuery ? matchedLinesByHunk : undefined
+                            }
+                            searchTruncated={
+                              diffFindOpen && diffFindQuery
+                                ? diffFindResult.truncated
+                                : false
+                            }
+                            activeMatch={activeDiffMatch}
                           />
                         ) : (
                           <Stack
@@ -2466,7 +3228,7 @@ export function DiffStagePane({
                         )}
                       </Stack>
 
-                      {commitChangedFiles.length > 4 && (
+                      {commitChangedFiles.length >= 4 && (
                         <Box
                           sx={{
                             display: "flex",
@@ -2476,17 +3238,35 @@ export function DiffStagePane({
                             py: 0.2,
                             borderRadius: "8px",
                             bgcolor: "action.hover",
-                            minWidth: 135,
-                            maxWidth: 195,
+                            minWidth: 145,
+                            maxWidth: 210,
                           }}
                         >
                           <SearchRoundedIcon
                             sx={{ fontSize: 13.5, color: "text.secondary" }}
                           />
                           <InputBase
+                            data-hando-diff-file-filter="true"
                             value={commitFileFilter}
                             onChange={(e) => setCommitFileFilter(e.target.value)}
-                            placeholder={isZh ? "筛选提交文件…" : "Filter files…"}
+                            onKeyDown={(e) => {
+                              if (
+                                e.nativeEvent.isComposing ||
+                                e.keyCode === 229 ||
+                                e.nativeEvent.keyCode === 229
+                              ) {
+                                return;
+                              }
+                              if (e.key === "Escape" && commitFileFilter) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setCommitFileFilter("");
+                              }
+                            }}
+                            placeholder={isZh ? "筛选变更文件…" : "Filter changed files…"}
+                            inputProps={{
+                              "aria-label": isZh ? "筛选变更文件" : "Filter changed files",
+                            }}
                             sx={{ fontSize: 11.5, flex: 1 }}
                           />
                           {commitFileFilter && (
@@ -2887,7 +3667,7 @@ export function DiffStagePane({
                             direction="row"
                             spacing={0.75}
                             alignItems="center"
-                            sx={{ minWidth: 0, flex: 1 }}
+                            sx={{ minWidth: 180, flex: "1 1 200px" }}
                           >
                             {(() => {
                               const st =
@@ -3000,6 +3780,41 @@ export function DiffStagePane({
                             alignItems="center"
                             flexShrink={0}
                           >
+                            {isCommitSingleDiffWithHunks && (
+                              <Tooltip
+                                title={
+                                  isZh
+                                    ? "在当前 Diff 中查找 (⌘F)"
+                                    : "Find in current diff (⌘F)"
+                                }
+                              >
+                                <IconButton
+                                  size="small"
+                                  data-hando-diff-find-toggle="true"
+                                  aria-label={
+                                    isZh ? "在当前 Diff 中查找" : "Find in current diff"
+                                  }
+                                  onClick={handleToggleDiffFindBar}
+                                  sx={{
+                                    width: 25,
+                                    height: 25,
+                                    borderRadius: "7px",
+                                    border: "1px solid",
+                                    borderColor: diffFindOpen ? "primary.main" : "divider",
+                                    color: diffFindOpen ? "primary.main" : "text.secondary",
+                                    bgcolor: diffFindOpen
+                                      ? (t) =>
+                                          t.palette.mode === "dark"
+                                            ? "rgba(138, 180, 248, 0.14)"
+                                            : "rgba(26, 115, 232, 0.08)"
+                                      : "transparent",
+                                  }}
+                                >
+                                  <SearchRoundedIcon sx={{ fontSize: 14 }} />
+                                </IconButton>
+                              </Tooltip>
+                            )}
+
                             <Tooltip
                               title={
                                 isZh
@@ -3046,6 +3861,51 @@ export function DiffStagePane({
                               </span>
                             </Tooltip>
 
+                            {Boolean(
+                              activeCommitFileDiff?.diff &&
+                                activeCommitFileDiff.diff.trim().length > 0 &&
+                                !activeCommitFileDiff.isBinary,
+                            ) && (
+                              <Tooltip
+                                title={
+                                  isZh
+                                    ? "下载统一 Diff 补丁文件 (.diff)"
+                                    : "Download unified diff patch (.diff)"
+                                }
+                              >
+                                <Button
+                                  size="small"
+                                  variant="outlined"
+                                  data-hando-diff-download="true"
+                                  startIcon={
+                                    <FileDownloadOutlinedIcon
+                                      sx={{ fontSize: "13.5px !important" }}
+                                    />
+                                  }
+                                  onClick={() =>
+                                    handleDownloadDiffPatch(
+                                      activeCommitFileDiff!.diff,
+                                      activeCommitFileDiff!.file || selectedCommitFile,
+                                      activeCommitDetail?.sha ??
+                                        activeCommitFileDiff?.sha ??
+                                        selectedCommitSha ??
+                                        undefined,
+                                    )
+                                  }
+                                  sx={{
+                                    height: 25,
+                                    px: 0.9,
+                                    fontSize: 11,
+                                    borderRadius: "7px",
+                                    borderColor: "divider",
+                                    color: "text.secondary",
+                                  }}
+                                >
+                                  {isZh ? "导出 .diff" : "Export .diff"}
+                                </Button>
+                              </Tooltip>
+                            )}
+
                             {commitReviewHandler && (
                               <Tooltip
                                 title={
@@ -3079,8 +3939,22 @@ export function DiffStagePane({
                           </Stack>
                         </Stack>
 
+                        {diffFindOpen && isCommitSingleDiffWithHunks && (
+                          <InDiffFindBar
+                            inputRef={diffFindInputRef}
+                            query={diffFindQuery}
+                            matchCount={diffFindResult.matches.length}
+                            activeIndex={safeDiffFindActiveIdx}
+                            truncated={diffFindResult.truncated}
+                            onQueryChange={handleDiffFindQueryChange}
+                            onStep={stepDiffFindMatch}
+                            onClose={closeDiffFindBar}
+                            isZh={isZh}
+                          />
+                        )}
+
                         {/* Commit Single-File Diff Body */}
-                        <Box sx={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+                        <Box ref={commitDiffScrollRef} sx={{ flex: 1, minHeight: 0, overflow: "auto" }}>
                           {loadingCommitFileDiff ? (
                             <Stack
                               alignItems="center"
@@ -3158,6 +4032,22 @@ export function DiffStagePane({
                                   collapsedMap={commitCollapsedHunks}
                                   onToggleHunk={handleToggleCommitHunk}
                                   isZh={isZh}
+                                  searchQuery={
+                                    diffFindOpen && diffFindQuery
+                                      ? diffFindQuery
+                                      : undefined
+                                  }
+                                  matchedLinesByHunk={
+                                    diffFindOpen && diffFindQuery
+                                      ? matchedLinesByHunk
+                                      : undefined
+                                  }
+                                  searchTruncated={
+                                    diffFindOpen && diffFindQuery
+                                      ? diffFindResult.truncated
+                                      : false
+                                  }
+                                  activeMatch={activeDiffMatch}
                                 />
                               ) : (
                                 <Stack

@@ -43,6 +43,7 @@ import {
   parseInlineCodeFileReference,
   type InFileCodeMatch,
 } from "../utils/workspaceFileHelpers.js";
+import { isFindKeyShortcut } from "../utils/keyboardHelpers.js";
 
 export interface FileOpenRequest {
   seq: number;
@@ -393,6 +394,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   const [findQuery, setFindQuery] = useState("");
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
 
+  const paneRootRef = useRef<HTMLDivElement | null>(null);
   const searchBoxRootRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -708,6 +710,17 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     [isMarkdownFile, markdownViewMode],
   );
 
+  const focusPaneRoot = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      paneRootRef.current?.focus({ preventScroll: true });
+    });
+  }, []);
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+    focusPaneRoot();
+  }, [focusPaneRoot]);
+
   const openFindBar = useCallback(() => {
     setFindOpen(true);
     if (isMarkdownFile && markdownViewMode === "preview") {
@@ -874,7 +887,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
       setPickerOpen(false);
       setSearchQuery("");
       setGotoLineText("");
-      searchInputRef.current?.blur();
+      focusPaneRoot();
       const targetLine = explicitLineBounds
         ? explicitLineBounds.targetLine
         : parsedSearch.targetLine;
@@ -928,6 +941,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     if (container && container.scrollLeft !== preservedLeft) {
       container.scrollLeft = preservedLeft;
     }
+    paneRootRef.current?.focus({ preventScroll: true });
   }, []);
 
   const displayRelativePath = useMemo(() => {
@@ -1132,16 +1146,10 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
 
   return (
     <Box
+      ref={paneRootRef}
       tabIndex={-1}
       onKeyDownCapture={(e) => {
-        if (
-          (e.metaKey || e.ctrlKey) &&
-          !e.shiftKey &&
-          !e.altKey &&
-          e.key.toLowerCase() === "f" &&
-          fileData &&
-          !fileData.isBinary
-        ) {
+        if (isFindKeyShortcut(e) && fileData && !fileData.isBinary) {
           e.preventDefault();
           e.stopPropagation();
           openFindBar();
@@ -1215,8 +1223,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                     );
                     setPickerOpen(false);
                     setSearchQuery("");
-                    (e.currentTarget as HTMLInputElement).blur?.();
-                    searchInputRef.current?.blur();
+                    focusPaneRoot();
                   }
                   return;
                 }
@@ -1235,7 +1242,6 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                       matchedFiles[Math.min(pickerActiveIdx, matchedFiles.length - 1)];
                     if (picked) {
                       handlePickFile(picked);
-                      (e.currentTarget as HTMLInputElement).blur?.();
                     }
                   }
                   return;
@@ -1248,8 +1254,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                     targetEndLine: parsedSearch.targetEndLine,
                   };
                   setPickerOpen(false);
-                  (e.currentTarget as HTMLInputElement).blur?.();
-                  searchInputRef.current?.blur();
+                  focusPaneRoot();
                   const directRef = parseInlineCodeFileReference(fileQuerySnapshot);
                   if (directRef) {
                     handlePickFile({ path: directRef.path }, lineSnapshot);
@@ -1980,7 +1985,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                           } else if (e.key === "Escape") {
                             e.preventDefault();
                             setGotoLineText("");
-                            (e.target as HTMLInputElement).blur();
+                            focusPaneRoot();
                           }
                         }}
                         placeholder={isZh ? ":行号" : ":Line"}
@@ -2035,7 +2040,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                             findOpen &&
                             !(isMarkdownFile && markdownViewMode === "preview")
                           ) {
-                            setFindOpen(false);
+                            closeFindBar();
                           } else {
                             openFindBar();
                           }
@@ -2338,7 +2343,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                       if (e.key === "Escape") {
                         e.preventDefault();
                         e.stopPropagation();
-                        setFindOpen(false);
+                        closeFindBar();
                         return;
                       }
                       if (e.key === "Enter") {
@@ -2458,7 +2463,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                     size="small"
                     data-hando-file-find-close="true"
                     aria-label={isZh ? "关闭查找栏" : "Close find bar"}
-                    onClick={() => setFindOpen(false)}
+                    onClick={closeFindBar}
                     sx={{
                       width: 24,
                       height: 24,

@@ -4,8 +4,11 @@ import {
   Button,
   Chip,
   CircularProgress,
+  Divider,
   IconButton,
   InputBase,
+  Menu,
+  MenuItem,
   Paper,
   Stack,
   Tooltip,
@@ -20,6 +23,9 @@ import BoltRoundedIcon from "@mui/icons-material/BoltRounded";
 import ScheduleSendRoundedIcon from "@mui/icons-material/ScheduleSendRounded";
 import EditOutlinedIcon from "@mui/icons-material/EditOutlined";
 import ImageOutlinedIcon from "@mui/icons-material/ImageOutlined";
+import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
+import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
+import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
 import type {
   ChatAttachment,
   PromptTemplate,
@@ -67,6 +73,12 @@ interface ChatComposerProps {
   disabled: boolean;
   isTaskRunning: boolean;
   harnessLabel: string;
+  modelLabel?: string;
+  selectedModelValue?: string;
+  defaultModel?: string;
+  availableModels?: string[];
+  onSelectModel?: (model: string) => void | Promise<void>;
+  onOpenModelSettings?: () => void;
   queuedItems?: QueuedPromptItem[];
   promptTemplates?: PromptTemplate[];
   externalDraftSignal?: { seq: number; text: string; append?: boolean };
@@ -114,6 +126,12 @@ export const ChatComposer = memo(function ChatComposer({
   disabled,
   isTaskRunning,
   harnessLabel,
+  modelLabel,
+  selectedModelValue = "",
+  defaultModel,
+  availableModels = [],
+  onSelectModel,
+  onOpenModelSettings,
   queuedItems = EMPTY_QUEUED,
   promptTemplates = BUILTIN_PROMPT_TEMPLATES,
   externalDraftSignal,
@@ -148,6 +166,7 @@ export const ChatComposer = memo(function ChatComposer({
   const [manualAtOpen, setManualAtOpen] = useState(false);
   const [dismissedAtKey, setDismissedAtKey] = useState<string | null>(null);
   const [atActiveIdx, setAtActiveIdx] = useState(0);
+  const [modelMenuAnchor, setModelMenuAnchor] = useState<HTMLElement | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
@@ -1230,43 +1249,206 @@ export const ChatComposer = memo(function ChatComposer({
                 },
               }}
             >
+              {modelLabel && (
+                <>
+                  <Tooltip title={isZh ? "点击切换或配置当前模型" : "Switch or configure model"}>
+                    <Box component="span" sx={{ display: "inline-flex", flexShrink: 0 }}>
+                      <Button
+                        size="small"
+                        color="inherit"
+                        disabled={disabled}
+                        data-hando-composer-model="true"
+                        onClick={(e) => {
+                          if (onSelectModel && (availableModels.length > 0 || defaultModel)) {
+                            setModelMenuAnchor(e.currentTarget);
+                          } else {
+                            onOpenModelSettings?.();
+                          }
+                        }}
+                        sx={{
+                          minWidth: 0,
+                          height: 28,
+                          px: 1,
+                          gap: 0.5,
+                          borderRadius: "999px",
+                          border: "1px solid",
+                          borderColor: "divider",
+                          bgcolor: (t) =>
+                            t.palette.mode === "dark"
+                              ? "rgba(255,255,255,0.03)"
+                              : "rgba(15,23,42,0.025)",
+                          color: "text.secondary",
+                          fontFamily: '"JetBrains Mono", monospace',
+                          fontSize: 11.5,
+                          fontWeight: 500,
+                          textTransform: "none",
+                          "&:hover": {
+                            borderColor: "primary.main",
+                            color: "primary.main",
+                            bgcolor: "background.paper",
+                          },
+                          "@container (max-width: 520px)": {
+                            px: 0.75,
+                            fontSize: 11,
+                          },
+                        }}
+                      >
+                        <TuneRoundedIcon sx={{ fontSize: 13.5, flexShrink: 0 }} />
+                        <Box
+                          component="span"
+                          sx={{
+                            maxWidth: 180,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            "@container (max-width: 560px)": {
+                              maxWidth: 112,
+                            },
+                            "@container (max-width: 430px)": {
+                              maxWidth: 78,
+                            },
+                          }}
+                        >
+                          {modelLabel}
+                        </Box>
+                        <KeyboardArrowDownRoundedIcon
+                          sx={{ fontSize: 14, opacity: 0.75, flexShrink: 0 }}
+                        />
+                      </Button>
+                    </Box>
+                  </Tooltip>
+
+                  <Menu
+                    anchorEl={modelMenuAnchor}
+                    open={Boolean(modelMenuAnchor)}
+                    onClose={() => setModelMenuAnchor(null)}
+                    anchorOrigin={{ vertical: "top", horizontal: "right" }}
+                    transformOrigin={{ vertical: "bottom", horizontal: "right" }}
+                    slotProps={{
+                      paper: {
+                        sx: {
+                          borderRadius: "14px",
+                          mb: 0.75,
+                          minWidth: 220,
+                          maxHeight: 320,
+                        },
+                      },
+                    }}
+                  >
+                    <MenuItem
+                      selected={!selectedModelValue}
+                      onClick={() => {
+                        setModelMenuAnchor(null);
+                        void onSelectModel?.("");
+                      }}
+                      sx={{ fontSize: 12.5, py: 0.85 }}
+                    >
+                      <Stack
+                        direction="row"
+                        alignItems="center"
+                        justifyContent="space-between"
+                        spacing={1.5}
+                        sx={{ width: "100%" }}
+                      >
+                        <Box sx={{ minWidth: 0 }}>
+                          <Typography variant="body2" fontSize={12.5} fontWeight={!selectedModelValue ? 600 : 400}>
+                            {isZh ? "默认模型" : "Default Model"}
+                          </Typography>
+                          {defaultModel && (
+                            <Typography
+                              variant="caption"
+                              color="text.secondary"
+                              sx={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 11 }}
+                            >
+                              {defaultModel}
+                            </Typography>
+                          )}
+                        </Box>
+                        {!selectedModelValue && (
+                          <CheckRoundedIcon sx={{ fontSize: 15, color: "primary.main", flexShrink: 0 }} />
+                        )}
+                      </Stack>
+                    </MenuItem>
+
+                    {availableModels
+                      .filter((m) => Boolean(m && m.trim()))
+                      .map((m) => {
+                        const isSelected = selectedModelValue === m;
+                        return (
+                          <MenuItem
+                            key={m}
+                            selected={isSelected}
+                            onClick={() => {
+                              setModelMenuAnchor(null);
+                              void onSelectModel?.(m);
+                            }}
+                            sx={{
+                              fontFamily: '"JetBrains Mono", monospace',
+                              fontSize: 12,
+                              py: 0.75,
+                            }}
+                          >
+                            <Stack
+                              direction="row"
+                              alignItems="center"
+                              justifyContent="space-between"
+                              spacing={1.5}
+                              sx={{ width: "100%" }}
+                            >
+                              <Box
+                                component="span"
+                                sx={{
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  fontWeight: isSelected ? 600 : 400,
+                                }}
+                              >
+                                {m}
+                              </Box>
+                              {isSelected && (
+                                <CheckRoundedIcon
+                                  sx={{ fontSize: 15, color: "primary.main", flexShrink: 0 }}
+                                />
+                              )}
+                            </Stack>
+                          </MenuItem>
+                        );
+                      })}
+
+                    {onOpenModelSettings && <Divider sx={{ my: 0.5 }} />}
+                    {onOpenModelSettings && (
+                      <MenuItem
+                        onClick={() => {
+                          setModelMenuAnchor(null);
+                          onOpenModelSettings();
+                        }}
+                        sx={{ fontSize: 12.5, color: "primary.main", fontWeight: 500, py: 0.8 }}
+                      >
+                        {isZh ? "自定义 / 管理全部模型…" : "Custom / Manage All Models…"}
+                      </MenuItem>
+                    )}
+                  </Menu>
+                </>
+              )}
+
               <Tooltip title={isZh ? "展开右侧交互终端" : "Open interactive terminal"}>
                 <Box component="span" sx={{ display: "inline-flex", flexShrink: 0 }}>
-                  <Button
+                  <IconButton
                     size="small"
-                    color="inherit"
                     disabled={disabled}
                     aria-label={isZh ? "展开右侧交互终端" : "Open interactive terminal"}
                     onClick={onOpenTerminal}
                     sx={{
-                      minWidth: 0,
+                      width: 28,
                       height: 28,
-                      fontSize: 12,
                       color: "text.secondary",
-                      px: 0.9,
-                      gap: 0.6,
-                      whiteSpace: "nowrap",
                       flexShrink: 0,
                       borderRadius: "8px",
-                      "@container (max-width: 485px)": {
-                        width: 28,
-                        px: 0,
-                        gap: 0,
-                      },
+                      "&:hover": { color: "primary.main", bgcolor: "action.hover" },
                     }}
                   >
-                    <TerminalRoundedIcon sx={{ fontSize: 15, flexShrink: 0 }} />
-                    <Box
-                      component="span"
-                      sx={{
-                        "@container (max-width: 485px)": {
-                          display: "none",
-                        },
-                      }}
-                    >
-                      {isZh ? "展开终端" : "Terminal"}
-                    </Box>
-                  </Button>
+                    <TerminalRoundedIcon sx={{ fontSize: 16 }} />
+                  </IconButton>
                 </Box>
               </Tooltip>
 

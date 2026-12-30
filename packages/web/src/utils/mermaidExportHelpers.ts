@@ -154,13 +154,27 @@ export function serializeStandaloneSvg(
 
   const safeBg = sanitizeSvgBackgroundColor(options.backgroundColor);
   const safeRx = sanitizePaddingRx(options.paddingRx);
-  const bgRect = `<rect width="100%" height="100%" rx="${safeRx}" fill="${safeBg}" />`;
 
   let openTag = trimmed.slice(bounds.start, bounds.end + 1);
   const isSelfClosing = /\/>\s*$/.test(openTag);
   if (isSelfClosing) {
     openTag = openTag.replace(/\s*\/>\s*$/, ">");
   }
+
+  // Anchor background <rect> to viewBox (vx, vy, vw, vh) when present so negative-origin
+  // sequence diagrams (e.g. `viewBox="-81 -22 343 249"` with `Note left of`) are 100% covered.
+  const vbMatch = /\sviewBox\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(openTag);
+  const vbRaw = (vbMatch?.[1] ?? vbMatch?.[2] ?? "").trim();
+  const vbNums = vbRaw ? vbRaw.split(/[\s,]+/).map(Number) : [];
+  const hasValidVb =
+    vbNums.length === 4 &&
+    vbNums.every((n) => Number.isFinite(n)) &&
+    vbNums[2] > 0 &&
+    vbNums[3] > 0;
+
+  const bgRect = hasValidVb
+    ? `<rect x="${vbNums[0]}" y="${vbNums[1]}" width="${vbNums[2]}" height="${vbNums[3]}" rx="${safeRx}" fill="${safeBg}" />`
+    : `<rect width="100%" height="100%" rx="${safeRx}" fill="${safeBg}" />`;
 
   if (!/\sxmlns\s*=/i.test(openTag)) {
     openTag = openTag.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');

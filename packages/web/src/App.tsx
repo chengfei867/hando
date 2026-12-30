@@ -1,7 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppBar,
-  Avatar,
   Box,
   Button,
   Chip,
@@ -48,16 +47,12 @@ import OpenInFullRoundedIcon from "@mui/icons-material/OpenInFullRounded";
 import CloseFullscreenRoundedIcon from "@mui/icons-material/CloseFullscreenRounded";
 import WidthWideRoundedIcon from "@mui/icons-material/WidthWideRounded";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
-import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import CloudDownloadOutlinedIcon from "@mui/icons-material/CloudDownloadOutlined";
-import SyncRoundedIcon from "@mui/icons-material/SyncRounded";
 import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
-import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
 import DataObjectRoundedIcon from "@mui/icons-material/DataObjectRounded";
-import KeyboardRoundedIcon from "@mui/icons-material/KeyboardRounded";
 import type {
   BrowserStageState,
   ChatAttachment,
@@ -117,8 +112,8 @@ import {
   hasActiveSubagent,
   mergeSubagentSummary,
   rebindPromotedSubagentId,
+  selectCurrentTurnSubagents,
   shouldWatchTaskSession,
-  summarizeSubagents,
 } from "./utils/subagentHelpers.js";
 
 const LazyTerminalPane = lazy(() =>
@@ -162,11 +157,6 @@ const LazyCommandPaletteDialog = lazy(() =>
 );
 const LazyGuideDialog = lazy(() =>
   import("./components/GuideDialog.js").then((m) => ({ default: m.GuideDialog })),
-);
-const LazyShortcutsDialog = lazy(() =>
-  import("./components/ShortcutsDialog.js").then((m) => ({
-    default: m.ShortcutsDialog,
-  })),
 );
 const LazySubagentInspectorDrawer = lazy(() =>
   import("./components/SubagentInspectorDrawer.js").then((m) => ({
@@ -414,7 +404,6 @@ export function App() {
     taskId: string;
     subagentId: string;
   } | null>(null);
-  const [subagentExpandSignal, setSubagentExpandSignal] = useState(0);
   const [forkGroups, setForkGroups] = useState<ForkCompareGroup[]>([]);
   const forkGroupsRef = useRef<ForkCompareGroup[]>([]);
   forkGroupsRef.current = forkGroups;
@@ -423,7 +412,6 @@ export function App() {
   const arenaStageSideRef = useRef<"A" | "B">("A");
   arenaStageSideRef.current = arenaStageSide;
   const [overviewOpen, setOverviewOpen] = useState(false);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const composerDraftSeqRef = useRef(0);
   const [composerDraftSignal, setComposerDraftSignal] = useState<
     { seq: number; text: string; append?: boolean } | undefined
@@ -435,16 +423,7 @@ export function App() {
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [wsReconnecting, setWsReconnecting] = useState(false);
-  const [syncStateByTask, setSyncStateByTask] = useState<
-    Record<string, { watching: boolean; syncedAt?: string }>
-  >({});
-  const [syncingTaskIds, setSyncingTaskIds] = useState<Record<string, boolean>>({});
-  const syncingTaskIdsRef = useRef<Record<string, boolean>>({});
-  syncingTaskIdsRef.current = syncingTaskIds;
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
-
-  const harnessChipRef = useRef<HTMLDivElement | null>(null);
-  const [harnessMenuAnchor, setHarnessMenuAnchor] = useState<HTMLElement | null>(null);
 
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [newTaskPreset, setNewTaskPreset] = useState<{
@@ -603,14 +582,24 @@ export function App() {
     [eventsByTask, selectedTask],
   );
 
-  const currentSubagents = useMemo(
-    () => (selectedTask ? (subagentsByTask[selectedTask.id] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS),
-    [subagentsByTask, selectedTask],
-  );
+  const currentTurnSubagentsByTask = useMemo<Record<string, SubagentSummary[]>>(() => {
+    const filtered: Record<string, SubagentSummary[]> = {};
+    for (const [tId, subs] of Object.entries(subagentsByTask)) {
+      if (!subs || subs.length === 0) continue;
+      const turnSubs = selectCurrentTurnSubagents(subs, eventsByTask[tId] ?? EMPTY_EVENTS);
+      if (turnSubs.length > 0) {
+        filtered[tId] = turnSubs;
+      }
+    }
+    return filtered;
+  }, [subagentsByTask, eventsByTask]);
 
-  const currentSubagentSummary = useMemo(
-    () => summarizeSubagents(currentSubagents),
-    [currentSubagents],
+  const currentSubagents = useMemo(
+    () =>
+      selectedTask
+        ? (currentTurnSubagentsByTask[selectedTask.id] ?? EMPTY_SUBAGENTS)
+        : EMPTY_SUBAGENTS,
+    [currentTurnSubagentsByTask, selectedTask],
   );
 
   const groupedTimeline = useMemo(() => groupTimelineEvents(currentEvents), [currentEvents]);
@@ -1147,11 +1136,9 @@ export function App() {
     forkOpen ||
     modelSettingsOpen ||
     guideOpen ||
-    shortcutsOpen ||
     commandPaletteOpen ||
     Boolean(inspectorState) ||
     Boolean(quotaAnchor) ||
-    Boolean(harnessMenuAnchor) ||
     Boolean(exportMenuAnchor);
 
   useEffect(() => {
@@ -1166,7 +1153,7 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [stageSize, hasOverlayOpen]);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K (Command Palette), Cmd/Ctrl+F (In-Session Search), and ? (Shortcuts Cheat-Sheet)
+  // Global keyboard shortcuts: Cmd/Ctrl+K (Command Palette), Cmd/Ctrl+Shift+F (Global Search), Cmd/Ctrl+F (In-Session Search)
   useEffect(() => {
     function onGlobalShortcut(e: KeyboardEvent) {
       if (e.repeat || isImeComposing(e)) return;
@@ -1180,27 +1167,6 @@ export function App() {
       const inXterm = Boolean(targetEl?.closest(".xterm"));
       const isMac = isMacPlatform();
       const key = e.key.toLowerCase();
-
-      // Global `?` shortcut (no Cmd/Ctrl/Alt modifier, outside inputs / xterm / open modals)
-      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === "?") {
-        if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {
-          return;
-        }
-        if (shortcutsOpen) {
-          e.preventDefault();
-          setShortcutsOpen(false);
-          return;
-        }
-        if (
-          hasOverlayOpen ||
-          document.querySelector(".MuiModal-root:not([aria-hidden='true'])")
-        ) {
-          return;
-        }
-        e.preventDefault();
-        setShortcutsOpen(true);
-        return;
-      }
 
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
 
@@ -1262,7 +1228,6 @@ export function App() {
     return () => window.removeEventListener("keydown", onGlobalShortcut);
   }, [
     hasOverlayOpen,
-    shortcutsOpen,
     stageSize,
     activeArenaGroup,
     overviewOpen,
@@ -1442,10 +1407,6 @@ export function App() {
 
         if (msg.type === "task_events_synced") {
           setEventsByTask((prev) => ({ ...prev, [msg.taskId]: msg.events }));
-          setSyncStateByTask((prev) => ({
-            ...prev,
-            [msg.taskId]: { watching: msg.watching, syncedAt: msg.syncedAt },
-          }));
           return;
         }
 
@@ -2161,29 +2122,7 @@ export function App() {
         }
         return changed ? next : prev;
       });
-      setSyncStateByTask((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const id of deletedSet) {
-          if (id in next) {
-            delete next[id];
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
       setUnreadCompleted((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const id of deletedSet) {
-          if (id in next) {
-            delete next[id];
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-      setSyncingTaskIds((prev) => {
         let changed = false;
         const next = { ...prev };
         for (const id of deletedSet) {
@@ -2582,7 +2521,6 @@ export function App() {
   }, [refreshHarnessesOnly]);
 
   async function handleSwitchHarness(nextHarnessId: HarnessId) {
-    setHarnessMenuAnchor(null);
     const target = paletteTargetTask;
     if (!target || target.activeHarnessId === nextHarnessId) return;
     const res = await fetch(`/api/tasks/${encodeURIComponent(target.id)}`, {
@@ -2629,6 +2567,11 @@ export function App() {
         };
         if (Array.isArray(data.queue)) {
           setQueuedByTask((prev) => ({ ...prev, [targetTask.id]: data.queue! }));
+        }
+        if (data.started && !data.queued) {
+          setInspectorState((curr) =>
+            curr?.taskId === targetTask.id ? null : curr,
+          );
         }
         if (data.queued) {
           setToast(
@@ -2804,51 +2747,6 @@ export function App() {
     if (!taskId) return;
     await fetch(`/api/tasks/${encodeURIComponent(taskId)}/stop`, { method: "POST" });
   }, []);
-
-  async function handleManualSync(taskId: string) {
-    if (syncingTaskIdsRef.current[taskId]) return;
-    setSyncingTaskIds((prev) => ({ ...prev, [taskId]: true }));
-    void loadTaskSubagents(taskId);
-    try {
-      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/sync`, { method: "POST" });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          events: UnifiedEvent[];
-          syncedAt: string;
-          watching: boolean;
-          changed: boolean;
-          sourceAvailable: boolean;
-        };
-        setEventsByTask((prev) => ({ ...prev, [taskId]: data.events }));
-        setSyncStateByTask((prev) => ({
-          ...prev,
-          [taskId]: {
-            watching: data.sourceAvailable && (data.watching || wsConnected),
-            syncedAt: data.syncedAt,
-          },
-        }));
-        setToast(
-          !data.sourceAvailable
-            ? isZh
-              ? "原 CLI 会话文件已不存在"
-              : "Source transcript file no longer exists"
-            : data.changed
-              ? isZh
-                ? "已同步最新 CLI 对话进展"
-                : "Synced latest CLI progress"
-              : isZh
-                ? "当前已是最新进展"
-                : "Already up to date",
-        );
-      }
-    } finally {
-      setSyncingTaskIds((prev) => {
-        const next = { ...prev };
-        delete next[taskId];
-        return next;
-      });
-    }
-  }
 
   async function handleSaveModels(nextModels: HarnessModelConfig) {
     const res = await fetch("/api/models", {
@@ -3076,6 +2974,46 @@ export function App() {
   const noteCount = (selectedTask?.decisions.length ?? 0) + (selectedTask?.deadEnds.length ?? 0);
   const activeAccent =
     HARNESS_ACCENTS[selectedTask?.activeHarnessId ?? "claude-code"] ?? HARNESS_ACCENTS.custom;
+  const activeHarnessDetection = useMemo(
+    () =>
+      selectedTask
+        ? harnesses.find((h) => h.id === selectedTask.activeHarnessId)
+        : undefined,
+    [harnesses, selectedTask],
+  );
+  const selectedModelValue = selectedTask
+    ? (harnessModels[selectedTask.activeHarnessId] ?? "")
+    : "";
+  const activeModelLabel = useMemo(() => {
+    if (!selectedTask) return "";
+    if (selectedModelValue) return selectedModelValue;
+    if (activeHarnessDetection?.defaultModel) {
+      return activeHarnessDetection.defaultModel;
+    }
+    return isZh ? "默认模型" : "Default model";
+  }, [selectedTask, selectedModelValue, activeHarnessDetection?.defaultModel, isZh]);
+
+  const handleSelectCurrentTaskModel = useCallback(
+    async (nextModel: string) => {
+      const currTask = tasksRef.current.find((t) => t.id === selectedTaskIdRef.current);
+      if (!currTask) return;
+      try {
+        await handleSaveModels({
+          ...harnessModels,
+          [currTask.activeHarnessId]: nextModel,
+        });
+      } catch (err) {
+        setToast(
+          err instanceof Error
+            ? err.message
+            : isZhRef.current
+              ? "切换模型失败"
+              : "Failed to switch model",
+        );
+      }
+    },
+    [harnessModels],
+  );
 
   const starterCards = [
     {
@@ -3262,89 +3200,24 @@ export function App() {
             ) : (
               <Stack
                 direction="row"
-                spacing={{ xs: 0.55, lg: 0.85 }}
+                spacing={{ xs: 0.75, lg: 1 }}
                 alignItems="center"
                 sx={{ minWidth: 0, overflow: "hidden" }}
               >
                 <Typography
                   variant="body2"
-                  color="text.secondary"
+                  color="text.primary"
                   noWrap
                   sx={{
                     minWidth: 0,
                     flexShrink: 1,
-                    maxWidth: { sm: 96, md: 132, lg: 250 },
+                    fontWeight: 600,
+                    maxWidth: { sm: 220, md: 340, lg: 480 },
                     display: { xs: "none", sm: "block" },
                   }}
                 >
                   {selectedTask.title}
                 </Typography>
-
-                <Chip
-                  ref={harnessChipRef}
-                  size="small"
-                  avatar={
-                    <Avatar
-                      sx={{
-                        bgcolor: `${activeAccent.bg} !important`,
-                        color: `${activeAccent.fg} !important`,
-                        fontSize: "10px !important",
-                        fontWeight: 700,
-                      }}
-                    >
-                      {activeAccent.short}
-                    </Avatar>
-                  }
-                  label={getHarnessLabel(selectedTask.activeHarnessId)}
-                  deleteIcon={<KeyboardArrowDownRoundedIcon />}
-                  onDelete={() => setHarnessMenuAnchor(harnessChipRef.current)}
-                  onClick={() => setHarnessMenuAnchor(harnessChipRef.current)}
-                  variant="outlined"
-                  sx={{
-                    bgcolor: "background.paper",
-                    borderColor: "divider",
-                    height: 28,
-                    maxWidth: { xs: 130, md: 155, lg: 175 },
-                    flexShrink: 0,
-                  }}
-                />
-
-                <Tooltip title={isZh ? "配置各个 Agent 的真实模型型号" : "Configure per-agent model"}>
-                  <Chip
-                    size="small"
-                    icon={<TuneRoundedIcon sx={{ fontSize: "14px !important" }} />}
-                    label={
-                      harnessModels[selectedTask.activeHarnessId]
-                        ? harnessModels[selectedTask.activeHarnessId]
-                        : (() => {
-                            const detectedDefault = harnesses.find(
-                              (h) => h.id === selectedTask.activeHarnessId,
-                            )?.defaultModel;
-                            return detectedDefault
-                              ? `${isZh ? "默认" : "Default"}: ${detectedDefault}`
-                              : isZh
-                                ? "模型：默认"
-                                : "Model: Default";
-                          })()
-                    }
-                    onClick={() => setModelSettingsOpen(true)}
-                    variant="outlined"
-                    sx={{
-                      bgcolor: "background.paper",
-                      borderColor: "divider",
-                      height: 28,
-                      minWidth: 0,
-                      maxWidth: { xs: 118, md: 148, lg: 230 },
-                      fontFamily: '"JetBrains Mono", monospace',
-                      fontSize: 11.5,
-                      "& .MuiChip-label": {
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      },
-                    }}
-                  />
-                </Tooltip>
 
                 {(() => {
                   const quotaColor =
@@ -3406,7 +3279,7 @@ export function App() {
                               : "text.secondary",
                           height: 28,
                           minWidth: 0,
-                          maxWidth: { xs: 122, md: 152, lg: 235 },
+                          maxWidth: { xs: 165, md: 220, lg: 280 },
                           fontFamily: '"JetBrains Mono", monospace',
                           fontSize: 11.5,
                           "& .MuiChip-label": {
@@ -3419,200 +3292,6 @@ export function App() {
                     </Tooltip>
                   );
                 })()}
-
-                {selectedTask.importedFrom && (() => {
-                  const syncInfo = syncStateByTask[selectedTask.id];
-                  const isWatching = syncInfo?.watching;
-                  const isSyncingThisTask = Boolean(syncingTaskIds[selectedTask.id]);
-                  const lastSyncLabel = syncInfo?.syncedAt
-                    ? new Date(syncInfo.syncedAt).toLocaleTimeString([], {
-                        hour: "2-digit",
-                        minute: "2-digit",
-                        second: "2-digit",
-                      })
-                    : "";
-                  const tooltipText = isZh
-                    ? `${
-                        isWatching === false
-                          ? "未找到源会话文件（停止监听）"
-                          : "外部 CLI 实时同步中（仅打开此会话时监听进展，点击立即刷新）"
-                      }${lastSyncLabel ? ` · 上次同步 ${lastSyncLabel}` : ""}\n${selectedTask.importedFrom.sourcePath}`
-                    : `${
-                        isWatching === false
-                          ? "Source transcript missing"
-                          : "Live external CLI sync active (click to refresh)"
-                      }${lastSyncLabel ? ` · ${lastSyncLabel}` : ""}\n${selectedTask.importedFrom.sourcePath}`;
-
-                  return (
-                    <Tooltip
-                      title={
-                        <Box sx={{ whiteSpace: "pre-line", fontSize: 11.5 }}>{tooltipText}</Box>
-                      }
-                    >
-                      <Chip
-                        size="small"
-                        clickable
-                        onClick={() => void handleManualSync(selectedTask.id)}
-                        aria-label={
-                          isWatching === false
-                            ? isZh
-                              ? "源文件离线"
-                              : "Source offline"
-                            : isZh
-                              ? "外部 CLI 实时同步中"
-                              : "Live external CLI sync active"
-                        }
-                        label={
-                          <Stack direction="row" spacing={0.7} alignItems="center">
-                            {isSyncingThisTask ? (
-                              <CircularProgress size={11} />
-                            ) : isWatching === false ? (
-                              <SyncRoundedIcon sx={{ fontSize: 13 }} />
-                            ) : (
-                              <Box
-                                sx={{
-                                  width: 7,
-                                  height: 7,
-                                  borderRadius: "50%",
-                                  flexShrink: 0,
-                                  bgcolor: isWatching ? "success.main" : "warning.main",
-                                  boxShadow: isWatching
-                                    ? "0 0 0 3px rgba(30, 142, 62, 0.2)"
-                                    : "none",
-                                  "@keyframes handoLivePulse": {
-                                    "0%, 100%": { opacity: 1, transform: "scale(1)" },
-                                    "50%": { opacity: 0.45, transform: "scale(0.85)" },
-                                  },
-                                  animation: isWatching
-                                    ? "handoLivePulse 2s ease-in-out infinite"
-                                    : "none",
-                                }}
-                              />
-                            )}
-                            <Box
-                              component="span"
-                              sx={{
-                                display:
-                                  isWatching === false
-                                    ? "inline"
-                                    : { xs: "none", lg: "inline" },
-                              }}
-                            >
-                              {isWatching === false
-                                ? isZh
-                                  ? "源文件离线"
-                                  : "Source offline"
-                                : isWatching
-                                  ? isZh
-                                    ? "实时同步"
-                                    : "Live sync"
-                                  : isZh
-                                    ? "同步中…"
-                                    : "Syncing…"}
-                            </Box>
-                          </Stack>
-                        }
-                        variant="outlined"
-                        sx={{
-                          height: 26,
-                          minWidth: 26,
-                          fontSize: 11.5,
-                          fontWeight: 500,
-                          flexShrink: 0,
-                          "& .MuiChip-label": {
-                            px:
-                              isWatching === false
-                                ? 1.05
-                                : { xs: 0.85, lg: 1.05 },
-                            display: "inline-flex",
-                            alignItems: "center",
-                          },
-                          borderColor: isWatching
-                            ? (t) =>
-                                t.palette.mode === "dark"
-                                  ? "rgba(52, 168, 83, 0.35)"
-                                  : "rgba(30, 142, 62, 0.28)"
-                            : "divider",
-                          bgcolor: isWatching
-                            ? (t) =>
-                                t.palette.mode === "dark"
-                                  ? "rgba(52, 168, 83, 0.12)"
-                                  : "rgba(30, 142, 62, 0.06)"
-                            : "background.paper",
-                          color: isWatching ? "success.main" : "text.secondary",
-                        }}
-                      />
-                    </Tooltip>
-                  );
-                })()}
-
-                {!activeArenaGroup && currentSubagentSummary.total > 0 && (
-                  <Tooltip
-                    title={
-                      currentSubagentSummary.hasRunning
-                        ? isZh
-                          ? "点击展开子 Agent 协作面板并实时透视正在工作的子 Agent"
-                          : "Click to inspect active subagents in real time"
-                        : isZh
-                          ? "点击回顾该会话的子 Agent 工作轨迹"
-                          : "Click to review subagent execution timelines"
-                    }
-                  >
-                    <Chip
-                      size="small"
-                      clickable
-                      onClick={() => {
-                        setSubagentExpandSignal((v) => v + 1);
-                        const targetSubId = currentSubagentSummary.defaultInspectId;
-                        if (targetSubId) {
-                          handleInspectSubagent(selectedTask.id, targetSubId);
-                        }
-                      }}
-                      icon={
-                        currentSubagentSummary.hasRunning ? (
-                          <CircularProgress size={11} thickness={5} sx={{ ml: "6px !important" }} />
-                        ) : (
-                          <AccountTreeOutlinedIcon sx={{ fontSize: "14px !important" }} />
-                        )
-                      }
-                      label={
-                        currentSubagentSummary.hasRunning
-                          ? isZh
-                            ? `${currentSubagentSummary.runningCount} 个子 Agent 工作中`
-                            : `${currentSubagentSummary.runningCount} ${
-                                currentSubagentSummary.runningCount === 1 ? "Subagent" : "Subagents"
-                              } Active`
-                          : isZh
-                            ? `共 ${currentSubagentSummary.total} 个子 Agent`
-                            : `${currentSubagentSummary.total} ${
-                                currentSubagentSummary.total === 1 ? "Subagent" : "Subagents"
-                              }`
-                      }
-                      variant="outlined"
-                      sx={{
-                        height: 26,
-                        fontSize: 11.5,
-                        fontWeight: currentSubagentSummary.hasRunning ? 600 : 500,
-                        flexShrink: 0,
-                        borderColor: currentSubagentSummary.hasRunning
-                          ? (t) =>
-                              t.palette.mode === "dark"
-                                ? "rgba(138, 180, 248, 0.42)"
-                                : "rgba(26, 115, 232, 0.34)"
-                          : "divider",
-                        bgcolor: currentSubagentSummary.hasRunning
-                          ? (t) =>
-                              t.palette.mode === "dark"
-                                ? "rgba(138, 180, 248, 0.14)"
-                                : "rgba(26, 115, 232, 0.08)"
-                          : "background.paper",
-                        color: currentSubagentSummary.hasRunning
-                          ? "primary.main"
-                          : "text.secondary",
-                      }}
-                    />
-                  </Tooltip>
-                )}
               </Stack>
             )}
 
@@ -3795,16 +3474,6 @@ export function App() {
               </Button>
             </Tooltip>
 
-            <Tooltip title={isZh ? "键盘快捷键一览 (?)" : "Keyboard Shortcuts (?)"}>
-              <IconButton
-                size="small"
-                onClick={() => setShortcutsOpen(true)}
-                sx={{ flexShrink: 0 }}
-              >
-                <KeyboardRoundedIcon fontSize="small" />
-              </IconButton>
-            </Tooltip>
-
             <Tooltip title={isZh ? "使用指南" : "Quick Guide"}>
               <IconButton size="small" onClick={() => setGuideOpen(true)} sx={{ flexShrink: 0 }}>
                 <HelpOutlineRoundedIcon fontSize="small" />
@@ -3845,52 +3514,6 @@ export function App() {
             </Tooltip>
           </Toolbar>
         </AppBar>
-
-        <Menu
-          anchorEl={harnessMenuAnchor}
-          open={Boolean(harnessMenuAnchor)}
-          onClose={() => setHarnessMenuAnchor(null)}
-          slotProps={{ paper: { sx: { borderRadius: "14px", mt: 0.75, minWidth: 200 } } }}
-        >
-          {harnesses
-            .filter((h) => h.installed)
-            .map((h) => {
-              const acc = HARNESS_ACCENTS[h.id] ?? HARNESS_ACCENTS.custom;
-              return (
-                <MenuItem
-                  key={h.id}
-                  selected={h.id === selectedTask?.activeHarnessId}
-                  onClick={() => void handleSwitchHarness(h.id)}
-                >
-                  <Stack direction="row" spacing={1.25} alignItems="center" sx={{ width: "100%" }}>
-                    <Avatar
-                      sx={{
-                        width: 22,
-                        height: 22,
-                        fontSize: 10,
-                        fontWeight: 700,
-                        bgcolor: acc.bg,
-                        color: acc.fg,
-                      }}
-                    >
-                      {acc.short}
-                    </Avatar>
-                    <Typography variant="body2" sx={{ flex: 1 }}>
-                      {h.descriptor.displayName}
-                    </Typography>
-                    <Box
-                      sx={{
-                        width: 7,
-                        height: 7,
-                        borderRadius: "50%",
-                        bgcolor: "success.main",
-                      }}
-                    />
-                  </Stack>
-                </MenuItem>
-              );
-            })}
-        </Menu>
 
         {/* Main 3-region studio layout with unified width+margin transitions (zero center snap) */}
         <Box
@@ -4098,7 +3721,8 @@ export function App() {
                   quotas={quotas}
                   tasks={tasks}
                   runningTaskIds={runningTaskIds}
-                  subagentsByTask={subagentsByTask}
+                  subagentsByTask={currentTurnSubagentsByTask}
+                  latestTimestampByTask={latestTimestampByTask}
                   forkGroups={forkGroups}
                   recentWorkspaces={recentWorkspaces}
                   activeTask={selectedTask}
@@ -4118,11 +3742,13 @@ export function App() {
                       setForkOpen(true);
                     }
                   }}
-                  onOpenShortcuts={() => setShortcutsOpen(true)}
                   onOpenQuotas={handleOpenQuotas}
                   onResumeActiveTask={
                     selectedTask ? () => setOverviewOpen(false) : undefined
                   }
+                  onSelectTask={handleSelectTask}
+                  onTogglePinTask={(id) => void handleTogglePinTask(id)}
+                  onOpenCommandPalette={() => setCommandPaletteOpen(true)}
                 />
               </Paper>
             ) : (
@@ -4650,7 +4276,7 @@ export function App() {
                 )}
               </Box>
 
-              {/* Live Parallel Subagent Collaboration Bar (0px when session has no subagents) */}
+              {/* Live Parallel Subagent Collaboration Bar (current turn only; 0px when current turn has no subagents) */}
               {selectedTask && currentSubagents.length > 0 && (
                 <SubagentActivityBar
                   taskId={selectedTask.id}
@@ -4660,13 +4286,12 @@ export function App() {
                       ? inspectorState.subagentId
                       : null
                   }
-                  expandSignal={subagentExpandSignal}
                   onInspectSubagent={(subId) => handleInspectSubagent(selectedTask.id, subId)}
                   isZh={isZh}
                 />
               )}
 
-              {/* Isolated composer with per-session drafts, slash templates, @file mentions, and stable props */}
+              {/* Isolated composer with per-session drafts, inline model selector, slash templates, @file mentions, and stable props */}
               <ChatComposer
                 taskId={selectedTask?.id ?? ""}
                 workspacePath={
@@ -4681,6 +4306,12 @@ export function App() {
                 harnessLabel={
                   selectedTask ? getHarnessLabel(selectedTask.activeHarnessId) : "Agent"
                 }
+                modelLabel={selectedTask ? activeModelLabel : undefined}
+                selectedModelValue={selectedModelValue}
+                defaultModel={activeHarnessDetection?.defaultModel}
+                availableModels={activeHarnessDetection?.discoveredModels}
+                onSelectModel={handleSelectCurrentTaskModel}
+                onOpenModelSettings={handleOpenModelSettings}
                 queuedItems={currentQueuedItems}
                 promptTemplates={promptTemplates}
                 externalDraftSignal={composerDraftSignal}
@@ -5294,17 +4925,6 @@ export function App() {
             <LazyGuideDialog
               open={guideOpen}
               onClose={() => setGuideOpen(false)}
-              onOpenShortcuts={() => setShortcutsOpen(true)}
-              isZh={isZh}
-            />
-          </Suspense>
-        )}
-
-        {shortcutsOpen && (
-          <Suspense fallback={null}>
-            <LazyShortcutsDialog
-              open={shortcutsOpen}
-              onClose={() => setShortcutsOpen(false)}
               isZh={isZh}
             />
           </Suspense>
@@ -5415,7 +5035,6 @@ export function App() {
               onToggleTheme={() => setThemeMode((v) => (v === "light" ? "dark" : "light"))}
               onToggleLocale={() => setLocale((v) => (v === "zh" ? "en" : "zh"))}
               onOpenGuide={() => setGuideOpen(true)}
-              onOpenShortcuts={() => setShortcutsOpen(true)}
               onOpenOverview={handleOpenOverview}
               focusSignal={commandPaletteFocusSignal}
               onJumpToSearchHit={handleJumpToSearchHit}
@@ -5440,7 +5059,7 @@ export function App() {
                   tasks.find((t) => t.id === inspectorState.taskId)?.title
                 }
                 subagentId={inspectorState.subagentId}
-                subagents={subagentsByTask[inspectorState.taskId] ?? EMPTY_SUBAGENTS}
+                subagents={currentTurnSubagentsByTask[inspectorState.taskId] ?? EMPTY_SUBAGENTS}
                 harnessModels={harnessModels}
                 wsConnected={wsConnected}
                 sendWs={sendWs}

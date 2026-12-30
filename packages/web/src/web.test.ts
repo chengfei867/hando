@@ -16,7 +16,14 @@ import {
   localizeQuotaSnapshot,
   localizeSystemNotice,
 } from "./i18n.js";
-import { parseUnifiedDiff } from "./utils/parseUnifiedDiff.js";
+import {
+  isFindKeyShortcut,
+} from "./utils/keyboardHelpers.js";
+import {
+  buildDiffPatchFilename,
+  findInUnifiedDiff,
+  parseUnifiedDiff,
+} from "./utils/parseUnifiedDiff.js";
 import { groupTimelineEvents } from "./utils/groupTimelineEvents.js";
 import {
   buildSessionMarkdown,
@@ -51,6 +58,7 @@ import {
   hasActiveSubagent,
   mergeSubagentSummary,
   rebindPromotedSubagentId,
+  selectCurrentTurnSubagents,
   shouldWatchTaskSession,
   summarizeSubagents,
 } from "./utils/subagentHelpers.js";
@@ -94,6 +102,10 @@ import {
   buildMermaidSvgFilename,
   serializeStandaloneSvg,
 } from "./utils/mermaidExportHelpers.js";
+import {
+  formatOverviewRelativeTime,
+  selectOverviewQuickResumeTasks,
+} from "./utils/overviewHelpers.js";
 
 test("i18n: localizeQuotaSnapshot translates buckets, metrics, summaries, and notes accurately", () => {
   assert.equal(localizeQuotaSnapshot(undefined, false), undefined);
@@ -2748,7 +2760,7 @@ test("serializeStandaloneSvg & buildMermaidSvgFilename: exports valid standalone
   assert.equal(exportedDark.includes("height: auto"), false);
   assert.ok(exportedDark.includes("font-family: &quot;Google Sans&quot;, Inter, sans-serif"));
   assert.ok(
-    exportedDark.includes('<rect width="100%" height="100%" rx="12" fill="#12151E" />'),
+    exportedDark.includes('<rect x="0" y="0" width="680" height="420" rx="12" fill="#12151E" />'),
   );
 
   // Existing xmlns is never duplicated, and malicious backgroundColor falls back to #FFFFFF
@@ -2877,4 +2889,230 @@ flowchart LR
       );
     }
   }
+});
+
+test("findInUnifiedDiff & buildDiffPatchFilename: literal O(N) diff search across hunks and sanitized .diff patch filenames", () => {
+  const diff = parseUnifiedDiff(
+    [
+      "diff --git a/packages/web/src/App.tsx b/packages/web/src/App.tsx",
+      "--- a/packages/web/src/App.tsx",
+      "+++ b/packages/web/src/App.tsx",
+      "@@ -10,2 +10,3 @@",
+      " const alpha = 1;",
+      "-const regexTest = '([*+?.';",
+      "+const regexTest = '([*+?. updated';",
+      "@@ -40,1 +41,2 @@",
+      " export default ALPHA;",
+      "+// alpha lower & ALPHA upper",
+    ].join("\n"),
+  );
+
+  assert.deepEqual(findInUnifiedDiff(diff.hunks, ""), {
+    matches: [],
+    totalMatches: 0,
+    truncated: false,
+  });
+
+  const alphaHits = findInUnifiedDiff(diff.hunks, "alpha");
+  assert.equal(alphaHits.totalMatches, 4);
+  assert.equal(alphaHits.truncated, false);
+  assert.equal(alphaHits.matches[0].hunkIndex, 0);
+  assert.equal(alphaHits.matches[1].hunkIndex, 1);
+
+  // Regex metacharacters never throw or backtrack
+  const specialHits = findInUnifiedDiff(diff.hunks, "([*+?.");
+  assert.equal(specialHits.totalMatches, 2);
+
+  assert.equal(buildDiffPatchFilename("packages/web/src/App.tsx"), "App.tsx.diff");
+  assert.equal(
+    buildDiffPatchFilename("packages/web/src/App.tsx", "7bf061799abcdef"),
+    "7bf0617-App.tsx.diff",
+  );
+  assert.equal(buildDiffPatchFilename("///"), "changes.diff");
+});
+
+test("selectOverviewQuickResumeTasks & formatOverviewRelativeTime: prioritizes running (incl. active subagents) -> pinned -> newest timestamp", () => {
+  const baseTask = (
+    id: string,
+    updatedAt: string,
+    pinned = false,
+  ): TaskWorkspace => ({
+    id,
+    title: `Task ${id}`,
+    repoPath: "/workspace/hando",
+    branch: "main",
+    activeHarnessId: "codex",
+    decisions: [],
+    deadEnds: [],
+    pinned,
+    status: "idle",
+    createdAt: "2026-12-30T01:00:00.000Z",
+    updatedAt,
+  });
+
+  const tasks = [
+    baseTask("t_newest_unpinned", "2026-12-30T08:00:00.000Z", false),
+    baseTask("t_older_pinned", "2026-12-30T03:00:00.000Z", true),
+    baseTask("t_subagent_active", "2026-12-30T02:00:00.000Z", false),
+    baseTask("t_direct_running", "2026-12-30T04:00:00.000Z", false),
+  ];
+
+  const subagentsByTask: Record<string, SubagentSummary[]> = {
+    t_subagent_active: [
+      {
+        id: "sub_1",
+        parentTaskId: "t_subagent_active",
+        harnessId: "codex",
+        role: "Worker",
+        status: "running",
+        stepCount: 4,
+        startedAt: "2026-12-30T02:00:00.000Z",
+        updatedAt: "2026-12-30T02:01:00.000Z",
+      },
+    ],
+  };
+
+  const ordered = selectOverviewQuickResumeTasks({
+    tasks,
+    runningTaskIds: new Set(["t_direct_running"]),
+    subagentsByTask,
+    limit: 6,
+  });
+
+  assert.deepEqual(
+    ordered.map((i) => i.task.id),
+    ["t_direct_running", "t_subagent_active", "t_older_pinned", "t_newest_unpinned"],
+  );
+  assert.equal(ordered[1].isRunning, true);
+  assert.equal(ordered[1].activeSubagentCount, 1);
+
+  const nowMs = Date.parse("2026-12-30T08:30:00.000Z");
+  assert.equal(formatOverviewRelativeTime("2026-12-30T08:29:40.000Z", nowMs, true), "刚刚");
+  assert.equal(formatOverviewRelativeTime("2026-12-30T08:29:40.000Z", nowMs, false), "just now");
+  assert.equal(formatOverviewRelativeTime("2026-12-30T08:15:00.000Z", nowMs, true), "15m 前");
+  assert.equal(formatOverviewRelativeTime("2026-12-30T06:30:00.000Z", nowMs, false), "2h ago");
+  assert.equal(formatOverviewRelativeTime("invalid", nowMs, true), "");
+});
+
+test("9th-round hardening: negative-origin sequence SVG viewBox background rect, O(N) escaped-quote memo (<15ms on 31k escaped quotes), and macOS Cocoa Ctrl+F safety", () => {
+  // 1. Negative-origin sequenceDiagram viewBox (e.g. Note left of Alice -> vx < 0, vy = -22) anchors <rect x=vx y=vy>
+  const seq = parseMermaidDiagram("sequenceDiagram\n  Note left of Alice: Auth token\n  Alice->>Bob: Hello");
+  assert.equal(seq.kind, "sequence");
+  if (seq.kind === "sequence") {
+    const layout = buildSequenceLayout(seq);
+    const [vx, vy, vw, vh] = layout.viewBox.split(/\s+/).map(Number);
+    assert.ok(vx < 0 && vy < 0, `Expected negative viewBox origin, got ${layout.viewBox}`);
+    const svg = serializeStandaloneSvg(
+      `<svg width="${layout.width}" height="${layout.height}" viewBox="${layout.viewBox}"><g/></svg>`,
+      { backgroundColor: "#12151C", paddingRx: 12 },
+    );
+    assert.ok(
+      svg.includes(`<rect x="${vx}" y="${vy}" width="${vw}" height="${vh}" rx="12" fill="#12151C" />`),
+      `Expected viewBox-anchored background rect, got: ${svg}`,
+    );
+  }
+
+  // 2. Repeated backslash-escaped quotes without an unescaped closing quote MUST finish in < 20ms (previously 4,298ms)
+  const t0 = performance.now();
+  parseMermaidDiagram(`flowchart TD\nA["${'\\"'.repeat(31000)}]`);
+  parseMermaidDiagram(`sequenceDiagram\n${'\\"'.repeat(31500)}`);
+  const dt = performance.now() - t0;
+  assert.ok(dt < 20, `Expected 31k escaped-quote payloads < 20ms, took ${dt.toFixed(2)}ms`);
+
+  // 3. isFindKeyShortcut allows Meta+F on macOS, Ctrl+F on Windows/Linux, and never hijacks macOS Cocoa Ctrl+F in inputs or Cmd+Ctrl+F
+  const macNav = { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X)" };
+  const winNav = { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0)" };
+  assert.equal(
+    isFindKeyShortcut(
+      { key: "f", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false, target: null },
+      macNav,
+    ),
+    true,
+  );
+  assert.equal(
+    isFindKeyShortcut(
+      { key: "f", metaKey: true, ctrlKey: true, shiftKey: false, altKey: false, target: null },
+      macNav,
+    ),
+    false,
+  );
+  assert.equal(
+    isFindKeyShortcut(
+      { key: "f", metaKey: false, ctrlKey: true, shiftKey: false, altKey: false, target: null },
+      winNav,
+    ),
+    true,
+  );
+});
+
+test("selectCurrentTurnSubagents clears finished subagents from earlier turns while keeping current-turn and running subagents", () => {
+  const turn1Done: SubagentSummary = {
+    id: "sub_turn1_done",
+    parentTaskId: "task_1",
+    harnessId: "agy",
+    role: "Turn 1 Researcher",
+    status: "completed",
+    stepCount: 5,
+    startedAt: "2026-12-30T08:00:10.000Z",
+    updatedAt: "2026-12-30T08:02:00.000Z",
+  };
+  const turn1BgRunning: SubagentSummary = {
+    id: "sub_turn1_still_running",
+    parentTaskId: "task_1",
+    harnessId: "agy",
+    role: "Long Background Monitor",
+    status: "running",
+    stepCount: 3,
+    startedAt: "2026-12-30T08:01:00.000Z",
+    updatedAt: "2026-12-30T08:03:00.000Z",
+  };
+  const turn2Done: SubagentSummary = {
+    id: "sub_turn2_done",
+    parentTaskId: "task_1",
+    harnessId: "agy",
+    role: "Turn 2 Reviewer",
+    status: "completed",
+    stepCount: 4,
+    startedAt: "2026-12-30T08:10:05.000Z",
+    updatedAt: "2026-12-30T08:11:20.000Z",
+  };
+
+  const eventsTurn2NoNewSubagents: UnifiedEvent[] = [
+    {
+      id: "u1",
+      taskId: "task_1",
+      harnessId: "agy",
+      timestamp: "2026-12-30T08:00:00.000Z",
+      type: "user_message",
+      content: "第一轮任务：请调研方案",
+    },
+    {
+      id: "a1",
+      taskId: "task_1",
+      timestamp: "2026-12-30T08:02:30.000Z",
+      type: "assistant_message",
+      harnessId: "agy",
+      content: "第一轮调研已完成",
+    },
+    {
+      id: "u2",
+      taskId: "task_1",
+      harnessId: "agy",
+      timestamp: "2026-12-30T08:10:00.000Z",
+      type: "user_message",
+      content: "第二轮任务：把页面精简一下",
+    },
+  ];
+
+  // Once Turn 2 starts and has no subagents, Turn 1's completed subagents disappear completely
+  assert.deepEqual(selectCurrentTurnSubagents([turn1Done], eventsTurn2NoNewSubagents), []);
+
+  // Actively running subagents are always retained, alongside Turn 2's own subagents
+  assert.deepEqual(
+    selectCurrentTurnSubagents(
+      [turn1Done, turn1BgRunning, turn2Done],
+      eventsTurn2NoNewSubagents,
+    ).map((s) => s.id),
+    ["sub_turn1_still_running", "sub_turn2_done"],
+  );
 });

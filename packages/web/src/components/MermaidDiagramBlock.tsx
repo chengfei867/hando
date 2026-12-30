@@ -847,7 +847,7 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
       if (!rawOuterHtml) return;
 
       const standaloneSvg = serializeStandaloneSvg(rawOuterHtml, {
-        backgroundColor: isDark ? "#12151E" : "#FFFFFF",
+        backgroundColor: palette.canvasBg,
         paddingRx: 12,
       });
       const blob = new Blob([standaloneSvg], { type: "image/svg+xml;charset=utf-8" });

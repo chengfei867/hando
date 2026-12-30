@@ -904,3 +904,165 @@ test("Background keep-alive monitor after session_unwatch, plus Codex spawn_agen
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("discoverTaskSubagents({ currentTurnOnly: true }) drops earlier-turn finished subagents across agy, codex, and claude-code while preserving full history by default", () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "hando-subagent-current-turn-"));
+  const prevAgyEnv = process.env.HANDO_AGY_BRAIN_DIRS;
+  const brainDir = join(tempRoot, "brain");
+  process.env.HANDO_AGY_BRAIN_DIRS = brainDir;
+
+  try {
+    // 1. Antigravity multi-turn transcript: Turn 1 spawned sub_old (completed), Turn 2 has no subagents
+    const makeAgyLog = (cid: string): string => {
+      const dir = join(brainDir, cid, ".system_generated", "logs");
+      mkdirSync(dir, { recursive: true });
+      return join(dir, "transcript.jsonl");
+    };
+    const agyParentLog = makeAgyLog("agy-parent-turns");
+    const agySubOldLog = makeAgyLog("agy-sub-old");
+    writeFileSync(
+      agySubOldLog,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: "SYSTEM",
+          type: "SYSTEM_MESSAGE",
+          created_at: "2026-12-30T08:00:11Z",
+          content: "<SYSTEM_MESSAGE>\n[Message] sender=agy-parent-turns content=请执行第一轮调研\n</SYSTEM_MESSAGE>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-30T08:01:00Z",
+          content: "旧轮次子任务已完成",
+        }),
+      ].join("\n") + "\n",
+      "utf-8",
+    );
+    writeFileSync(
+      agyParentLog,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: "2026-12-30T08:00:00Z",
+          user_input: "第一轮请求",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-30T08:00:10Z",
+          tool_calls: [
+            {
+              id: "call_1",
+              name: "invoke_subagent",
+              args: { Role: "Old Worker", TypeName: "research", Prompt: "调研" },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "GENERIC",
+          created_at: "2026-12-30T08:00:11Z",
+          content: `Created the following subagent:\n${JSON.stringify({ conversationId: "agy-sub-old", logAbsoluteUri: pathToFileURL(agySubOldLog).href })}`,
+        }),
+        JSON.stringify({
+          step_index: 5,
+          type: "USER_INPUT",
+          created_at: "2026-12-30T08:20:00Z",
+          user_input: "第二轮请求：精简页面",
+        }),
+        JSON.stringify({
+          step_index: 6,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-30T08:20:05Z",
+          content: "已完成精简",
+        }),
+      ].join("\n") + "\n",
+      "utf-8",
+    );
+
+    const agyTask: TaskWorkspace = {
+      id: "task_agy_turns",
+      title: "AGY Multi-Turn",
+      repoPath: tempRoot,
+      activeHarnessId: "agy",
+      nativeSessionIds: { agy: "agy-parent-turns" },
+      importedFrom: { harnessId: "agy", sessionId: "agy-parent-turns", sourcePath: agyParentLog },
+      status: "idle",
+      decisions: [],
+      deadEnds: [],
+      createdAt: "2026-12-30T08:00:00Z",
+      updatedAt: "2026-12-30T08:20:05Z",
+    };
+
+    assert.equal(discoverTaskSubagents(agyTask).length, 1);
+    assert.equal(discoverTaskSubagents(agyTask, { currentTurnOnly: true }).length, 0);
+
+    // 2. Claude Code multi-turn transcript: Turn 1 had Task tool + tool_result, Turn 2 real user prompt has no subagents
+    const claudeLog = join(tempRoot, "claude-turns.jsonl");
+    writeFileSync(
+      claudeLog,
+      [
+        JSON.stringify({
+          type: "user",
+          timestamp: "2026-12-30T08:00:00Z",
+          message: { role: "user", content: "第一轮 Claude 请求" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-12-30T08:00:05Z",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "toolu_old_sub",
+                name: "Task",
+                input: { description: "Old Claude Subagent", subagent_type: "Explore", prompt: "Inspect" },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          timestamp: "2026-12-30T08:00:20Z",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "toolu_old_sub", content: "Done old subagent" }],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          timestamp: "2026-12-30T08:25:00Z",
+          message: { role: "user", content: "第二轮 Claude 请求（无子 Agent）" },
+        }),
+      ].join("\n") + "\n",
+      "utf-8",
+    );
+
+    const claudeTask: TaskWorkspace = {
+      id: "task_claude_turns",
+      title: "Claude Multi-Turn",
+      repoPath: tempRoot,
+      activeHarnessId: "claude-code",
+      nativeSessionIds: { "claude-code": "claude-turns" },
+      importedFrom: { harnessId: "claude-code", sessionId: "claude-turns", sourcePath: claudeLog },
+      status: "idle",
+      decisions: [],
+      deadEnds: [],
+      createdAt: "2026-12-30T08:00:00Z",
+      updatedAt: "2026-12-30T08:25:05Z",
+    };
+
+    assert.equal(discoverTaskSubagents(claudeTask).length, 1);
+    assert.equal(discoverTaskSubagents(claudeTask, { currentTurnOnly: true }).length, 0);
+  } finally {
+    if (prevAgyEnv === undefined) {
+      delete process.env.HANDO_AGY_BRAIN_DIRS;
+    } else {
+      process.env.HANDO_AGY_BRAIN_DIRS = prevAgyEnv;
+    }
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
