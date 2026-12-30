@@ -691,3 +691,61 @@ export function parseGotoLineInput(
     ...(norm.endLine !== undefined ? { endLine: norm.endLine } : {}),
   };
 }
+
+export interface InFileCodeMatch {
+  lineNumber: number;
+  colStart: number;
+  colEnd: number;
+}
+
+/**
+ * Pure O(N) literal case-insensitive substring search across source file lines.
+ * Never constructs a `RegExp` from `rawQuery` (safe on `(`, `[`, `*`, `\`, etc.) and caps
+ * stored match objects at `maxMatches` (`500` by default) while computing `totalMatches` and `truncated`.
+ */
+export function findInFileCodeMatches(
+  lines: string[],
+  rawQuery: string,
+  maxMatches = 500,
+): { matches: InFileCodeMatch[]; totalMatches: number; truncated: boolean } {
+  if (!rawQuery || rawQuery.length === 0 || lines.length === 0) {
+    return { matches: [], totalMatches: 0, truncated: false };
+  }
+
+  const needle = rawQuery.toLowerCase();
+  const needleLen = needle.length;
+  if (needleLen === 0) {
+    return { matches: [], totalMatches: 0, truncated: false };
+  }
+
+  const step = Math.max(1, needleLen);
+  const cap = Math.max(0, Math.floor(maxMatches));
+  const matches: InFileCodeMatch[] = [];
+  let totalMatches = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line || line.length < needleLen) continue;
+    const lowerLine = line.toLowerCase();
+    let fromIdx = 0;
+    let idx = lowerLine.indexOf(needle, fromIdx);
+    while (idx !== -1) {
+      totalMatches += 1;
+      if (matches.length < cap) {
+        matches.push({
+          lineNumber: i + 1,
+          colStart: idx,
+          colEnd: idx + needleLen,
+        });
+      }
+      fromIdx = idx + step;
+      idx = lowerLine.indexOf(needle, fromIdx);
+    }
+  }
+
+  return {
+    matches,
+    totalMatches,
+    truncated: totalMatches > cap,
+  };
+}

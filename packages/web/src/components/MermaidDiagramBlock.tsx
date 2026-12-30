@@ -1,11 +1,28 @@
-import { memo, useCallback, useEffect, useId, useMemo, useState } from "react";
-import { Box, Button, IconButton, Stack, Tooltip, Typography, useTheme } from "@mui/material";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  Box,
+  Button,
+  Dialog,
+  IconButton,
+  type PaperProps,
+  Stack,
+  Tooltip,
+  Typography,
+  useTheme,
+} from "@mui/material";
 import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
 import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import CodeRoundedIcon from "@mui/icons-material/CodeRounded";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
+import OpenInFullRoundedIcon from "@mui/icons-material/OpenInFullRounded";
 import RemoveRoundedIcon from "@mui/icons-material/RemoveRounded";
+import {
+  buildMermaidSvgFilename,
+  serializeStandaloneSvg,
+} from "../utils/mermaidExportHelpers.js";
 import { parseMermaidDiagram } from "../utils/mermaidParser.js";
 import {
   buildFlowchartLayout,
@@ -25,6 +42,10 @@ export interface MermaidDiagramBlockProps {
 const ZOOM_MIN = 60;
 const ZOOM_MAX = 160;
 const ZOOM_STEP = 20;
+
+const LIGHTBOX_ZOOM_MIN = 50;
+const LIGHTBOX_ZOOM_MAX = 250;
+const LIGHTBOX_ZOOM_STEP = 25;
 
 const DIAGRAM_FONT_FAMILY =
   '"Plus Jakarta Sans", "PingFang SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif';
@@ -140,10 +161,10 @@ function FlowchartSvg({
   const scaledH = Math.round(layout.height * (zoom / 100));
 
   const svgStyle: React.CSSProperties =
-    zoom === 100
+    zoom <= 100
       ? {
           display: "block",
-          maxWidth: "100%",
+          maxWidth: `${zoom}%`,
           height: "auto",
           fontFamily: DIAGRAM_FONT_FAMILY,
         }
@@ -476,10 +497,10 @@ function SequenceSvg({
   }
 
   const svgStyle: React.CSSProperties =
-    zoom === 100
+    zoom <= 100
       ? {
           display: "block",
-          maxWidth: "100%",
+          maxWidth: `${zoom}%`,
           height: "auto",
           fontFamily: DIAGRAM_FONT_FAMILY,
         }
@@ -773,7 +794,12 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
 
   const [tab, setTab] = useState<"diagram" | "source">("diagram");
   const [zoom, setZoom] = useState<number>(100);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [lightboxZoom, setLightboxZoom] = useState<number>(100);
   const [copied, setCopied] = useState(false);
+
+  const svgContainerRef = useRef<HTMLDivElement | null>(null);
+  const lightboxSvgContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!copied) return;
@@ -790,6 +816,11 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
     setCopied(true);
   }, [code, onCopy]);
 
+  const handleOpenLightbox = useCallback(() => {
+    setLightboxZoom(100);
+    setLightboxOpen(true);
+  }, []);
+
   const rendered = useMemo(() => {
     try {
       const parsed = parseMermaidDiagram(code);
@@ -804,6 +835,34 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
       return { kind: "unsupported" as const };
     }
   }, [code]);
+
+  const handleExportSvg = useCallback(
+    (source: "card" | "lightbox") => {
+      if (rendered.kind === "unsupported") return;
+      const container =
+        source === "lightbox"
+          ? (lightboxSvgContainerRef.current ?? svgContainerRef.current)
+          : svgContainerRef.current;
+      const rawOuterHtml = container?.querySelector("svg")?.outerHTML;
+      if (!rawOuterHtml) return;
+
+      const standaloneSvg = serializeStandaloneSvg(rawOuterHtml, {
+        backgroundColor: isDark ? "#12151E" : "#FFFFFF",
+        paddingRx: 12,
+      });
+      const blob = new Blob([standaloneSvg], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = buildMermaidSvgFilename(rendered.kind);
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+    },
+    [isDark, rendered.kind],
+  );
 
   // Graceful fallback: render standard Mermaid code block without broken graphics
   if (rendered.kind === "unsupported") {
@@ -971,67 +1030,129 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
           </Button>
         </Stack>
 
-        <Stack direction="row" spacing={0.5} alignItems="center" sx={{ ml: "auto" }}>
+        <Stack
+          direction="row"
+          alignItems="center"
+          useFlexGap
+          sx={{
+            ml: "auto",
+            columnGap: 0.5,
+            rowGap: 0.4,
+            flexWrap: "wrap",
+          }}
+        >
           {tab === "diagram" && (
-            <Stack
-              direction="row"
-              spacing={0.2}
-              alignItems="center"
-              sx={{
-                px: 0.35,
-                py: 0.15,
-                borderRadius: "999px",
-                border: "1px solid",
-                borderColor: "divider",
-                bgcolor: "background.paper",
-              }}
-            >
-              <Tooltip title={isZh ? "缩小" : "Zoom out"}>
-                <span>
-                  <IconButton
-                    size="small"
-                    disabled={zoom <= ZOOM_MIN}
-                    aria-label={isZh ? "缩小图表" : "Zoom out"}
-                    onClick={() => setZoom((z) => Math.max(ZOOM_MIN, z - ZOOM_STEP))}
-                    sx={{ p: 0.25 }}
-                  >
-                    <RemoveRoundedIcon sx={{ fontSize: 14 }} />
-                  </IconButton>
-                </span>
-              </Tooltip>
+            <>
+              <Stack
+                direction="row"
+                spacing={0.2}
+                alignItems="center"
+                sx={{
+                  px: 0.35,
+                  py: 0.15,
+                  borderRadius: "999px",
+                  border: "1px solid",
+                  borderColor: "divider",
+                  bgcolor: "background.paper",
+                }}
+              >
+                <Tooltip title={isZh ? "缩小" : "Zoom out"}>
+                  <span>
+                    <IconButton
+                      size="small"
+                      disabled={zoom <= ZOOM_MIN}
+                      aria-label={isZh ? "缩小图表" : "Zoom out"}
+                      onClick={() => setZoom((z) => Math.max(ZOOM_MIN, z - ZOOM_STEP))}
+                      sx={{ p: 0.25 }}
+                    >
+                      <RemoveRoundedIcon sx={{ fontSize: 14 }} />
+                    </IconButton>
+                  </span>
+                </Tooltip>
 
-              <Tooltip title={isZh ? "重置为 100%" : "Reset to 100%"}>
-                <Button
+                <Tooltip title={isZh ? "重置为 100%" : "Reset to 100%"}>
+                  <Button
+                    size="small"
+                    onClick={() => setZoom(100)}
+                    sx={{
+                      minWidth: 42,
+                      height: 20,
+                      px: 0.5,
+                      fontSize: 11,
+                      fontFamily: '"JetBrains Mono", monospace',
+                      color: "text.secondary",
+                      borderRadius: "6px",
+                    }}
+                  >
+                    {zoom}%
+                  </Button>
+                </Tooltip>
+
+                <Tooltip title={isZh ? "放大" : "Zoom in"}>
+                  <span>
+                    <IconButton
+                      size="small"
+                      disabled={zoom >= ZOOM_MAX}
+                      aria-label={isZh ? "放大图表" : "Zoom in"}
+                      onClick={() => setZoom((z) => Math.min(ZOOM_MAX, z + ZOOM_STEP))}
+                      sx={{ p: 0.25 }}
+                    >
+                      <AddRoundedIcon sx={{ fontSize: 14 }} />
+                    </IconButton>
+                  </span>
+                </Tooltip>
+              </Stack>
+
+              <Tooltip title={isZh ? "导出 SVG 矢量图" : "Export SVG"}>
+                <IconButton
                   size="small"
-                  onClick={() => setZoom(100)}
+                  data-hando-mermaid-export="svg"
+                  aria-label={isZh ? "导出 SVG 矢量图" : "Export SVG"}
+                  onClick={() => handleExportSvg("card")}
                   sx={{
-                    minWidth: 42,
-                    height: 20,
-                    px: 0.5,
-                    fontSize: 11,
-                    fontFamily: '"JetBrains Mono", monospace',
+                    width: 24,
+                    height: 24,
+                    p: 0.35,
                     color: "text.secondary",
-                    borderRadius: "6px",
+                    border: "1px solid",
+                    borderColor: "divider",
+                    bgcolor: "background.paper",
+                    "&:hover": {
+                      color: "primary.main",
+                      borderColor: "primary.main",
+                      bgcolor: "background.paper",
+                    },
                   }}
                 >
-                  {zoom}%
-                </Button>
+                  <FileDownloadOutlinedIcon sx={{ fontSize: 15 }} />
+                </IconButton>
               </Tooltip>
 
-              <Tooltip title={isZh ? "放大" : "Zoom in"}>
-                <span>
-                  <IconButton
-                    size="small"
-                    disabled={zoom >= ZOOM_MAX}
-                    aria-label={isZh ? "放大图表" : "Zoom in"}
-                    onClick={() => setZoom((z) => Math.min(ZOOM_MAX, z + ZOOM_STEP))}
-                    sx={{ p: 0.25 }}
-                  >
-                    <AddRoundedIcon sx={{ fontSize: 14 }} />
-                  </IconButton>
-                </span>
+              <Tooltip title={isZh ? "全屏放大查看" : "Fullscreen view"}>
+                <IconButton
+                  size="small"
+                  data-hando-mermaid-fullscreen="open"
+                  aria-label={isZh ? "全屏放大查看" : "Fullscreen view"}
+                  onClick={handleOpenLightbox}
+                  sx={{
+                    width: 24,
+                    height: 24,
+                    p: 0.35,
+                    color: "text.secondary",
+                    border: "1px solid",
+                    borderColor: "divider",
+                    bgcolor: "background.paper",
+                    "&:hover": {
+                      color: "primary.main",
+                      borderColor: "primary.main",
+                      bgcolor: "background.paper",
+                    },
+                  }}
+                >
+                  <OpenInFullRoundedIcon sx={{ fontSize: 14.5 }} />
+                </IconButton>
               </Tooltip>
-            </Stack>
+            </>
           )}
 
           <Tooltip title={copied ? (isZh ? "已复制" : "Copied") : isZh ? "复制源码" : "Copy code"}>
@@ -1065,6 +1186,8 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
       {/* Card Content */}
       {tab === "diagram" ? (
         <Box
+          ref={svgContainerRef}
+          onDoubleClick={handleOpenLightbox}
           sx={{
             p: 1.5,
             overflow: "auto",
@@ -1072,6 +1195,7 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
             display: "flex",
             justifyContent: "safe center",
             alignItems: "flex-start",
+            cursor: "zoom-in",
           }}
         >
           {rendered.kind === "flowchart" ? (
@@ -1107,6 +1231,270 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
           <code>{code}</code>
         </Box>
       )}
+
+      {/* Fullscreen Lightbox Modal */}
+      <Dialog
+        open={lightboxOpen}
+        onClose={() => setLightboxOpen(false)}
+        maxWidth={false}
+        PaperProps={
+          {
+            "data-hando-mermaid-lightbox": "true",
+            sx: {
+              width: "min(94vw, 1480px)",
+              height: "min(88vh, 940px)",
+              borderRadius: "16px",
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+              bgcolor: palette.canvasBg,
+              backgroundImage: "none",
+              border: "1px solid",
+              borderColor: "divider",
+            },
+          } as PaperProps
+        }
+      >
+        {/* Lightbox Top Bar */}
+        <Stack
+          direction="row"
+          alignItems="center"
+          justifyContent="space-between"
+          useFlexGap
+          sx={{
+            px: 2,
+            py: 1.1,
+            columnGap: 1.25,
+            rowGap: 0.75,
+            flexWrap: "wrap",
+            bgcolor: isDark ? "rgba(255,255,255,0.035)" : "#EFF3FA",
+            borderBottom: "1px solid",
+            borderColor: "divider",
+            flexShrink: 0,
+          }}
+        >
+          <Stack direction="row" spacing={1} alignItems="center">
+            <Box
+              sx={{
+                width: 28,
+                height: 28,
+                borderRadius: "8px",
+                display: "grid",
+                placeItems: "center",
+                bgcolor: isDark ? "rgba(138,180,248,0.14)" : "rgba(26,115,232,0.09)",
+                color: "primary.main",
+                flexShrink: 0,
+              }}
+            >
+              <AccountTreeOutlinedIcon sx={{ fontSize: 16 }} />
+            </Box>
+            <Typography
+              variant="subtitle2"
+              sx={{
+                fontWeight: 650,
+                fontSize: 13.5,
+                color: "text.primary",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {rendered.kind === "flowchart"
+                ? isZh
+                  ? "架构流程图 · 全屏检视"
+                  : "Flowchart · Fullscreen"
+                : isZh
+                  ? "交互时序图 · 全屏检视"
+                  : "Sequence Diagram · Fullscreen"}
+            </Typography>
+          </Stack>
+
+          <Stack
+            direction="row"
+            alignItems="center"
+            useFlexGap
+            sx={{
+              ml: "auto",
+              columnGap: 0.85,
+              rowGap: 0.5,
+              flexWrap: "wrap",
+            }}
+          >
+            {/* Lightbox Zoom Pill (50% .. 250%, step 25%) */}
+            <Stack
+              direction="row"
+              spacing={0.25}
+              alignItems="center"
+              sx={{
+                px: 0.45,
+                py: 0.2,
+                borderRadius: "999px",
+                border: "1px solid",
+                borderColor: "divider",
+                bgcolor: "background.paper",
+              }}
+            >
+              <Tooltip title={isZh ? "缩小" : "Zoom out"}>
+                <span>
+                  <IconButton
+                    size="small"
+                    disabled={lightboxZoom <= LIGHTBOX_ZOOM_MIN}
+                    aria-label={isZh ? "缩小图表" : "Zoom out"}
+                    onClick={() =>
+                      setLightboxZoom((z) => Math.max(LIGHTBOX_ZOOM_MIN, z - LIGHTBOX_ZOOM_STEP))
+                    }
+                    sx={{ p: 0.35 }}
+                  >
+                    <RemoveRoundedIcon sx={{ fontSize: 15 }} />
+                  </IconButton>
+                </span>
+              </Tooltip>
+
+              <Tooltip title={isZh ? "重置为 100%" : "Reset to 100%"}>
+                <Button
+                  size="small"
+                  onClick={() => setLightboxZoom(100)}
+                  sx={{
+                    minWidth: 46,
+                    height: 22,
+                    px: 0.6,
+                    fontSize: 11.5,
+                    fontFamily: '"JetBrains Mono", monospace',
+                    color: "text.secondary",
+                    borderRadius: "6px",
+                  }}
+                >
+                  {lightboxZoom}%
+                </Button>
+              </Tooltip>
+
+              <Tooltip title={isZh ? "放大" : "Zoom in"}>
+                <span>
+                  <IconButton
+                    size="small"
+                    disabled={lightboxZoom >= LIGHTBOX_ZOOM_MAX}
+                    aria-label={isZh ? "放大图表" : "Zoom in"}
+                    onClick={() =>
+                      setLightboxZoom((z) => Math.min(LIGHTBOX_ZOOM_MAX, z + LIGHTBOX_ZOOM_STEP))
+                    }
+                    sx={{ p: 0.35 }}
+                  >
+                    <AddRoundedIcon sx={{ fontSize: 15 }} />
+                  </IconButton>
+                </span>
+              </Tooltip>
+            </Stack>
+
+            {/* Lightbox Export SVG Button */}
+            <Button
+              size="small"
+              variant="outlined"
+              color="inherit"
+              data-hando-mermaid-lightbox-export="svg"
+              onClick={() => handleExportSvg("lightbox")}
+              startIcon={<FileDownloadOutlinedIcon sx={{ fontSize: "15px !important" }} />}
+              sx={{
+                minWidth: 0,
+                height: 28,
+                px: 1.15,
+                fontSize: 12,
+                fontWeight: 550,
+                borderRadius: "999px",
+                borderColor: "divider",
+                bgcolor: "background.paper",
+                color: "text.primary",
+                whiteSpace: "nowrap",
+                "&:hover": {
+                  borderColor: "primary.main",
+                  color: "primary.main",
+                  bgcolor: "background.paper",
+                },
+              }}
+            >
+              {isZh ? "导出 SVG" : "Export SVG"}
+            </Button>
+
+            {/* Lightbox Copy Source Button */}
+            <Button
+              size="small"
+              variant="outlined"
+              color="inherit"
+              onClick={handleCopy}
+              startIcon={
+                copied ? (
+                  <CheckRoundedIcon sx={{ fontSize: "14px !important", color: "success.main" }} />
+                ) : (
+                  <ContentCopyRoundedIcon sx={{ fontSize: "14px !important" }} />
+                )
+              }
+              sx={{
+                minWidth: 0,
+                height: 28,
+                px: 1.15,
+                fontSize: 12,
+                fontWeight: 550,
+                borderRadius: "999px",
+                borderColor: "divider",
+                bgcolor: "background.paper",
+                color: copied ? "success.main" : "text.secondary",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {copied ? (isZh ? "已复制" : "Copied") : isZh ? "复制源码" : "Copy code"}
+            </Button>
+
+            {/* Lightbox Close Button */}
+            <Tooltip title={isZh ? "关闭 (Esc)" : "Close (Esc)"}>
+              <IconButton
+                size="small"
+                data-hando-mermaid-lightbox-close="true"
+                aria-label={isZh ? "关闭全屏检视" : "Close fullscreen view"}
+                onClick={() => setLightboxOpen(false)}
+                sx={{
+                  width: 28,
+                  height: 28,
+                  color: "text.secondary",
+                  "&:hover": {
+                    color: "text.primary",
+                    bgcolor: "action.hover",
+                  },
+                }}
+              >
+                <CloseRoundedIcon sx={{ fontSize: 18 }} />
+              </IconButton>
+            </Tooltip>
+          </Stack>
+        </Stack>
+
+        {/* Lightbox Centered Scrollable Vector Canvas */}
+        <Box
+          ref={lightboxSvgContainerRef}
+          sx={{
+            flex: 1,
+            minHeight: 0,
+            overflow: "auto",
+            p: 3,
+            display: "flex",
+            justifyContent: "safe center",
+            alignItems: "safe center",
+            bgcolor: palette.canvasBg,
+          }}
+        >
+          {rendered.kind === "flowchart" ? (
+            <FlowchartSvg
+              layout={rendered.layout}
+              palette={palette}
+              markerPrefix={`${markerPrefix}_lb`}
+              zoom={lightboxZoom}
+            />
+          ) : (
+            <SequenceSvg
+              layout={rendered.layout}
+              palette={palette}
+              markerPrefix={`${markerPrefix}_lb`}
+              zoom={lightboxZoom}
+            />
+          )}
+        </Box>
+      </Dialog>
     </Box>
   );
 });

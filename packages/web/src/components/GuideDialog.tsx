@@ -33,7 +33,7 @@ const STEPS_ZH = [
   },
   {
     title: "4. 四合一可扩展右侧舞台（浏览器 · 终端 · 双模式 Git Diff · 代码浏览）",
-    desc: "右侧舞台提供：① 内置 Browser MCP 与随时人工接管登录的持久化共享 Chromium；② 保活宽屏 PTY 交互终端；③「代码变更 (Diff)」双模式审阅台（「未提交变更」↔「最近提交」近 20 条 Git 提交与单文件双行号 Diff，支持 Hunk 折叠、一键「请 Agent 审查此提交」，点击对话内反引号提交哈希如 `302e658` 直接定位该提交）；④「代码浏览 (Files)」，支持 Markdown 文件「预览 ↔ 源码」一键切换（对话与 Markdown 文档均内置零依赖 Mermaid 流程图与时序图 <svg> 交互式预览）、点击 `path/to/file.ts:120` 或 `file://...#L10-L25` 胶囊直达目标行，以及 Shift+Click 选行一键引用。",
+    desc: "右侧舞台提供：① 内置 Browser MCP 与随时人工接管登录的持久化共享 Chromium；② 保活宽屏 PTY 交互终端；③「代码变更 (Diff)」双模式审阅台（「未提交变更」↔「最近提交」近 20 条 Git 提交与单文件双行号 Diff，支持 Hunk 折叠、一键「请 Agent 审查此提交」，点击对话内反引号提交哈希如 `302e658` 直接定位该提交）；④「代码浏览 (Files)」，支持打开文件内 ⌘F 代码查找、Markdown 文件「预览 ↔ 源码」一键切换（对话与 Markdown 文档均内置支持全屏 Lightbox 与一键导出 .svg 的零依赖 Mermaid 流程图与时序图预览）、点击 `path/to/file.ts:120` 胶囊直达目标行，以及 Shift+Click 选行一键引用。",
   },
   {
     title: "5. 跨会话全文搜索、@file 引用、动态 / 模板与快捷键",
@@ -56,7 +56,7 @@ const STEPS_EN = [
   },
   {
     title: "4. 4-Tab Right Stage: Browser, PTY Terminal, 2-Mode Git Diff & Files",
-    desc: "Expand the Right Stage for: (1) Persistent Chromium with built-in Browser MCP & instant human takeover; (2) Keep-alive wide PTY terminal; (3) 2-mode Git Diff workbench (Working Tree ↔ Recent Commits for the last 20 commits & per-file dual-line diffs, 1-click \"Ask Agent to Review Commit\", or click any backticked commit hash like `302e658` in chat to inspect that commit); and (4) Files Code & Markdown Viewer — toggle Markdown files between Preview ↔ Source (with built-in zero-dependency interactive <svg> Mermaid Flowchart & Sequence Diagram previews in chat & Markdown docs), click `path/to/file.ts:120` or `file://...#L10-L25` pills to jump to lines, or Shift+Click line numbers to cite code ranges.",
+    desc: "Expand the Right Stage for: (1) Persistent Chromium with built-in Browser MCP & instant human takeover; (2) Keep-alive wide PTY terminal; (3) 2-mode Git Diff workbench (Working Tree ↔ Recent Commits for the last 20 commits & per-file dual-line diffs, 1-click \"Ask Agent to Review Commit\", or click any backticked commit hash like `302e658` in chat to inspect that commit); and (4) Files Code & Markdown Viewer — use ⌘F in-file search, toggle Markdown files between Preview ↔ Source (with built-in zero-dependency <svg> Mermaid Flowchart & Sequence Diagram previews featuring Fullscreen Lightbox & 1-click .svg export), click `path/to/file.ts:120` pills to jump to lines, or Shift+Click line numbers to cite code ranges.",
   },
   {
     title: "5. Global Full-Text Search (⌘K / ⌘⇧F), @file, Dynamic / Templates & ?",

@@ -15,6 +15,8 @@ import {
 import { useTheme } from "@mui/material/styles";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import KeyboardArrowUpRoundedIcon from "@mui/icons-material/KeyboardArrowUpRounded";
+import KeyboardArrowDownRoundedIcon from "@mui/icons-material/KeyboardArrowDownRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
@@ -33,11 +35,13 @@ import {
   WorkspaceFileTypeIcon,
 } from "./AtFileMenu.js";
 import {
+  findInFileCodeMatches,
   formatFileCitation,
   formatRelativeWorkspacePath,
   parseExplorerSearchQuery,
   parseGotoLineInput,
   parseInlineCodeFileReference,
+  type InFileCodeMatch,
 } from "../utils/workspaceFileHelpers.js";
 
 export interface FileOpenRequest {
@@ -128,6 +132,8 @@ interface CodeLineRowProps {
   isRangeEnd: boolean;
   gutterHint: string;
   isDark: boolean;
+  searchHighlight?: string;
+  activeMatchColStart?: number;
   onLineClick: (lineNumber: number, shiftKey: boolean) => void;
 }
 
@@ -135,6 +141,140 @@ const CODE_ROW_INTRINSIC_STYLE: React.CSSProperties = {
   contentVisibility: "auto",
   containIntrinsicSize: "0 19.5px",
 };
+
+function renderTokenSpans(spans: CodeTokenSpan[], isDark: boolean): React.ReactNode {
+  return spans.map((sp, sIdx) => {
+    if (sp.kind === "plain") {
+      return <span key={sIdx}>{sp.text}</span>;
+    }
+    return (
+      <span
+        key={sIdx}
+        style={{
+          color: getTokenColor(sp.kind, isDark),
+          fontStyle: sp.kind === "comment" ? "italic" : undefined,
+        }}
+      >
+        {sp.text}
+      </span>
+    );
+  });
+}
+
+function renderCodeSpansWithSearchMarks(
+  lineText: string,
+  spans: CodeTokenSpan[],
+  searchHighlight: string,
+  activeMatchColStart: number | undefined,
+  isDark: boolean,
+): React.ReactNode {
+  const needle = searchHighlight.toLowerCase();
+  const needleLen = needle.length;
+  if (!lineText || needleLen === 0 || lineText.length < needleLen) {
+    return renderTokenSpans(spans, isDark);
+  }
+
+  const step = Math.max(1, needleLen);
+  const lowerLine = lineText.toLowerCase();
+  const lineMatches: Array<{ start: number; end: number; isActive: boolean }> = [];
+  let fromIdx = 0;
+  let idx = lowerLine.indexOf(needle, fromIdx);
+  while (idx !== -1) {
+    lineMatches.push({
+      start: idx,
+      end: idx + needleLen,
+      isActive: activeMatchColStart === idx,
+    });
+    fromIdx = idx + step;
+    idx = lowerLine.indexOf(needle, fromIdx);
+  }
+
+  if (lineMatches.length === 0) {
+    return renderTokenSpans(spans, isDark);
+  }
+
+  let cursor = 0;
+  const tokenRanges = spans.map((sp) => {
+    const start = cursor;
+    const end = cursor + sp.text.length;
+    cursor = end;
+    return { start, end, kind: sp.kind };
+  });
+
+  const nodes: React.ReactNode[] = [];
+  const pushSyntaxSlice = (segStart: number, segEnd: number) => {
+    if (segEnd <= segStart) return;
+    for (let t = 0; t < tokenRanges.length; t++) {
+      const tr = tokenRanges[t];
+      if (tr.end <= segStart) continue;
+      if (tr.start >= segEnd) break;
+      const sliceStart = Math.max(segStart, tr.start);
+      const sliceEnd = Math.min(segEnd, tr.end);
+      const text = lineText.slice(sliceStart, sliceEnd);
+      if (!text) continue;
+      if (tr.kind === "plain") {
+        nodes.push(<span key={`t-${sliceStart}`}>{text}</span>);
+      } else {
+        nodes.push(
+          <span
+            key={`t-${sliceStart}`}
+            style={{
+              color: getTokenColor(tr.kind, isDark),
+              fontStyle: tr.kind === "comment" ? "italic" : undefined,
+            }}
+          >
+            {text}
+          </span>,
+        );
+      }
+    }
+  };
+
+  let pos = 0;
+  for (let i = 0; i < lineMatches.length; i++) {
+    const m = lineMatches[i];
+    if (m.start > pos) {
+      pushSyntaxSlice(pos, m.start);
+    }
+    nodes.push(
+      <mark
+        key={`m-${m.start}`}
+        data-hando-code-match="true"
+        data-hando-code-match-active={m.isActive ? "true" : undefined}
+        style={
+          m.isActive
+            ? {
+                backgroundColor: "#F59E0B",
+                color: "#111827",
+                fontWeight: 700,
+                borderRadius: "3px",
+                padding: 0,
+                boxShadow: isDark
+                  ? "0 0 0 1.5px rgba(253, 224, 71, 0.9)"
+                  : "0 0 0 1.5px rgba(180, 83, 9, 0.55)",
+              }
+            : {
+                backgroundColor: isDark
+                  ? "rgba(250, 204, 21, 0.30)"
+                  : "rgba(250, 204, 21, 0.45)",
+                color: isDark ? "#FEF08A" : "#1E293B",
+                borderRadius: "2px",
+                padding: 0,
+              }
+        }
+      >
+        {lineText.slice(m.start, m.end)}
+      </mark>,
+    );
+    pos = m.end;
+  }
+
+  if (pos < lineText.length) {
+    pushSyntaxSlice(pos, lineText.length);
+  }
+
+  return nodes;
+}
 
 const CodeLineRow = memo(function CodeLineRow({
   lineNumber,
@@ -145,6 +285,8 @@ const CodeLineRow = memo(function CodeLineRow({
   isRangeEnd,
   gutterHint,
   isDark,
+  searchHighlight,
+  activeMatchColStart,
   onLineClick,
 }: CodeLineRowProps) {
   const lowerLang = language.toLowerCase();
@@ -180,26 +322,29 @@ const CodeLineRow = memo(function CodeLineRow({
       </span>
 
       <span className="hando-code-text">
-        {spans.map((sp, sIdx) => {
-          if (sp.kind === "plain") {
-            return <span key={sIdx}>{sp.text}</span>;
-          }
-          return (
-            <span
-              key={sIdx}
-              style={{
-                color: getTokenColor(sp.kind, isDark),
-                fontStyle: sp.kind === "comment" ? "italic" : undefined,
-              }}
-            >
-              {sp.text}
-            </span>
-          );
-        })}
+        {searchHighlight
+          ? renderCodeSpansWithSearchMarks(
+              lineText,
+              spans,
+              searchHighlight,
+              activeMatchColStart,
+              isDark,
+            )
+          : renderTokenSpans(spans, isDark)}
       </span>
     </div>
   );
 });
+
+const EMPTY_IN_FILE_SEARCH_RESULT: {
+  matches: InFileCodeMatch[];
+  totalMatches: number;
+  truncated: boolean;
+} = {
+  matches: [],
+  totalMatches: 0,
+  truncated: false,
+};
 
 export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   workspacePath,
@@ -244,16 +389,39 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
 
   const [copiedKind, setCopiedKind] = useState<"path" | "code" | null>(null);
   const [gotoLineText, setGotoLineText] = useState("");
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
 
   const searchBoxRootRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
   const pickerListRef = useRef<HTMLDivElement | null>(null);
   const initialListRef = useRef<HTMLDivElement | null>(null);
   const codeScrollRef = useRef<HTMLDivElement | null>(null);
   const selectionAnchorRef = useRef<number | null>(null);
+  const scrollSeqRef = useRef<number>(0);
+  const activeMatchIdxRef = useRef<number>(0);
+  const prevSelectedFilePathRef = useRef<string>(selectedFilePath);
+  const lastFindCacheRef = useRef<{
+    lines: string[];
+    query: string;
+    result: { matches: InFileCodeMatch[]; totalMatches: number; truncated: boolean };
+  } | null>(null);
   const prevWorkspaceRef = useRef<string>(workspacePath);
   const lastHandledOpenSeqRef = useRef<number>(0);
   const resolvedSuffixCacheRef = useRef<Map<string, string>>(new Map());
+
+  // Reset in-file find state cleanly when switching open files
+  useEffect(() => {
+    if (prevSelectedFilePathRef.current !== selectedFilePath) {
+      prevSelectedFilePathRef.current = selectedFilePath;
+      setFindOpen(false);
+      setFindQuery("");
+      activeMatchIdxRef.current = 0;
+      setActiveMatchIdx(0);
+    }
+  }, [selectedFilePath]);
 
   // Reset open file when switching to a different workspace repo/worktree (unless driven by openFileRequest)
   useEffect(() => {
@@ -482,6 +650,136 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     return split;
   }, [fileData]);
 
+  const computeInFileMatches = useCallback(
+    (lines: string[], query: string) => {
+      if (!query || lines.length === 0) {
+        return EMPTY_IN_FILE_SEARCH_RESULT;
+      }
+      const cached = lastFindCacheRef.current;
+      if (cached && cached.lines === lines && cached.query === query) {
+        return cached.result;
+      }
+      const result = findInFileCodeMatches(lines, query, 500);
+      lastFindCacheRef.current = { lines, query, result };
+      return result;
+    },
+    [],
+  );
+
+  const findResult = useMemo(
+    () =>
+      findOpen && findQuery && codeLines.length > 0
+        ? computeInFileMatches(codeLines, findQuery)
+        : EMPTY_IN_FILE_SEARCH_RESULT,
+    [findOpen, findQuery, codeLines, computeInFileMatches],
+  );
+
+  const safeActiveMatchIdx =
+    findResult.matches.length > 0
+      ? Math.min(activeMatchIdx, findResult.matches.length - 1)
+      : 0;
+  const activeMatch =
+    findOpen && findResult.matches.length > 0
+      ? findResult.matches[safeActiveMatchIdx] ?? null
+      : null;
+
+  const matchedLineNumbers = useMemo(
+    () => new Set(findResult.matches.map((m) => m.lineNumber)),
+    [findResult.matches],
+  );
+
+  const scrollAndHighlightMatch = useCallback(
+    (match: InFileCodeMatch) => {
+      if (isMarkdownFile && markdownViewMode === "preview") {
+        setMarkdownViewMode("source");
+      }
+      selectionAnchorRef.current = match.lineNumber;
+      setHighlightRange({
+        startLine: match.lineNumber,
+        endLine: match.lineNumber,
+      });
+      scrollSeqRef.current += 1;
+      setPendingScrollRange({
+        seq: Date.now() + scrollSeqRef.current,
+        startLine: match.lineNumber,
+        endLine: match.lineNumber,
+      });
+    },
+    [isMarkdownFile, markdownViewMode],
+  );
+
+  const openFindBar = useCallback(() => {
+    setFindOpen(true);
+    if (isMarkdownFile && markdownViewMode === "preview") {
+      setMarkdownViewMode("source");
+    }
+    if (findQuery && codeLines.length > 0) {
+      const res = computeInFileMatches(codeLines, findQuery);
+      if (res.matches.length > 0) {
+        const idx =
+          activeMatchIdxRef.current >= 0 &&
+          activeMatchIdxRef.current < res.matches.length
+            ? activeMatchIdxRef.current
+            : 0;
+        activeMatchIdxRef.current = idx;
+        setActiveMatchIdx(idx);
+        scrollAndHighlightMatch(res.matches[idx]);
+      }
+    }
+    findInputRef.current?.focus();
+    findInputRef.current?.select();
+    window.requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+  }, [
+    isMarkdownFile,
+    markdownViewMode,
+    findQuery,
+    codeLines,
+    computeInFileMatches,
+    scrollAndHighlightMatch,
+  ]);
+
+  const handleFindQueryChange = useCallback(
+    (nextQuery: string) => {
+      setFindQuery(nextQuery);
+      activeMatchIdxRef.current = 0;
+      setActiveMatchIdx(0);
+      if (!nextQuery || codeLines.length === 0) {
+        return;
+      }
+      if (isMarkdownFile && markdownViewMode === "preview") {
+        setMarkdownViewMode("source");
+      }
+      const res = computeInFileMatches(codeLines, nextQuery);
+      const firstMatch = res.matches[0];
+      if (firstMatch) {
+        scrollAndHighlightMatch(firstMatch);
+      }
+    },
+    [codeLines, isMarkdownFile, markdownViewMode, computeInFileMatches, scrollAndHighlightMatch],
+  );
+
+  const stepFindMatch = useCallback(
+    (delta: -1 | 1) => {
+      const matches = findResult.matches;
+      if (matches.length === 0) return;
+      const curr =
+        activeMatchIdxRef.current >= 0 && activeMatchIdxRef.current < matches.length
+          ? activeMatchIdxRef.current
+          : 0;
+      const nextIdx = (curr + delta + matches.length) % matches.length;
+      activeMatchIdxRef.current = nextIdx;
+      setActiveMatchIdx(nextIdx);
+      const target = matches[nextIdx];
+      if (target) {
+        scrollAndHighlightMatch(target);
+      }
+    },
+    [findResult.matches, scrollAndHighlightMatch],
+  );
+
   const scrollToLineInContainer = useCallback(
     (container: HTMLElement, clampedLine: number, resetHorizontal: boolean) => {
       if (clampedLine === 1 && resetHorizontal) {
@@ -669,10 +967,58 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
       if (!anchor || anchor.getAttribute("data-hando-file-link") === "true") return;
 
       const rawHref = anchor.getAttribute("href")?.trim() ?? "";
-      if (!rawHref) return;
+      if (!rawHref) {
+        if (anchor.hasAttribute("href")) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        return;
+      }
 
       if (rawHref.startsWith("#")) {
         e.preventDefault();
+        e.stopPropagation();
+        const frag = rawHref.slice(1).trim();
+        if (!frag) return;
+
+        const selfLineMatch =
+          /^L(\d+)(?:[:C]\d+)?(?:[-\u2013\u2014]L?(\d+)(?:[:C]\d+)?)?$/i.exec(frag);
+        if (selfLineMatch) {
+          const first = Number.parseInt(selfLineMatch[1], 10);
+          const second = selfLineMatch[2] ? Number.parseInt(selfLineMatch[2], 10) : first;
+          if (Number.isFinite(first) && first >= 1) {
+            jumpToLineRange(first, Number.isFinite(second) && second >= 1 ? second : first);
+          }
+          return;
+        }
+
+        let decodedFrag = frag;
+        try {
+          decodedFrag = decodeURIComponent(frag);
+        } catch {
+          // keep raw fragment fallback
+        }
+        const targetSlug = decodedFrag
+          .trim()
+          .toLowerCase()
+          .replace(/[^\w\u4e00-\u9fff\s-]/g, "")
+          .replace(/\s+/g, "-");
+        if (targetSlug && codeScrollRef.current) {
+          const headings = Array.from(
+            codeScrollRef.current.querySelectorAll("h1, h2, h3, h4, h5, h6"),
+          );
+          const matchedHeading = headings.find((h) => {
+            const slug = (h.textContent || "")
+              .trim()
+              .toLowerCase()
+              .replace(/[^\w\u4e00-\u9fff\s-]/g, "")
+              .replace(/\s+/g, "-");
+            return slug === targetSlug;
+          });
+          if (matchedHeading instanceof HTMLElement) {
+            matchedHeading.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        }
         return;
       }
 
@@ -687,31 +1033,54 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
       const relTarget = (qIdx >= 0 ? pathAndQuery.slice(0, qIdx) : pathAndQuery).trim();
       if (!relTarget) return;
 
+      let decodedRelTarget = relTarget;
+      try {
+        decodedRelTarget = decodeURIComponent(relTarget);
+      } catch {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+
+      if (
+        decodedRelTarget.includes("\0") ||
+        /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(decodedRelTarget)
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+
       const baseDirParts = displayRelativePath
         ? displayRelativePath.split("/").filter(Boolean).slice(0, -1)
         : [];
-      const stack = relTarget.startsWith("/") ? [] : [...baseDirParts];
-      for (const seg of relTarget.replace(/\\/g, "/").split("/")) {
+      const stack = decodedRelTarget.startsWith("/") ? [] : [...baseDirParts];
+      for (const seg of decodedRelTarget.replace(/\\/g, "/").split("/")) {
         if (!seg || seg === ".") continue;
         if (seg === "..") {
+          if (stack.length === 0) {
+            // Refuse upward traversal escaping outside the current workspace root
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
           stack.pop();
         } else {
           stack.push(seg);
         }
       }
-      if (stack.length === 0) return;
-
-      let decodedTarget = stack.join("/");
-      try {
-        decodedTarget = decodeURIComponent(decodedTarget);
-      } catch {
-        // keep undecoded fallback
+      if (stack.length === 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
       }
+
+      const normalizedTarget = stack.join("/");
 
       e.preventDefault();
       e.stopPropagation();
 
-      setSelectedFilePath(decodedTarget);
+      setSelectedFilePath(normalizedTarget);
       setPickerOpen(false);
       setGotoLineText("");
 
@@ -763,12 +1132,28 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
 
   return (
     <Box
+      tabIndex={-1}
+      onKeyDownCapture={(e) => {
+        if (
+          (e.metaKey || e.ctrlKey) &&
+          !e.shiftKey &&
+          !e.altKey &&
+          e.key.toLowerCase() === "f" &&
+          fileData &&
+          !fileData.isBinary
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          openFindBar();
+        }
+      }}
       sx={{
         flex: 1,
         minHeight: 0,
         display: "flex",
         flexDirection: "column",
         gap: 1.1,
+        outline: "none",
       }}
     >
       {/* Top Fuzzy File Search Bar + Floating Quick-Switcher Dropdown */}
@@ -1631,6 +2016,59 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                         }}
                       />
                     </Tooltip>
+                    <Tooltip
+                      title={
+                        isZh
+                          ? "在当前文件中查找 (⌘F)"
+                          : "Find in current file (⌘F)"
+                      }
+                    >
+                      <IconButton
+                        size="small"
+                        data-hando-file-find-toggle="true"
+                        aria-label={
+                          isZh ? "在当前文件中查找" : "Find in current file"
+                        }
+                        aria-pressed={findOpen}
+                        onClick={() => {
+                          if (
+                            findOpen &&
+                            !(isMarkdownFile && markdownViewMode === "preview")
+                          ) {
+                            setFindOpen(false);
+                          } else {
+                            openFindBar();
+                          }
+                        }}
+                        sx={{
+                          width: 24,
+                          height: 20,
+                          p: 0,
+                          borderRadius: "6px",
+                          border: "1px solid",
+                          borderColor: findOpen ? "primary.main" : "divider",
+                          color: findOpen ? "primary.main" : "text.secondary",
+                          bgcolor: (t) =>
+                            findOpen
+                              ? t.palette.mode === "dark"
+                                ? "rgba(138, 180, 248, 0.14)"
+                                : "rgba(26, 115, 232, 0.08)"
+                              : t.palette.mode === "dark"
+                                ? "rgba(255,255,255,0.03)"
+                                : "rgba(255,255,255,0.85)",
+                          "&:hover": {
+                            borderColor: "primary.main",
+                            color: "primary.main",
+                            bgcolor: (t) =>
+                              t.palette.mode === "dark"
+                                ? "rgba(138, 180, 248, 0.18)"
+                                : "rgba(26, 115, 232, 0.10)",
+                          },
+                        }}
+                      >
+                        <SearchRoundedIcon sx={{ fontSize: 13.5 }} />
+                      </IconButton>
+                    </Tooltip>
                   </>
                 )}
                 {fileData?.truncated && (
@@ -1846,6 +2284,192 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                 </Tooltip>
               </Stack>
             </Stack>
+
+            {/* Row 3: Compact In-File Find Bar */}
+            {findOpen && fileData && !fileData.isBinary && (
+              <Stack
+                data-hando-file-find-bar="true"
+                direction="row"
+                alignItems="center"
+                spacing={0.6}
+                sx={{
+                  mt: 0.75,
+                  pt: 0.7,
+                  borderTop: "1px dashed",
+                  borderColor: "divider",
+                }}
+              >
+                <Box
+                  sx={{
+                    flex: 1,
+                    minWidth: 0,
+                    maxWidth: 340,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 0.65,
+                    px: 0.9,
+                    height: 26,
+                    borderRadius: "7px",
+                    border: "1px solid",
+                    borderColor:
+                      findQuery && findResult.matches.length === 0
+                        ? "error.main"
+                        : "primary.main",
+                    bgcolor: (t) =>
+                      t.palette.mode === "dark"
+                        ? "rgba(18, 20, 26, 0.85)"
+                        : "rgba(255, 255, 255, 0.96)",
+                  }}
+                >
+                  <SearchRoundedIcon
+                    sx={{ fontSize: 13.5, color: "text.secondary", flexShrink: 0 }}
+                  />
+                  <InputBase
+                    data-hando-file-find-input="true"
+                    inputRef={findInputRef}
+                    autoFocus
+                    fullWidth
+                    value={findQuery}
+                    onChange={(e) => handleFindQueryChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) {
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setFindOpen(false);
+                        return;
+                      }
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        stepFindMatch(e.shiftKey ? -1 : 1);
+                      }
+                    }}
+                    placeholder={
+                      isZh ? "在当前文件中查找…" : "Find in current file…"
+                    }
+                    inputProps={{
+                      "aria-label": isZh
+                        ? "在当前文件中查找"
+                        : "Find in current file",
+                    }}
+                    sx={{
+                      fontSize: 11.5,
+                      fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+                      "& input": { p: 0 },
+                    }}
+                  />
+                  {findQuery && (
+                    <IconButton
+                      size="small"
+                      aria-label={isZh ? "清空查找内容" : "Clear find query"}
+                      onClick={() => {
+                        handleFindQueryChange("");
+                        findInputRef.current?.focus();
+                      }}
+                      sx={{ p: 0.2 }}
+                    >
+                      <CloseRoundedIcon sx={{ fontSize: 12.5 }} />
+                    </IconButton>
+                  )}
+                </Box>
+
+                <Typography
+                  variant="caption"
+                  data-hando-file-find-count="true"
+                  sx={{
+                    minWidth: 52,
+                    px: 0.5,
+                    textAlign: "center",
+                    fontFamily: '"JetBrains Mono", monospace',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    whiteSpace: "nowrap",
+                    color: !findQuery
+                      ? "text.disabled"
+                      : findResult.matches.length === 0
+                        ? "error.main"
+                        : "text.secondary",
+                  }}
+                >
+                  {!findQuery
+                    ? ""
+                    : findResult.matches.length === 0
+                      ? isZh
+                        ? "无匹配"
+                        : "0 / 0"
+                      : `${safeActiveMatchIdx + 1} / ${
+                          findResult.truncated
+                            ? `${findResult.matches.length}+`
+                            : findResult.matches.length
+                        }`}
+                </Typography>
+
+                <Tooltip
+                  title={
+                    isZh ? "上一个匹配 (Shift+Enter)" : "Previous match (Shift+Enter)"
+                  }
+                >
+                  <span>
+                    <IconButton
+                      size="small"
+                      data-hando-file-find-prev="true"
+                      aria-label={isZh ? "上一个匹配" : "Previous match"}
+                      disabled={findResult.matches.length === 0}
+                      onClick={() => stepFindMatch(-1)}
+                      sx={{
+                        width: 24,
+                        height: 24,
+                        borderRadius: "6px",
+                        border: "1px solid",
+                        borderColor: "divider",
+                      }}
+                    >
+                      <KeyboardArrowUpRoundedIcon sx={{ fontSize: 15 }} />
+                    </IconButton>
+                  </span>
+                </Tooltip>
+
+                <Tooltip title={isZh ? "下一个匹配 (Enter)" : "Next match (Enter)"}>
+                  <span>
+                    <IconButton
+                      size="small"
+                      data-hando-file-find-next="true"
+                      aria-label={isZh ? "下一个匹配" : "Next match"}
+                      disabled={findResult.matches.length === 0}
+                      onClick={() => stepFindMatch(1)}
+                      sx={{
+                        width: 24,
+                        height: 24,
+                        borderRadius: "6px",
+                        border: "1px solid",
+                        borderColor: "divider",
+                      }}
+                    >
+                      <KeyboardArrowDownRoundedIcon sx={{ fontSize: 15 }} />
+                    </IconButton>
+                  </span>
+                </Tooltip>
+
+                <Tooltip title={isZh ? "关闭查找栏 (Esc)" : "Close find bar (Esc)"}>
+                  <IconButton
+                    size="small"
+                    data-hando-file-find-close="true"
+                    aria-label={isZh ? "关闭查找栏" : "Close find bar"}
+                    onClick={() => setFindOpen(false)}
+                    sx={{
+                      width: 24,
+                      height: 24,
+                      borderRadius: "6px",
+                    }}
+                  >
+                    <CloseRoundedIcon sx={{ fontSize: 14.5 }} />
+                  </IconButton>
+                </Tooltip>
+              </Stack>
+            )}
           </Box>
 
           {/* Markdown Preview Reader OR Monospace Source Reader Area */}
@@ -2023,6 +2647,14 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                     isHighlighted && lineNum === highlightRange!.startLine;
                   const isRangeEnd =
                     isHighlighted && lineNum === highlightRange!.endLine;
+                  const rowSearchHighlight =
+                    findOpen && findQuery && matchedLineNumbers.has(lineNum)
+                      ? findQuery
+                      : undefined;
+                  const rowActiveMatchColStart =
+                    activeMatch?.lineNumber === lineNum
+                      ? activeMatch.colStart
+                      : undefined;
 
                   return (
                     <CodeLineRow
@@ -2035,6 +2667,8 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                       isRangeEnd={isRangeEnd}
                       gutterHint={gutterHint}
                       isDark={isDark}
+                      searchHighlight={rowSearchHighlight}
+                      activeMatchColStart={rowActiveMatchColStart}
                       onLineClick={handleLineNumberClick}
                     />
                   );

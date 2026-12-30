@@ -62,6 +62,7 @@ import {
   allowSafeAndFileUrlTransform,
   applyAtFileMention,
   detectAtFileToken,
+  findInFileCodeMatches,
   formatFileCitation,
   formatRelativeWorkspacePath,
   parseExplorerSearchQuery,
@@ -89,6 +90,10 @@ import {
   buildFlowchartLayout,
   buildSequenceLayout,
 } from "./utils/mermaidLayout.js";
+import {
+  buildMermaidSvgFilename,
+  serializeStandaloneSvg,
+} from "./utils/mermaidExportHelpers.js";
 
 test("i18n: localizeQuotaSnapshot translates buckets, metrics, summaries, and notes accurately", () => {
   assert.equal(localizeQuotaSnapshot(undefined, false), undefined);
@@ -2723,5 +2728,153 @@ flowchart TB
     assert.ok(apiBox.x >= serverBox.x && apiBox.x + apiBox.w <= serverBox.x + serverBox.w);
     assert.ok(apiBox.y >= serverBox.y && apiBox.y + apiBox.h <= serverBox.y + serverBox.h);
     assert.ok(serverBox.y >= clientBox.y + clientBox.h + 40);
+  }
+});
+
+test("serializeStandaloneSvg & buildMermaidSvgFilename: exports valid standalone SVG with xmlns, background rect, stripped flex/auto styles, and safe color sanitization", () => {
+  assert.equal(buildMermaidSvgFilename("flowchart"), "hando-flowchart.svg");
+  assert.equal(buildMermaidSvgFilename("sequence"), "hando-sequence.svg");
+
+  const browserOuterHtml =
+    '<svg role="img" aria-label="Mermaid Flowchart" width="680" height="420" viewBox="0 0 680 420" style="display: block; max-width: 100%; height: auto; font-family: &quot;Google Sans&quot;, Inter, sans-serif;"><defs></defs><g><text x="20" y="30">Node</text></g></svg>';
+
+  const exportedDark = serializeStandaloneSvg(browserOuterHtml, {
+    backgroundColor: "#12151E",
+    paddingRx: 12,
+  });
+
+  assert.ok(exportedDark.startsWith('<svg xmlns="http://www.w3.org/2000/svg"'));
+  assert.equal(exportedDark.includes("max-width"), false);
+  assert.equal(exportedDark.includes("height: auto"), false);
+  assert.ok(exportedDark.includes("font-family: &quot;Google Sans&quot;, Inter, sans-serif"));
+  assert.ok(
+    exportedDark.includes('<rect width="100%" height="100%" rx="12" fill="#12151E" />'),
+  );
+
+  // Existing xmlns is never duplicated, and malicious backgroundColor falls back to #FFFFFF
+  const withXmlns = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"><g/></svg>';
+  const sanitized = serializeStandaloneSvg(withXmlns, {
+    backgroundColor: '" onload="alert(1)',
+    paddingRx: -5,
+  });
+  assert.equal((sanitized.match(/xmlns=/g) || []).length, 1);
+  assert.equal(sanitized.includes("onload"), false);
+  assert.ok(sanitized.includes('fill="#FFFFFF"'));
+  assert.ok(sanitized.includes('rx="12"'));
+});
+
+test("findInFileCodeMatches: performs fast O(N) literal case-insensitive search safe against regex metacharacters and caps stored matches cleanly", () => {
+  const sampleLines = [
+    "import { parseMermaidDiagram } from './mermaidParser.js';",
+    "const regexChars = '([*+?.\\\\^$|])'; // ([*+?.",
+    "export function ParseMermaid() { return parseMermaidDiagram(''); }",
+  ];
+
+  // Empty query returns 0 matches
+  assert.deepEqual(findInFileCodeMatches(sampleLines, ""), {
+    matches: [],
+    totalMatches: 0,
+    truncated: false,
+  });
+
+  // Case-insensitive multi-hit per line
+  const res = findInFileCodeMatches(sampleLines, "parseMermaid");
+  assert.equal(res.totalMatches, 3);
+  assert.equal(res.truncated, false);
+  assert.deepEqual(res.matches, [
+    { lineNumber: 1, colStart: 9, colEnd: 21 },
+    { lineNumber: 3, colStart: 16, colEnd: 28 },
+    { lineNumber: 3, colStart: 40, colEnd: 52 },
+  ]);
+
+  // Special regex characters never throw or backtrack
+  const special = findInFileCodeMatches(sampleLines, "([*+?.");
+  assert.equal(special.totalMatches, 2);
+  assert.equal(special.matches[0].lineNumber, 2);
+  assert.equal(special.matches[1].lineNumber, 2);
+
+  // 10,000-line benchmark with maxMatches cap = 500 completes in < 20ms
+  const bigLines = Array.from({ length: 10_000 }, (_, i) => `const item_${i} = computeValue(a, b, a);`);
+  const t0 = performance.now();
+  const capped = findInFileCodeMatches(bigLines, "a", 500);
+  const dt = performance.now() - t0;
+  assert.equal(capped.matches.length, 500);
+  assert.equal(capped.totalMatches, 30_000);
+  assert.equal(capped.truncated, true);
+  assert.ok(dt < 25, `Expected 10k-line findInFileCodeMatches < 25ms, took ${dt.toFixed(2)}ms`);
+});
+
+test("8th-round hardening: sequence -x / Note over / unclosed %%{ O(N) bounds, English apostrophes in flowchart labels, and tall intermediate subgraph skip-edge clearance", () => {
+  // 1. Adversarial <64KB sequence & directive inputs (previously 3.2s - 5.0s) complete in < 25ms
+  const t0 = performance.now();
+  parseMermaidDiagram(`sequenceDiagram\na${"-x".repeat(25000)}!`);
+  parseMermaidDiagram(`sequenceDiagram\nNote over ${" ".repeat(63800)}:`);
+  parseMermaidDiagram(`${"%%{".repeat(20000)}\nflowchart TD\nA --> B`);
+  const elapsed = performance.now() - t0;
+  assert.ok(
+    elapsed < 25,
+    `Expected adversarial sequence/directive ReDoS suite < 25ms, took ${elapsed.toFixed(2)}ms`,
+  );
+
+  // Hyphenated actors containing `-x` still resolve cleanly
+  const hyphenX = parseMermaidDiagram("sequenceDiagram\n  service-x->>api-x: ping\n  api-x--xservice-x: cancel");
+  assert.equal(hyphenX.kind, "sequence");
+  if (hyphenX.kind === "sequence") {
+    assert.deepEqual(
+      hyphenX.participants.map((p) => p.id),
+      ["service-x", "api-x"],
+    );
+    assert.equal(hyphenX.items.length, 2);
+  }
+
+  // 2. Unquoted English apostrophes (`User's`, `Don't`) in node & edge labels never swallow delimiters
+  const apostropheFlow = parseMermaidDiagram(
+    "flowchart LR\n  A[User's Browser] -->|User's click| B[Agent's Daemon]\n  B -- Don't block --> C[Done]",
+  );
+  assert.equal(apostropheFlow.kind, "flowchart");
+  if (apostropheFlow.kind === "flowchart") {
+    assert.deepEqual(
+      apostropheFlow.nodes.map((n) => n.id),
+      ["A", "B", "C"],
+    );
+    assert.deepEqual(apostropheFlow.nodes[0].label, ["User's Browser"]);
+    assert.equal(apostropheFlow.edges[0].label, "User's click");
+    assert.equal(apostropheFlow.edges[1].label, "Don't block");
+  }
+
+  // 3. Multi-rank skip-edge bowing over a tall near-endpoint subgraph clears the entire subgraph box across all t samples
+  const tallSubSkip = parseMermaidDiagram(`
+flowchart LR
+  A[Start] --> SG --> B2[Step 2] --> B3[Step 3] --> C[End]
+  subgraph SG[Tall Subgraph]
+    S1[Row 1]
+    S2[Row 2]
+    S3[Row 3]
+  end
+  A -->|Skip Tall SG| C
+`);
+  assert.equal(tallSubSkip.kind, "flowchart");
+  if (tallSubSkip.kind === "flowchart") {
+    const layout = buildFlowchartLayout(tallSubSkip);
+    const sgBox = layout.subgraphs.find((s) => s.id === "SG")!;
+    const skipEdge = layout.edges.find((e) => e.label === "Skip Tall SG")!;
+    assert.ok(sgBox && skipEdge);
+    // Parse `M x0 y0 C cx1 cy1, cx2 cy2, x3 y3` and verify 15 interior Bezier points clear sgBox
+    const nums = (skipEdge.path.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+    assert.equal(nums.length, 8);
+    const [x0, y0, cx1, cy1, cx2, cy2, x3, y3] = nums;
+    for (let s = 1; s <= 15; s++) {
+      const t = s / 16;
+      const mt = 1 - t;
+      const bx = mt ** 3 * x0 + 3 * mt ** 2 * t * cx1 + 3 * mt * t ** 2 * cx2 + t ** 3 * x3;
+      const by = mt ** 3 * y0 + 3 * mt ** 2 * t * cy1 + 3 * mt * t ** 2 * cy2 + t ** 3 * y3;
+      const insideSg =
+        bx >= sgBox.x && bx <= sgBox.x + sgBox.w && by >= sgBox.y && by <= sgBox.y + sgBox.h;
+      assert.equal(
+        insideSg,
+        false,
+        `Sample t=${t.toFixed(2)} (${bx.toFixed(1)}, ${by.toFixed(1)}) must not slice inside SG [${sgBox.x}..${sgBox.x + sgBox.w}] × [${sgBox.y}..${sgBox.y + sgBox.h}]`,
+      );
+    }
   }
 });

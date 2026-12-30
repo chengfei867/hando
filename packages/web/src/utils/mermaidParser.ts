@@ -158,7 +158,7 @@ export function cleanMermaidLabel(raw: string, fallback = ""): string[] {
 }
 
 /**
- * Strips YAML frontmatter (`--- ... ---`) and `%%{init: ...}%%` directives.
+ * Strips YAML frontmatter (`--- ... ---`) and `%%{init: ...}%%` directives in O(N) linear time.
  */
 function stripFrontmatterAndDirectives(source: string): string {
   let text = source.replace(/\r\n?/g, "\n").trim();
@@ -172,9 +172,54 @@ function stripFrontmatterAndDirectives(source: string): string {
     }
   }
 
-  // Strip single- or multi-line %%{ ... }%% configuration blocks
-  text = text.replace(/%%\{[\s\S]*?\}%%/g, "");
+  // Linear scan for single- or multi-line %%{ ... }%% blocks (avoids quadratic retry on unclosed %%{ runs)
+  if (text.includes("%%{")) {
+    let out = "";
+    let cursor = 0;
+    while (cursor < text.length) {
+      const start = text.indexOf("%%{", cursor);
+      if (start === -1) {
+        out += text.slice(cursor);
+        break;
+      }
+      const end = text.indexOf("}%%", start + 3);
+      if (end === -1) {
+        out += text.slice(cursor);
+        break;
+      }
+      out += text.slice(cursor, start);
+      cursor = end + 3;
+    }
+    text = out;
+  }
+
   return text.trim();
+}
+
+function isIdentifierWordChar(ch: string | undefined): boolean {
+  return Boolean(ch && /[A-Za-z0-9_\u4e00-\u9fff]/.test(ch));
+}
+
+/**
+ * Amortized O(N) quote-open check:
+ * 1. Never treats an English contraction/possessive apostrophe (`User's`, `Don't`) as opening a quote.
+ * 2. Requires a matching unescaped closing quote within `[idx + 1 .. limit)` so stray `"` / `'` never swallow delimiters.
+ */
+function canOpenQuoteAt(text: string, idx: number, limit = text.length): boolean {
+  const q = text[idx];
+  if (q !== '"' && q !== "'") return false;
+  if (q === "'" && idx > 0 && isIdentifierWordChar(text[idx - 1])) {
+    return false;
+  }
+  for (let k = idx + 1; k < limit; k++) {
+    const ch = text[k];
+    if (ch === "\\" && k + 1 < limit) {
+      k += 1;
+      continue;
+    }
+    if (ch === q) return true;
+  }
+  return false;
 }
 
 /**
@@ -194,7 +239,7 @@ function stripLineComment(line: string): string {
       }
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(line, i)) {
       quote = ch;
       continue;
     }
@@ -225,7 +270,7 @@ function splitTopLevelStatements(line: string): string[] {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(line, i)) {
       quote = ch;
       continue;
     }
@@ -283,7 +328,7 @@ function readTrailingPipeLabel(
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(text, j)) {
       quote = ch;
       continue;
     }
@@ -335,7 +380,7 @@ function scanInlineLabeledEdge(
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(slice, j, scanLimit)) {
       quote = ch;
       continue;
     }
@@ -616,7 +661,7 @@ function scanFlowchartChain(stmt: string): {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(stmt, i)) {
       quote = ch;
       continue;
     }
@@ -673,7 +718,7 @@ function splitTopLevelAmpersand(segment: string): string[] {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(segment, i)) {
       quote = ch;
       continue;
     }
@@ -1074,6 +1119,107 @@ function parseFlowchart(
 const SEQUENCE_CONTROL_BLOCK_RE =
   /^(?:alt|else|opt|loop|par|and|critical|option|break|rect|box|end|activate|deactivate|destroy|title|accTitle|accDescr|links|link|properties)\b/i;
 
+const SEQUENCE_ARROWS = [
+  "<<-->>",
+  "<<->>",
+  "-->>",
+  "->>",
+  "-->",
+  "->",
+  "--x",
+  "-x",
+  "--)",
+  "-)",
+] as const;
+
+const SEQ_ID_TOKEN_RE = /^[A-Za-z0-9_.\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]*$/;
+
+function isValidSequenceActorToken(token: string): boolean {
+  if (!token) return false;
+  if (
+    token.length >= 2 &&
+    ((token.startsWith('"') && token.endsWith('"') && !token.slice(1, -1).includes('"')) ||
+      (token.startsWith("'") && token.endsWith("'") && !token.slice(1, -1).includes("'")))
+  ) {
+    return true;
+  }
+  return SEQ_ID_TOKEN_RE.test(token);
+}
+
+/**
+ * O(L) bounded sequence message parser replacing backtracking regexes on hyphenated `-x` payloads.
+ */
+function parseSequenceMessageStatement(
+  stmt: string,
+  knownParticipants?: ReadonlyMap<string, MermaidSequenceParticipant>,
+): { from: string; arrow: string; to: string; msgText: string } | null {
+  let quote: '"' | "'" | null = null;
+  let colonIdx = -1;
+  for (let i = 0; i < stmt.length; i++) {
+    const ch = stmt[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < stmt.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && canOpenQuoteAt(stmt, i)) {
+      quote = ch;
+      continue;
+    }
+    if (ch === ":") {
+      colonIdx = i;
+      break;
+    }
+  }
+
+  const head = (colonIdx === -1 ? stmt : stmt.slice(0, colonIdx)).trim();
+  if (!head || head.length > 512) return null;
+  const msgText = colonIdx === -1 ? "" : stmt.slice(colonIdx + 1).trim();
+
+  let searchStart = 1;
+  if (head[0] === '"' || head[0] === "'") {
+    const q = head[0];
+    const closeIdx = head.indexOf(q, 1);
+    if (closeIdx === -1) return null;
+    searchStart = closeIdx + 1;
+  }
+
+  let firstCandidate: { from: string; arrow: string; to: string; msgText: string } | null = null;
+
+  for (let i = searchStart; i < head.length; i++) {
+    const ch = head[i];
+    if (ch !== "-" && ch !== "<") continue;
+    for (const arrow of SEQUENCE_ARROWS) {
+      if (!head.startsWith(arrow, i)) continue;
+      const lhs = head.slice(0, i).trim();
+      if (!isValidSequenceActorToken(lhs)) continue;
+
+      let afterArrow = i + arrow.length;
+      if (head[afterArrow] === "+" || head[afterArrow] === "-") {
+        afterArrow += 1;
+      }
+      const rhs = head.slice(afterArrow).trim();
+      if (!isValidSequenceActorToken(rhs)) continue;
+
+      const candidate = { from: lhs, arrow, to: rhs, msgText };
+      if (arrow !== "-x") {
+        return candidate;
+      }
+      if (knownParticipants?.has(normalizeParticipantId(lhs))) {
+        return candidate;
+      }
+      if (!firstCandidate) {
+        firstCandidate = candidate;
+      }
+    }
+  }
+
+  return firstCandidate;
+}
+
 function normalizeParticipantId(raw: string): string {
   return stripOuterQuotes(raw.trim());
 }
@@ -1143,10 +1289,12 @@ function parseSequence(statements: string[]): ParsedMermaidDiagram {
       continue;
     }
 
-    // Single-line Note: `Note left of / right of / over A,B: text`
-    const noteSingleMatch = /^Note\s+(left of|right of|over)\s+([^:]+):\s*([\s\S]+)$/i.exec(
-      stmt,
-    );
+    // Single-line Note: `Note left of / right of / over A,B: text` (disjoint \s+ and [^\s:] prevents O(L^2) backtracking)
+    const noteColonIdx = stmt.indexOf(":");
+    const noteSingleMatch =
+      noteColonIdx > 5 && noteColonIdx <= 320
+        ? /^Note\s+(left of|right of|over)\s+([^\s:][^:]*):\s*([\s\S]+)$/i.exec(stmt)
+        : null;
     if (noteSingleMatch) {
       if (items.length >= MAX_SEQUENCE_ITEMS) {
         truncated = true;
@@ -1179,7 +1327,10 @@ function parseSequence(statements: string[]): ParsedMermaidDiagram {
     }
 
     // Multi-line Note: `Note over A,B` ... `end note`
-    const noteMultiStart = /^Note\s+(left of|right of|over)\s+([^:]+)$/i.exec(stmt);
+    const noteMultiStart =
+      stmt.length <= 320 && !stmt.includes(":")
+        ? /^Note\s+(left of|right of|over)\s+([^\s:][^:]*)$/i.exec(stmt)
+        : null;
     if (noteMultiStart) {
       const noteLines: string[] = [];
       while (i + 1 < statements.length) {
@@ -1222,18 +1373,15 @@ function parseSequence(statements: string[]): ParsedMermaidDiagram {
     }
 
     // Sequence message arrows: ->>, -->>, ->, -->, -x, --x, -), --) with optional +/- activation
-    const msgMatch =
-      /^("[^"]+"|'[^']+'|[A-Za-z0-9_.\-\u4e00-\u9fff]+?)\s*(<<--\>>|<<-\>>|-->>|->>|-->|->|--x|-x|--\)|-\))[+-]?\s*("[^"]+"|'[^']+'|[A-Za-z0-9_.\-\u4e00-\u9fff]+)\s*(?::\s*([\s\S]*))?$/.exec(
-        stmt,
-      );
+    const msgMatch = parseSequenceMessageStatement(stmt, participantsById);
     if (msgMatch) {
       if (items.length >= MAX_SEQUENCE_ITEMS) {
         truncated = true;
         continue;
       }
-      const fromPart = ensureParticipant(msgMatch[1]);
-      const rawArrow = msgMatch[2];
-      const toPart = ensureParticipant(msgMatch[3]);
+      const fromPart = ensureParticipant(msgMatch.from);
+      const rawArrow = msgMatch.arrow;
+      const toPart = ensureParticipant(msgMatch.to);
       if (!fromPart || !toPart) continue;
 
       const isDashed = rawArrow.includes("--");
@@ -1246,7 +1394,7 @@ function parseSequence(statements: string[]): ParsedMermaidDiagram {
             : "line";
 
       messageSeq += 1;
-      const msgText = msgMatch[4]?.trim() ? cleanMermaidLabel(msgMatch[4]) : [""];
+      const msgText = msgMatch.msgText ? cleanMermaidLabel(msgMatch.msgText) : [""];
 
       items.push({
         kind: "message",

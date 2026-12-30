@@ -1061,7 +1061,7 @@ export function buildFlowchartLayout(diagram: ParsedFlowchartDiagram): Flowchart
           const apexClearance = baseClearance + staggerIdx * 24;
           x0 = rawX0;
           x3 = rawX3;
-          const dx = (x3 - x0) * 0.25;
+          const dx = Math.sign(x3 - x0) * Math.min(36, Math.abs(x3 - x0) * 0.12);
           cx1 = x0 + dx;
           cx2 = x3 - dx;
 
@@ -1070,10 +1070,29 @@ export function buildFlowchartLayout(diagram: ParsedFlowchartDiagram): Flowchart
             y3 = Math.max(dst.y + 6, dstCy - Math.min(8, dst.h * 0.22));
             const midY = (y0 + y3) / 2;
             const targetApexY = minTop - apexClearance;
-            const bowY = Math.min(
+            let bowY = Math.min(
               minTop - 44 - staggerIdx * 24,
               (targetApexY - 0.25 * midY) / 0.75,
             );
+            for (let push = 0; push < 8; push++) {
+              let collides = false;
+              for (let s = 1; s <= 15 && !collides; s++) {
+                const pt = evalCubicBezier(x0, y0, cx1, bowY, cx2, bowY, x3, y3, s / 16);
+                for (const obs of corridorObstacles) {
+                  if (
+                    pt.x >= obs.x - 10 &&
+                    pt.x <= obs.x + obs.w + 10 &&
+                    pt.y >= obs.y - 12 &&
+                    pt.y <= obs.y + obs.h + 12
+                  ) {
+                    collides = true;
+                    break;
+                  }
+                }
+              }
+              if (!collides) break;
+              bowY -= 30;
+            }
             cy1 = bowY;
             cy2 = bowY;
           } else {
@@ -1081,10 +1100,29 @@ export function buildFlowchartLayout(diagram: ParsedFlowchartDiagram): Flowchart
             y3 = Math.min(dst.y + dst.h - 6, dstCy + Math.min(8, dst.h * 0.22));
             const midY = (y0 + y3) / 2;
             const targetApexY = maxBottom + apexClearance;
-            const bowY = Math.max(
+            let bowY = Math.max(
               maxBottom + 44 + staggerIdx * 24,
               (targetApexY - 0.25 * midY) / 0.75,
             );
+            for (let push = 0; push < 8; push++) {
+              let collides = false;
+              for (let s = 1; s <= 15 && !collides; s++) {
+                const pt = evalCubicBezier(x0, y0, cx1, bowY, cx2, bowY, x3, y3, s / 16);
+                for (const obs of corridorObstacles) {
+                  if (
+                    pt.x >= obs.x - 10 &&
+                    pt.x <= obs.x + obs.w + 10 &&
+                    pt.y >= obs.y - 12 &&
+                    pt.y <= obs.y + obs.h + 12
+                  ) {
+                    collides = true;
+                    break;
+                  }
+                }
+              }
+              if (!collides) break;
+              bowY += 30;
+            }
             cy1 = bowY;
             cy2 = bowY;
           }
@@ -1216,7 +1254,7 @@ export function buildFlowchartLayout(diagram: ParsedFlowchartDiagram): Flowchart
           const apexClearance = baseClearance + staggerIdx * 26;
           y0 = rawY0;
           y3 = rawY3;
-          const dy = (y3 - y0) * 0.25;
+          const dy = Math.sign(y3 - y0) * Math.min(36, Math.abs(y3 - y0) * 0.12);
           cy1 = y0 + dy;
           cy2 = y3 - dy;
 
@@ -1225,10 +1263,29 @@ export function buildFlowchartLayout(diagram: ParsedFlowchartDiagram): Flowchart
             x3 = Math.max(dst.x + 8, dstCx - Math.min(10, dst.w * 0.2));
             const midX = (x0 + x3) / 2;
             const targetApexX = minLeft - apexClearance;
-            const bowX = Math.min(
+            let bowX = Math.min(
               minLeft - 48 - staggerIdx * 26,
               (targetApexX - 0.25 * midX) / 0.75,
             );
+            for (let push = 0; push < 8; push++) {
+              let collides = false;
+              for (let s = 1; s <= 15 && !collides; s++) {
+                const pt = evalCubicBezier(x0, y0, bowX, cy1, bowX, cy2, x3, y3, s / 16);
+                for (const obs of corridorObstacles) {
+                  if (
+                    pt.x >= obs.x - 12 &&
+                    pt.x <= obs.x + obs.w + 12 &&
+                    pt.y >= obs.y - 10 &&
+                    pt.y <= obs.y + obs.h + 10
+                  ) {
+                    collides = true;
+                    break;
+                  }
+                }
+              }
+              if (!collides) break;
+              bowX -= 30;
+            }
             cx1 = bowX;
             cx2 = bowX;
           } else {
@@ -1236,10 +1293,29 @@ export function buildFlowchartLayout(diagram: ParsedFlowchartDiagram): Flowchart
             x3 = Math.min(dst.x + dst.w - 8, dstCx + Math.min(10, dst.w * 0.2));
             const midX = (x0 + x3) / 2;
             const targetApexX = maxRight + apexClearance;
-            const bowX = Math.max(
+            let bowX = Math.max(
               maxRight + 48 + staggerIdx * 26,
               (targetApexX - 0.25 * midX) / 0.75,
             );
+            for (let push = 0; push < 8; push++) {
+              let collides = false;
+              for (let s = 1; s <= 15 && !collides; s++) {
+                const pt = evalCubicBezier(x0, y0, bowX, cy1, bowX, cy2, x3, y3, s / 16);
+                for (const obs of corridorObstacles) {
+                  if (
+                    pt.x >= obs.x - 12 &&
+                    pt.x <= obs.x + obs.w + 12 &&
+                    pt.y >= obs.y - 10 &&
+                    pt.y <= obs.y + obs.h + 10
+                  ) {
+                    collides = true;
+                    break;
+                  }
+                }
+              }
+              if (!collides) break;
+              bowX += 30;
+            }
             cx1 = bowX;
             cx2 = bowX;
           }
