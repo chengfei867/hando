@@ -109,6 +109,24 @@ export interface PromptTemplate {
   updatedAt: string;
 }
 
+export type SubagentStatus = "running" | "completed" | "failed" | "killed";
+
+export interface SubagentSummary {
+  id: string;
+  parentTaskId: string;
+  harnessId: HarnessId;
+  role: string;
+  typeName?: string;
+  prompt?: string;
+  status: SubagentStatus;
+  currentActivity?: string;
+  stepCount: number;
+  model?: string;
+  sourcePath?: string;
+  startedAt?: string;
+  updatedAt: string;
+}
+
 export interface BaseUnifiedEvent {
   id: string;
   taskId: string;

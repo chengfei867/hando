@@ -54,6 +54,7 @@ import SpeedRoundedIcon from "@mui/icons-material/SpeedRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import FileDownloadOutlinedIcon from "@mui/icons-material/FileDownloadOutlined";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
 import type {
   BrowserStageState,
   ChatAttachment,
@@ -67,6 +68,7 @@ import type {
   PromptTemplateCategory,
   QueuedPromptItem,
   StageTab,
+  SubagentSummary,
   TaskWorkspace,
   UnifiedEvent,
   WsClientMessage,
@@ -85,6 +87,8 @@ import {
   mergeWithBuiltinTemplates,
   normalizeSlashCommand,
 } from "./components/SlashTemplateMenu.js";
+import { SubagentActivityBar } from "./components/SubagentActivityBar.js";
+import type { SubagentSyncedPayload } from "./components/SubagentInspectorDrawer.js";
 import type { StageSizeMode } from "./components/TerminalPane.js";
 import {
   buildSessionMarkdown,
@@ -92,6 +96,13 @@ import {
   matchTimelineItems,
   sanitizeMarkdownFilename,
 } from "./utils/exportSessionMarkdown.js";
+import {
+  getTaskSessionWatchKey,
+  hasActiveSubagent,
+  mergeSubagentSummary,
+  shouldWatchTaskSession,
+  summarizeSubagents,
+} from "./utils/subagentHelpers.js";
 
 const LazyTerminalPane = lazy(() =>
   import("./components/TerminalPane.js").then((m) => ({ default: m.TerminalPane })),
@@ -130,6 +141,11 @@ const LazyCommandPaletteDialog = lazy(() =>
 const LazyGuideDialog = lazy(() =>
   import("./components/GuideDialog.js").then((m) => ({ default: m.GuideDialog })),
 );
+const LazySubagentInspectorDrawer = lazy(() =>
+  import("./components/SubagentInspectorDrawer.js").then((m) => ({
+    default: m.SubagentInspectorDrawer,
+  })),
+);
 
 type PtyHandlers = {
   onData: (data: string) => void;
@@ -145,6 +161,7 @@ const CUSTOM_TEMPLATES_FALLBACK_KEY = "hando:customPromptTemplatesFallback";
 
 const EMPTY_EVENTS: UnifiedEvent[] = [];
 const EMPTY_QUEUE: QueuedPromptItem[] = [];
+const EMPTY_SUBAGENTS: SubagentSummary[] = [];
 const EMPTY_MATCH_INDICES: number[] = [];
 const EMPTY_MATCH_SET: ReadonlySet<number> = new Set<number>();
 
@@ -345,6 +362,12 @@ export function App() {
   tasksRef.current = tasks;
   const [eventsByTask, setEventsByTask] = useState<Record<string, UnifiedEvent[]>>({});
   const [queuedByTask, setQueuedByTask] = useState<Record<string, QueuedPromptItem[]>>({});
+  const [subagentsByTask, setSubagentsByTask] = useState<Record<string, SubagentSummary[]>>({});
+  const [inspectorState, setInspectorState] = useState<{
+    taskId: string;
+    subagentId: string;
+  } | null>(null);
+  const [subagentExpandSignal, setSubagentExpandSignal] = useState(0);
   const [forkGroups, setForkGroups] = useState<ForkCompareGroup[]>([]);
   const forkGroupsRef = useRef<ForkCompareGroup[]>([]);
   forkGroupsRef.current = forkGroups;
@@ -402,7 +425,12 @@ export function App() {
   const browserFrameListenersRef = useRef<Set<(frame: BrowserFramePayload | null) => void>>(
     new Set(),
   );
+  const subagentSyncCacheRef = useRef<Map<string, SubagentSyncedPayload>>(new Map());
+  const subagentSyncListenersRef = useRef<Set<(payload: SubagentSyncedPayload) => void>>(
+    new Set(),
+  );
   const gitReqSeqRef = useRef(0);
+  const subagentsReqSeqRef = useRef(0);
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
@@ -431,6 +459,27 @@ export function App() {
     [],
   );
 
+  const publishSubagentSync = useCallback((payload: SubagentSyncedPayload) => {
+    subagentSyncCacheRef.current.set(`${payload.taskId}::${payload.subagentId}`, payload);
+    for (const listener of subagentSyncListenersRef.current) {
+      listener(payload);
+    }
+  }, []);
+
+  const subscribeSubagentSync = useCallback(
+    (listener: (payload: SubagentSyncedPayload) => void) => {
+      subagentSyncListenersRef.current.add(listener);
+      return () => {
+        subagentSyncListenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
+  const getCachedSubagentSync = useCallback((taskId: string, subagentId: string) => {
+    return subagentSyncCacheRef.current.get(`${taskId}::${subagentId}`);
+  }, []);
+
   const selectedTask = useMemo(
     () => tasks.find((t) => t.id === selectedTaskId) ?? tasks[0] ?? null,
     [tasks, selectedTaskId],
@@ -455,6 +504,16 @@ export function App() {
   const currentEvents = useMemo(
     () => (selectedTask ? (eventsByTask[selectedTask.id] ?? EMPTY_EVENTS) : EMPTY_EVENTS),
     [eventsByTask, selectedTask],
+  );
+
+  const currentSubagents = useMemo(
+    () => (selectedTask ? (subagentsByTask[selectedTask.id] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS),
+    [subagentsByTask, selectedTask],
+  );
+
+  const currentSubagentSummary = useMemo(
+    () => summarizeSubagents(currentSubagents),
+    [currentSubagents],
   );
 
   const groupedTimeline = useMemo(() => groupTimelineEvents(currentEvents), [currentEvents]);
@@ -524,6 +583,31 @@ export function App() {
     }
   }, []);
 
+  // Sequence-guarded Subagent list loader for active task
+  const loadTaskSubagents = useCallback(async (taskId: string) => {
+    const reqSeq = ++subagentsReqSeqRef.current;
+    try {
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/subagents`);
+      if (!res.ok || reqSeq !== subagentsReqSeqRef.current) return;
+      const data = (await res.json()) as {
+        taskId?: string;
+        subagents?: SubagentSummary[];
+      };
+      if (
+        reqSeq === subagentsReqSeqRef.current &&
+        (!data.taskId || data.taskId === taskId) &&
+        Array.isArray(data.subagents)
+      ) {
+        setSubagentsByTask((prev) => ({
+          ...prev,
+          [taskId]: data.subagents!,
+        }));
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
   // Dedicated harness/model probe refresh — NEVER touches tasks or overwrites streaming eventsByTask!
   const refreshHarnessesOnly = useCallback(async () => {
     setScanningHarnesses(true);
@@ -577,6 +661,7 @@ export function App() {
         tasks: TaskWorkspace[];
         eventsByTask?: Record<string, UnifiedEvent[]>;
         queuedByTask?: Record<string, QueuedPromptItem[]>;
+        subagentsByTask?: Record<string, SubagentSummary[]>;
         forkGroups?: ForkCompareGroup[];
         harnessModels?: HarnessModelConfig;
       };
@@ -589,6 +674,7 @@ export function App() {
       const validIds = new Set(tData.tasks.map((t) => t.id));
       setEventsByTask((prev) => mergeAllTaskEvents(prev, tData.eventsByTask ?? {}, validIds));
       setQueuedByTask(tData.queuedByTask ?? {});
+      setSubagentsByTask(tData.subagentsByTask ?? {});
       setForkGroups(tData.forkGroups ?? []);
       const savedId = readSavedTaskId();
       setSelectedTaskId((prev) => {
@@ -848,6 +934,7 @@ export function App() {
     modelSettingsOpen ||
     guideOpen ||
     commandPaletteOpen ||
+    Boolean(inspectorState) ||
     Boolean(quotaAnchor) ||
     Boolean(harnessMenuAnchor) ||
     Boolean(exportMenuAnchor);
@@ -957,6 +1044,7 @@ export function App() {
                   tasks?: TaskWorkspace[];
                   eventsByTask?: Record<string, UnifiedEvent[]>;
                   queuedByTask?: Record<string, QueuedPromptItem[]>;
+                  subagentsByTask?: Record<string, SubagentSummary[]>;
                   forkGroups?: ForkCompareGroup[];
                 } | null,
               ) => {
@@ -969,10 +1057,14 @@ export function App() {
                   );
                 }
                 if (tData.queuedByTask) setQueuedByTask(tData.queuedByTask);
+                if (tData.subagentsByTask) setSubagentsByTask(tData.subagentsByTask);
                 if (tData.forkGroups) setForkGroups(tData.forkGroups);
                 const currTask = tData.tasks.find((t) => t.id === selectedTaskIdRef.current);
                 if (currTask) {
                   void loadGitSnapshot(currTask.worktreePath || currTask.repoPath);
+                  if (shouldWatchTaskSession(currTask)) {
+                    void loadTaskSubagents(currTask.id);
+                  }
                 }
               },
             )
@@ -1054,6 +1146,31 @@ export function App() {
             ...prev,
             [msg.taskId]: { watching: msg.watching, syncedAt: msg.syncedAt },
           }));
+          return;
+        }
+
+        if (msg.type === "task_subagents_updated") {
+          setSubagentsByTask((prev) => ({
+            ...prev,
+            [msg.taskId]: msg.subagents,
+          }));
+          return;
+        }
+
+        if (msg.type === "subagent_events_synced") {
+          publishSubagentSync({
+            taskId: msg.taskId,
+            subagentId: msg.subagentId,
+            subagent: msg.subagent,
+            events: msg.events,
+            syncedAt: msg.syncedAt,
+            watching: msg.watching,
+          });
+          setSubagentsByTask((prev) => {
+            const curr = prev[msg.taskId];
+            const merged = mergeSubagentSummary(curr, msg.subagent);
+            return merged === curr ? prev : { ...prev, [msg.taskId]: merged };
+          });
           return;
         }
 
@@ -1173,15 +1290,34 @@ export function App() {
       }
       setWsConnected(false);
     };
-  }, [loadGitSnapshot, publishBrowserFrame, fetchPromptTemplates]);
+  }, [
+    loadGitSnapshot,
+    loadTaskSubagents,
+    publishBrowserFrame,
+    publishSubagentSync,
+    fetchPromptTemplates,
+  ]);
 
-  // On-demand live sync: ONLY watch the currently open imported session; never watch unopened sessions
+  const selectedSessionWatchKey = useMemo(
+    () => getTaskSessionWatchKey(selectedTask),
+    [selectedTask],
+  );
+
+  // Refresh subagent list whenever switching to an imported or harness-tracked session
+  useEffect(() => {
+    if (!selectedTask || !selectedSessionWatchKey) {
+      subagentsReqSeqRef.current += 1;
+      return;
+    }
+    void loadTaskSubagents(selectedTask.id);
+  }, [selectedTask?.id, selectedSessionWatchKey, loadTaskSubagents]);
+
+  // On-demand live sync: watch the active session when it is imported OR has live harnessSessions (e.g. agy/codex/claude)
   useEffect(() => {
     if (!wsConnected) return;
     const taskId = selectedTask?.id;
-    const sourcePath = selectedTask?.importedFrom?.sourcePath;
 
-    if (taskId && sourcePath) {
+    if (taskId && selectedSessionWatchKey) {
       sendWs({ type: "session_watch", taskId });
       return () => {
         sendWs({ type: "session_unwatch", taskId });
@@ -1190,7 +1326,7 @@ export function App() {
 
     sendWs({ type: "session_unwatch" });
     return undefined;
-  }, [selectedTask?.id, selectedTask?.importedFrom?.sourcePath, wsConnected, sendWs]);
+  }, [selectedTask?.id, selectedSessionWatchKey, wsConnected, sendWs]);
 
   const lastEventSig = useMemo(() => {
     const last = currentEvents[currentEvents.length - 1];
@@ -1400,6 +1536,7 @@ export function App() {
   const handleSelectTask = useCallback((id: string) => {
     setActiveArenaGroupId(null);
     setSelectedTaskId(id);
+    setInspectorState((prev) => (prev && prev.taskId !== id ? null : prev));
     setUnreadCompleted((prev) => {
       if (!prev[id]) return prev;
       const next = { ...prev };
@@ -1479,6 +1616,24 @@ export function App() {
         }
         return changed ? next : prev;
       });
+      setSubagentsByTask((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of deletedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      for (const cacheKey of Array.from(subagentSyncCacheRef.current.keys())) {
+        const prefix = cacheKey.split("::")[0];
+        if (deletedSet.has(prefix)) {
+          subagentSyncCacheRef.current.delete(cacheKey);
+        }
+      }
+      setInspectorState((prev) => (prev && deletedSet.has(prev.taskId) ? null : prev));
     },
     [sendWs],
   );
@@ -1549,7 +1704,13 @@ export function App() {
   );
 
   const handleOpenForkGroup = useCallback((groupId: string) => {
+    setInspectorState(null);
     setActiveArenaGroupId(groupId);
+  }, []);
+
+  const handleInspectSubagent = useCallback((taskId: string, subagentId: string) => {
+    if (!taskId || !subagentId) return;
+    setInspectorState({ taskId, subagentId });
   }, []);
 
   const handleExitArena = useCallback(() => {
@@ -1925,6 +2086,7 @@ export function App() {
   async function handleManualSync(taskId: string) {
     if (syncingTaskIdsRef.current[taskId]) return;
     setSyncingTaskIds((prev) => ({ ...prev, [taskId]: true }));
+    void loadTaskSubagents(taskId);
     try {
       const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/sync`, { method: "POST" });
       if (res.ok) {
@@ -2022,14 +2184,23 @@ export function App() {
     for (const task of tasks) {
       const evts = eventsByTask[task.id];
       const lastEvt = evts && evts.length > 0 ? evts[evts.length - 1] : undefined;
-      out[task.id] = lastEvt?.timestamp || task.updatedAt || task.createdAt;
+      let latest = lastEvt?.timestamp || task.updatedAt || task.createdAt;
+      const subs = subagentsByTask[task.id];
+      if (subs && subs.length > 0) {
+        for (const sub of subs) {
+          if (sub.updatedAt && sub.updatedAt > latest) {
+            latest = sub.updatedAt;
+          }
+        }
+      }
+      out[task.id] = latest;
     }
     if (shallowEqualRecord(prevLatestTimestampRef.current, out)) {
       return prevLatestTimestampRef.current;
     }
     prevLatestTimestampRef.current = out;
     return out;
-  }, [tasks, eventsByTask]);
+  }, [tasks, eventsByTask, subagentsByTask]);
 
   const prevRunningSetRef = useRef<Set<string>>(new Set());
   const runningTaskIds = useMemo<Set<string>>(() => {
@@ -2037,7 +2208,7 @@ export function App() {
     const now = Date.now();
     const set = new Set<string>();
     for (const task of tasks) {
-      if (task.status === "running") {
+      if (task.status === "running" || hasActiveSubagent(subagentsByTask[task.id])) {
         set.add(task.id);
         continue;
       }
@@ -2084,7 +2255,7 @@ export function App() {
     }
     prevRunningSetRef.current = set;
     return set;
-  }, [tasks, eventsByTask, statusTick]);
+  }, [tasks, eventsByTask, subagentsByTask, statusTick]);
 
   // Light up a green dot ONLY when a running session finishes (transitions running -> completed)
   useEffect(() => {
@@ -2530,6 +2701,74 @@ export function App() {
                     </Tooltip>
                   );
                 })()}
+
+                {!activeArenaGroup && currentSubagentSummary.total > 0 && (
+                  <Tooltip
+                    title={
+                      currentSubagentSummary.hasRunning
+                        ? isZh
+                          ? "点击展开子 Agent 协作面板并实时透视正在工作的子 Agent"
+                          : "Click to inspect active subagents in real time"
+                        : isZh
+                          ? "点击回顾该会话的子 Agent 工作轨迹"
+                          : "Click to review subagent execution timelines"
+                    }
+                  >
+                    <Chip
+                      size="small"
+                      clickable
+                      onClick={() => {
+                        setSubagentExpandSignal((v) => v + 1);
+                        const targetSubId = currentSubagentSummary.defaultInspectId;
+                        if (targetSubId) {
+                          handleInspectSubagent(selectedTask.id, targetSubId);
+                        }
+                      }}
+                      icon={
+                        currentSubagentSummary.hasRunning ? (
+                          <CircularProgress size={11} thickness={5} sx={{ ml: "6px !important" }} />
+                        ) : (
+                          <AccountTreeOutlinedIcon sx={{ fontSize: "14px !important" }} />
+                        )
+                      }
+                      label={
+                        currentSubagentSummary.hasRunning
+                          ? isZh
+                            ? `${currentSubagentSummary.runningCount} 个子 Agent 工作中`
+                            : `${currentSubagentSummary.runningCount} ${
+                                currentSubagentSummary.runningCount === 1 ? "Subagent" : "Subagents"
+                              } Active`
+                          : isZh
+                            ? `共 ${currentSubagentSummary.total} 个子 Agent`
+                            : `${currentSubagentSummary.total} ${
+                                currentSubagentSummary.total === 1 ? "Subagent" : "Subagents"
+                              }`
+                      }
+                      variant="outlined"
+                      sx={{
+                        height: 26,
+                        fontSize: 11.5,
+                        fontWeight: currentSubagentSummary.hasRunning ? 600 : 500,
+                        flexShrink: 0,
+                        borderColor: currentSubagentSummary.hasRunning
+                          ? (t) =>
+                              t.palette.mode === "dark"
+                                ? "rgba(138, 180, 248, 0.42)"
+                                : "rgba(26, 115, 232, 0.34)"
+                          : "divider",
+                        bgcolor: currentSubagentSummary.hasRunning
+                          ? (t) =>
+                              t.palette.mode === "dark"
+                                ? "rgba(138, 180, 248, 0.14)"
+                                : "rgba(26, 115, 232, 0.08)"
+                          : "background.paper",
+                        color: currentSubagentSummary.hasRunning
+                          ? "primary.main"
+                          : "text.secondary",
+                      }}
+                    />
+                  </Tooltip>
+                )}
               </Stack>
             )}
 
@@ -3482,6 +3721,22 @@ export function App() {
                 )}
               </Box>
 
+              {/* Live Parallel Subagent Collaboration Bar (0px when session has no subagents) */}
+              {selectedTask && currentSubagents.length > 0 && (
+                <SubagentActivityBar
+                  taskId={selectedTask.id}
+                  subagents={currentSubagents}
+                  activeSubagentId={
+                    inspectorState?.taskId === selectedTask.id
+                      ? inspectorState.subagentId
+                      : null
+                  }
+                  expandSignal={subagentExpandSignal}
+                  onInspectSubagent={(subId) => handleInspectSubagent(selectedTask.id, subId)}
+                  isZh={isZh}
+                />
+              )}
+
               {/* Isolated composer with per-session drafts, slash templates, and stable props */}
               <ChatComposer
                 taskId={selectedTask?.id ?? ""}
@@ -4055,6 +4310,35 @@ export function App() {
               onToggleTheme={() => setThemeMode((v) => (v === "light" ? "dark" : "light"))}
               onToggleLocale={() => setLocale((v) => (v === "zh" ? "en" : "zh"))}
               onOpenGuide={() => setGuideOpen(true)}
+            />
+          </Suspense>
+        )}
+
+        {inspectorState && (
+          <Suspense fallback={null}>
+            <LazySubagentInspectorDrawer
+              open={Boolean(inspectorState)}
+              taskId={inspectorState.taskId}
+              parentTaskTitle={
+                tasks.find((t) => t.id === inspectorState.taskId)?.title
+              }
+              subagentId={inspectorState.subagentId}
+              subagents={subagentsByTask[inspectorState.taskId] ?? EMPTY_SUBAGENTS}
+              harnessModels={harnessModels}
+              wsConnected={wsConnected}
+              sendWs={sendWs}
+              getCachedSubagentSync={getCachedSubagentSync}
+              subscribeSubagentSync={subscribeSubagentSync}
+              onSelectSubagent={(nextSubId) =>
+                setInspectorState((prev) =>
+                  prev ? { ...prev, subagentId: nextSubId } : null,
+                )
+              }
+              onSelectTask={handleSelectTask}
+              onClose={() => setInspectorState(null)}
+              onCopy={(text) => void copyText(text)}
+              getHarnessLabel={getHarnessLabel}
+              isZh={isZh}
             />
           </Suspense>
         )}

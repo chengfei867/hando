@@ -25,6 +25,7 @@ import type {
   HarnessQuotaSnapshot,
   HarnessTransport,
   PromptTemplateCategory,
+  SubagentSummary,
   TaskWorkspace,
   UnifiedEvent,
   WsClientMessage,
@@ -45,6 +46,7 @@ import { PtyManager } from "./pty-manager.js";
 import { materializeImportedTask, scanExternalSessions } from "./session-importer.js";
 import { SessionWatcher } from "./session-watcher.js";
 import { StateStore } from "./store.js";
+import { discoverTaskSubagents, getSubagentTimeline } from "./subagent-inspector.js";
 import { renderTaskArchiveMarkdown, type TaskArchivePayload } from "./task-exporter.js";
 import { createTaskWorktree, removeTaskWorktree } from "./worktree-manager.js";
 
@@ -355,11 +357,13 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
       onQueueUpdated: (taskId, queue) => broadcast({ type: "task_queue_updated", taskId, queue }),
       onRunFinished: (taskId) => {
         const finishedTask = store.getTask(taskId);
-        // Reconcile disk transcript once a Hando-driven run on an imported session completes
-        if (finishedTask?.importedFrom?.sourcePath) {
+        // Reconcile disk transcript & subagents once a Hando-driven run completes
+        if (finishedTask) {
           setTimeout(() => {
-            if (!runner.isRunning(taskId) && sessionWatcher.isWatching(taskId)) {
+            if (!runner.isRunning(taskId) && finishedTask.importedFrom?.sourcePath && sessionWatcher.isWatching(taskId)) {
               sessionWatcher.syncOnce(taskId);
+            } else {
+              sessionWatcher.refreshTaskSubagents(taskId);
             }
           }, 350);
         }
@@ -400,6 +404,8 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
 
   sessionWatcher = new SessionWatcher(store, {
     onTaskUpdated: (task) => broadcast({ type: "task_updated", task }),
+    onTaskSubagentsUpdated: (taskId, subagents) =>
+      broadcast({ type: "task_subagents_updated", taskId, subagents }),
     isTaskRunning: (taskId) => runner.isRunning(taskId),
   });
 
@@ -521,9 +527,23 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
 
       if (req.method === "GET" && pathname === "/api/tasks") {
         const state = store.getState();
+        const subagentsByTask: Record<string, SubagentSummary[]> = {};
+        for (const t of state.tasks) {
+          if (
+            t.importedFrom?.sourcePath ||
+            (t.harnessSessions && Object.keys(t.harnessSessions).length > 0)
+          ) {
+            const subs = discoverTaskSubagents(t);
+            if (subs.length > 0) {
+              subagentsByTask[t.id] = subs;
+              sessionWatcher.trackRunningSubagents(t.id, subs);
+            }
+          }
+        }
         sendJson(res, 200, {
           tasks: state.tasks,
           eventsByTask: state.eventsByTask,
+          subagentsByTask,
           queuedByTask: runner.getAllQueues(),
           forkGroups: state.forkGroups,
           harnessModels: store.getHarnessModels(),
@@ -685,6 +705,34 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           ok: true,
           deletedIds,
           remainingCount: store.getTasks().length,
+        });
+        return;
+      }
+
+      const subagentsMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/subagents(?:\/([^/]+))?$/);
+      if (req.method === "GET" && subagentsMatch) {
+        const taskId = decodeURIComponent(subagentsMatch[1]);
+        const subagentId = subagentsMatch[2] ? decodeURIComponent(subagentsMatch[2]) : undefined;
+        const task = store.getTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: "Task not found" });
+          return;
+        }
+        if (!subagentId) {
+          const subagents = discoverTaskSubagents(task);
+          sessionWatcher.trackRunningSubagents(task.id, subagents);
+          sendJson(res, 200, { taskId: task.id, subagents });
+          return;
+        }
+        const timeline = getSubagentTimeline(task, subagentId);
+        if (!timeline.subagent) {
+          sendJson(res, 404, { error: "Subagent not found" });
+          return;
+        }
+        sendJson(res, 200, {
+          taskId: task.id,
+          subagent: timeline.subagent,
+          events: timeline.events,
         });
         return;
       }
@@ -2083,11 +2131,22 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
 
       if (msg.type === "session_unwatch") {
         sessionWatcher.unwatchClient(ws);
+        return;
+      }
+
+      if (msg.type === "subagent_watch") {
+        sessionWatcher.watchSubagent(ws, msg.taskId, msg.subagentId);
+        return;
+      }
+
+      if (msg.type === "subagent_unwatch") {
+        sessionWatcher.unwatchSubagentClient(ws, msg.taskId, msg.subagentId);
       }
     });
 
     ws.on("close", () => {
       sessionWatcher.unwatchClient(ws);
+      sessionWatcher.unwatchSubagentClient(ws);
       const ownedPtys = ptySessionsByWs.get(ws);
       if (ownedPtys) {
         for (const sid of Array.from(ownedPtys)) {

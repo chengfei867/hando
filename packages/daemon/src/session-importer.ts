@@ -90,6 +90,13 @@ function summarizeToolArgs(raw: unknown): string {
     const obj = raw as Record<string, unknown>;
     const preferredKeys = [
       "toolSummary",
+      "Role",
+      "TypeName",
+      "description",
+      "subagent_type",
+      "task_name",
+      "Recipient",
+      "Message",
       "CommandLine",
       "command",
       "Path",
@@ -316,6 +323,7 @@ function parseCodexSessionFile(
   filePath: string,
   importedKeys: Set<string>,
   includeEvents: boolean,
+  isSubagent = false,
 ): ParsedExternalSession | null {
   let raw: string;
   try {
@@ -438,6 +446,18 @@ function parseCodexSessionFile(
           };
           eventMsgList.push(stepEvt);
           responseMsgList.push({ ...stepEvt, id: `evt_sync_codex_rp_${responseSeq++}` });
+        } else if (isSubagent && includeEvents) {
+          const toolEvt: UnifiedEvent = {
+            id: `evt_sync_codex_tc_${eventSeq++}`,
+            taskId: "",
+            harnessId: "codex",
+            timestamp: ts,
+            type: "tool_call",
+            toolName: payload.name,
+            inputSummary: summarizeToolArgs(payload.arguments),
+          };
+          eventMsgList.push(toolEvt);
+          responseMsgList.push({ ...toolEvt, id: `evt_sync_codex_rtc_${responseSeq++}` });
         }
         continue;
       }
@@ -525,7 +545,7 @@ function parseCodexSessionFile(
   const firstUserText = useEventMsgs ? firstEventUserText : firstResponseUserText;
   const events = useEventMsgs ? eventMsgList : responseMsgList;
 
-  if (messageCount === 0) return null;
+  if (messageCount === 0 && (!isSubagent || events.length === 0)) return null;
 
   return {
     meta: {
@@ -549,6 +569,7 @@ function parseClaudeSessionFile(
   projectFolderName: string,
   importedKeys: Set<string>,
   includeEvents: boolean,
+  isSubagent = false,
 ): ParsedExternalSession | null {
   let raw: string;
   try {
@@ -720,7 +741,7 @@ function parseClaudeSessionFile(
     }
   }
 
-  if (messageCount === 0) return null;
+  if (messageCount === 0 && (!isSubagent || events.length === 0)) return null;
 
   return {
     meta: {
@@ -750,11 +771,27 @@ function inferWorkspaceFromText(text: string): string | undefined {
   return undefined;
 }
 
+function extractAgySubagentDispatchPrompt(rawContent: string): string | null {
+  const sysBlockMatch = rawContent.match(/<SYSTEM_MESSAGE>([\s\S]*?)<\/SYSTEM_MESSAGE>/i);
+  const body = (sysBlockMatch ? sysBlockMatch[1] : rawContent).trim();
+  const headerMatch = body.match(
+    /^\[Message\]\s+(?:timestamp=\S+\s+)?sender=([^\s]+)(?:\s+priority=\S+)?\s+content=([\s\S]*)$/,
+  );
+  if (!headerMatch) return null;
+  const sender = headerMatch[1].trim();
+  if (!sender || sender === "system" || sender.includes("/task-")) {
+    return null;
+  }
+  const content = headerMatch[2].trim();
+  return content || null;
+}
+
 function parseAgyTranscriptFile(
   transcriptPath: string,
   externalId: string,
   importedKeys: Set<string>,
   includeEvents: boolean,
+  isSubagent = false,
 ): ParsedExternalSession | null {
   if (!existsSync(transcriptPath)) return null;
 
@@ -816,6 +853,28 @@ function parseAgyTranscriptFile(
             type: "user_message",
             content: displayText,
             attachments: attachments.length > 0 ? attachments : undefined,
+          });
+        }
+      }
+    } else if (
+      isSubagent &&
+      type === "SYSTEM_MESSAGE" &&
+      typeof obj.content === "string" &&
+      obj.content.includes("[Message]")
+    ) {
+      const dispatchPrompt = extractAgySubagentDispatchPrompt(obj.content);
+      if (dispatchPrompt) {
+        if (!firstUserText) firstUserText = dispatchPrompt;
+        messageCount++;
+        pendingThinking = "";
+        if (includeEvents) {
+          events.push({
+            id: `evt_sync_agy_${seq++}`,
+            taskId: "",
+            harnessId: "agy",
+            timestamp: ts,
+            type: "user_message",
+            content: dispatchPrompt,
           });
         }
       }
@@ -906,7 +965,8 @@ function parseAgyTranscriptFile(
     }
   }
 
-  if (messageCount === 0 || !firstUserText) return null;
+  if (!isSubagent && (messageCount === 0 || !firstUserText)) return null;
+  if (isSubagent && messageCount === 0 && events.length === 0) return null;
 
   return {
     meta: {
@@ -936,7 +996,7 @@ function parseAgyBrainDir(
 export function reparseExternalSession(
   origin: ImportedSessionOrigin,
   taskId: string,
-  options?: { maxEvents?: number },
+  options?: { maxEvents?: number; isSubagent?: boolean },
 ): {
   events: UnifiedEvent[];
   title?: string;
@@ -948,20 +1008,28 @@ export function reparseExternalSession(
     return null;
   }
 
+  const isSubagent = Boolean(options?.isSubagent);
   const emptyImported = new Set<string>();
   let parsed: ParsedExternalSession | null = null;
 
   if (origin.harnessId === "codex") {
-    parsed = parseCodexSessionFile(origin.sourcePath, emptyImported, true);
+    parsed = parseCodexSessionFile(origin.sourcePath, emptyImported, true, isSubagent);
   } else if (origin.harnessId === "claude-code") {
     parsed = parseClaudeSessionFile(
       origin.sourcePath,
       basename(dirname(origin.sourcePath)),
       emptyImported,
       true,
+      isSubagent,
     );
   } else if (origin.harnessId === "agy") {
-    parsed = parseAgyTranscriptFile(origin.sourcePath, origin.externalId, emptyImported, true);
+    parsed = parseAgyTranscriptFile(
+      origin.sourcePath,
+      origin.externalId,
+      emptyImported,
+      true,
+      isSubagent,
+    );
   }
 
   if (!parsed) return null;

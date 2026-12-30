@@ -3,6 +3,7 @@ import type {
   ForkCompareGroup,
   PromptTemplate,
   QueuedPromptItem,
+  SubagentSummary,
   TaskWorkspace,
   UnifiedEvent,
 } from "./session.js";
@@ -63,6 +64,20 @@ export type WsServerMessage =
   | {
       type: "task_events_synced";
       taskId: string;
+      events: UnifiedEvent[];
+      syncedAt: string;
+      watching: boolean;
+    }
+  | {
+      type: "task_subagents_updated";
+      taskId: string;
+      subagents: SubagentSummary[];
+    }
+  | {
+      type: "subagent_events_synced";
+      taskId: string;
+      subagentId: string;
+      subagent: SubagentSummary;
       events: UnifiedEvent[];
       syncedAt: string;
       watching: boolean;
@@ -132,4 +147,14 @@ export type WsClientMessage =
   | {
       type: "session_unwatch";
       taskId?: string;
+    }
+  | {
+      type: "subagent_watch";
+      taskId: string;
+      subagentId: string;
+    }
+  | {
+      type: "subagent_unwatch";
+      taskId?: string;
+      subagentId?: string;
     };

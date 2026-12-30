@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type {
   HarnessQuotaSnapshot,
+  SubagentSummary,
   TaskWorkspace,
   UnifiedEvent,
 } from "@hando/protocol";
@@ -18,6 +19,15 @@ import {
   matchTimelineItems,
   sanitizeMarkdownFilename,
 } from "./utils/exportSessionMarkdown.js";
+import {
+  formatSubagentActivity,
+  formatSubagentStatus,
+  getTaskSessionWatchKey,
+  hasActiveSubagent,
+  mergeSubagentSummary,
+  shouldWatchTaskSession,
+  summarizeSubagents,
+} from "./utils/subagentHelpers.js";
 
 test("i18n: localizeQuotaSnapshot translates buckets, metrics, summaries, and notes accurately", () => {
   assert.equal(localizeQuotaSnapshot(undefined, false), undefined);
@@ -445,4 +455,121 @@ test("exportSessionMarkdown & matchTimelineItems: exports structured Markdown an
   assert.deepEqual(matchTimelineItems(items, "parseUnifiedDiff.ts"), [3]);
   assert.deepEqual(matchTimelineItems(items, "未跟踪新文件"), [3]);
   assert.deepEqual(matchTimelineItems(items, "DiffStagePane 折叠"), [3]);
+});
+
+test("subagentHelpers: tracks active subagent status, watch eligibility, reference-stable merges, and bilingual labels", () => {
+  assert.equal(hasActiveSubagent(undefined), false);
+  assert.equal(hasActiveSubagent([]), false);
+  assert.equal(summarizeSubagents([]).total, 0);
+
+  const subDone: SubagentSummary = {
+    id: "sub_1",
+    parentTaskId: "task_parent",
+    harnessId: "agy",
+    role: "Protocol Architect",
+    typeName: "self",
+    status: "completed",
+    currentActivity: "已完成",
+    stepCount: 6,
+    updatedAt: "2026-12-30T03:30:00.000Z",
+  };
+  const subRunning: SubagentSummary = {
+    id: "sub_2",
+    parentTaskId: "task_parent",
+    harnessId: "agy",
+    role: "Frontend Workbench Engineer",
+    typeName: "self",
+    status: "running",
+    currentActivity: "edit_file: SubagentActivityBar.tsx",
+    stepCount: 9,
+    updatedAt: "2026-12-30T03:35:00.000Z",
+  };
+  const subFailed: SubagentSummary = {
+    id: "sub_3",
+    parentTaskId: "task_parent",
+    harnessId: "agy",
+    role: "Sandbox Researcher",
+    typeName: "research",
+    status: "failed",
+    stepCount: 2,
+    updatedAt: "2026-12-30T03:32:00.000Z",
+  };
+
+  assert.equal(hasActiveSubagent([subDone, subFailed]), false);
+  assert.equal(hasActiveSubagent([subDone, subRunning, subFailed]), true);
+
+  const summary = summarizeSubagents([subDone, subRunning, subFailed]);
+  assert.equal(summary.total, 3);
+  assert.equal(summary.runningCount, 1);
+  assert.equal(summary.completedCount, 1);
+  assert.equal(summary.failedCount, 1);
+  assert.equal(summary.hasRunning, true);
+  assert.equal(summary.firstRunningId, "sub_2");
+  assert.equal(summary.defaultInspectId, "sub_2");
+
+  const finishedSummary = summarizeSubagents([subDone, subFailed]);
+  assert.equal(finishedSummary.hasRunning, false);
+  assert.equal(finishedSummary.defaultInspectId, "sub_1");
+
+  // Reference stability on identical merge vs new reference on changed activity/stepCount
+  const initialList = [subDone, subRunning];
+  const unchangedMerge = mergeSubagentSummary(initialList, { ...subRunning });
+  assert.equal(unchangedMerge, initialList, "Identical subagent summary must preserve array reference");
+
+  const progressed = mergeSubagentSummary(initialList, {
+    ...subRunning,
+    stepCount: 10,
+    currentActivity: "run_command: pnpm test",
+  });
+  assert.notEqual(progressed, initialList);
+  assert.equal(progressed[1].stepCount, 10);
+
+  const appended = mergeSubagentSummary(initialList, subFailed);
+  assert.equal(appended.length, 3);
+
+  // Session watch eligibility: both imported sessions and native harnessSessions tasks qualify
+  const baseTask: TaskWorkspace = {
+    id: "t_plain",
+    title: "Plain Unstarted Task",
+    repoPath: "/workspace/hando",
+    activeHarnessId: "agy",
+    decisions: [],
+    deadEnds: [],
+    status: "idle",
+    createdAt: "2026-12-30T03:00:00.000Z",
+    updatedAt: "2026-12-30T03:00:00.000Z",
+  };
+  assert.equal(shouldWatchTaskSession(null), false);
+  assert.equal(shouldWatchTaskSession(baseTask), false);
+  assert.equal(getTaskSessionWatchKey(baseTask), "");
+
+  const nativeAgyTask: TaskWorkspace = {
+    ...baseTask,
+    id: "t_native_agy",
+    harnessSessions: { agy: "conv_agy_12345" },
+  };
+  assert.equal(shouldWatchTaskSession(nativeAgyTask), true);
+  assert.match(getTaskSessionWatchKey(nativeAgyTask), /agy:conv_agy_12345/);
+
+  const importedTask: TaskWorkspace = {
+    ...baseTask,
+    id: "t_imported",
+    importedFrom: {
+      harnessId: "agy",
+      externalId: "ext_99",
+      sourcePath: "/Users/test/.duagy/brain/ext_99/transcript.jsonl",
+      importedAt: "2026-12-30T03:10:00.000Z",
+    },
+  };
+  assert.equal(shouldWatchTaskSession(importedTask), true);
+  assert.match(getTaskSessionWatchKey(importedTask), /transcript\.jsonl/);
+
+  // Bilingual status & activity formatting
+  assert.equal(formatSubagentStatus("running", true), "工作中");
+  assert.equal(formatSubagentStatus("running", false), "Running");
+  assert.equal(formatSubagentStatus("killed", true), "已终止");
+  assert.equal(formatSubagentStatus("killed", false), "Stopped");
+  assert.equal(formatSubagentActivity(subDone, false), "Completed");
+  assert.equal(formatSubagentActivity(subRunning, false), "edit_file: SubagentActivityBar.tsx");
+  assert.equal(formatSubagentActivity(subFailed, true), "子任务执行异常中断");
 });
