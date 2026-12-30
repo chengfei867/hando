@@ -139,6 +139,20 @@ function FlowchartSvg({
   const scaledW = Math.round(layout.width * (zoom / 100));
   const scaledH = Math.round(layout.height * (zoom / 100));
 
+  const svgStyle: React.CSSProperties =
+    zoom === 100
+      ? {
+          display: "block",
+          maxWidth: "100%",
+          height: "auto",
+          fontFamily: DIAGRAM_FONT_FAMILY,
+        }
+      : {
+          display: "block",
+          flexShrink: 0,
+          fontFamily: DIAGRAM_FONT_FAMILY,
+        };
+
   return (
     <svg
       role="img"
@@ -146,7 +160,7 @@ function FlowchartSvg({
       width={scaledW}
       height={scaledH}
       viewBox={layout.viewBox}
-      style={{ display: "block", fontFamily: DIAGRAM_FONT_FAMILY }}
+      style={svgStyle}
     >
       <defs>
         <marker
@@ -461,6 +475,20 @@ function SequenceSvg({
     return `url(#${markerPrefix}_seq_${head})`;
   }
 
+  const svgStyle: React.CSSProperties =
+    zoom === 100
+      ? {
+          display: "block",
+          maxWidth: "100%",
+          height: "auto",
+          fontFamily: DIAGRAM_FONT_FAMILY,
+        }
+      : {
+          display: "block",
+          flexShrink: 0,
+          fontFamily: DIAGRAM_FONT_FAMILY,
+        };
+
   return (
     <svg
       role="img"
@@ -468,7 +496,7 @@ function SequenceSvg({
       width={scaledW}
       height={scaledH}
       viewBox={layout.viewBox}
-      style={{ display: "block", fontFamily: DIAGRAM_FONT_FAMILY }}
+      style={svgStyle}
     >
       <defs>
         <marker

@@ -2545,3 +2545,183 @@ test("buildFlowchartLayout & buildSequenceLayout: compute deterministic non-over
     assert.equal(seqLayout.rows.length, 3);
   }
 });
+
+test("buildFlowchartLayout: bows multi-rank skip-edges around intermediate obstacles and keeps Bezier midpoint labels inside normalized SVG bounds", () => {
+  // 1. Canonical 3-rank horizontal skip-edge: A --> B --> C plus A -->|WebSocket| C
+  const parsedLr = parseMermaidDiagram(
+    "flowchart LR\n  A --> B --> C\n  A -->|WebSocket| C",
+  );
+  assert.equal(parsedLr.kind, "flowchart");
+  if (parsedLr.kind === "flowchart") {
+    const layout = buildFlowchartLayout(parsedLr);
+    assert.equal(layout.viewBox, `0 0 ${layout.width} ${layout.height}`);
+
+    const nodeB = layout.nodes.find((n) => n.id === "B");
+    const skipEdge = layout.edges.find((e) => e.label === "WebSocket");
+    assert.ok(nodeB, "Intermediate node B must exist");
+    assert.ok(skipEdge, "Labeled skip-edge A -> C must exist");
+
+    // Verify (labelX, labelY) is strictly OUTSIDE intermediate node B's bounding box [B.x, B.x + B.w] × [B.y, B.y + B.h]
+    const insideNodeB =
+      skipEdge.labelX >= nodeB.x &&
+      skipEdge.labelX <= nodeB.x + nodeB.w &&
+      skipEdge.labelY >= nodeB.y &&
+      skipEdge.labelY <= nodeB.y + nodeB.h;
+    assert.equal(
+      insideNodeB,
+      false,
+      `Skip-edge label (${skipEdge.labelX}, ${skipEdge.labelY}) must lie outside intermediate node B [${nodeB.x}..${nodeB.x + nodeB.w}] × [${nodeB.y}..${nodeB.y + nodeB.h}]`,
+    );
+
+    // Even the full pill rect around (labelX, labelY) must not overlap node B
+    const pillOverlapB =
+      skipEdge.labelX + skipEdge.labelW / 2 > nodeB.x &&
+      skipEdge.labelX - skipEdge.labelW / 2 < nodeB.x + nodeB.w &&
+      skipEdge.labelY + skipEdge.labelH / 2 > nodeB.y &&
+      skipEdge.labelY - skipEdge.labelH / 2 < nodeB.y + nodeB.h;
+    assert.equal(pillOverlapB, false, "Skip-edge label pill box must completely clear intermediate node B");
+
+    // Verify (labelX, labelY) and pill box are strictly inside [0..layout.width] × [0..layout.height]
+    assert.ok(
+      skipEdge.labelX >= 0 &&
+        skipEdge.labelX <= layout.width &&
+        skipEdge.labelY >= 0 &&
+        skipEdge.labelY <= layout.height,
+      `Skip-edge label (${skipEdge.labelX}, ${skipEdge.labelY}) must sit inside [0..${layout.width}] × [0..${layout.height}]`,
+    );
+    assert.ok(
+      skipEdge.labelX - skipEdge.labelW / 2 >= 0 &&
+        skipEdge.labelX + skipEdge.labelW / 2 <= layout.width &&
+        skipEdge.labelY - skipEdge.labelH / 2 >= 0 &&
+        skipEdge.labelY + skipEdge.labelH / 2 <= layout.height,
+      "Full skip-edge label pill must not be clipped by SVG viewBox",
+    );
+  }
+
+  // 2. 4-rank LR topology with forward skip-edge AND backward cycle edge: arcs bow on opposite sides without collision
+  const parsedWave16 = parseMermaidDiagram(
+    "flowchart LR\n  UI --> Stage --> Runner --> Watcher\n  UI -->|WebSocket /ws| Runner\n  Watcher -.->|Reconnect| UI",
+  );
+  assert.equal(parsedWave16.kind, "flowchart");
+  if (parsedWave16.kind === "flowchart") {
+    const layout = buildFlowchartLayout(parsedWave16);
+    const stageNode = layout.nodes.find((n) => n.id === "Stage")!;
+    const forwardSkip = layout.edges.find((e) => e.label === "WebSocket /ws")!;
+    const backwardArc = layout.edges.find((e) => e.label === "Reconnect")!;
+    assert.ok(stageNode && forwardSkip && backwardArc);
+    assert.ok(
+      forwardSkip.labelY + forwardSkip.labelH / 2 < stageNode.y,
+      "Forward skip-edge arches cleanly above intermediate row",
+    );
+    assert.ok(
+      backwardArc.labelY - backwardArc.labelH / 2 > stageNode.y + stageNode.h,
+      "Backward edge arches cleanly below intermediate row",
+    );
+    assert.ok(
+      forwardSkip.labelY > 0 && backwardArc.labelY < layout.height,
+      "Both top and bottom arcs remain inside normalized [0..height] viewBox",
+    );
+  }
+
+  // 3. Vertical TB skip-edge also clears intermediate node B horizontally and stays inside [0..width] × [0..height]
+  const parsedTb = parseMermaidDiagram(
+    "flowchart TB\n  A --> B --> C\n  A -->|Direct RPC| C",
+  );
+  assert.equal(parsedTb.kind, "flowchart");
+  if (parsedTb.kind === "flowchart") {
+    const layout = buildFlowchartLayout(parsedTb);
+    const nodeB = layout.nodes.find((n) => n.id === "B")!;
+    const skipEdge = layout.edges.find((e) => e.label === "Direct RPC")!;
+    assert.ok(nodeB && skipEdge);
+    const insideB =
+      skipEdge.labelX >= nodeB.x &&
+      skipEdge.labelX <= nodeB.x + nodeB.w &&
+      skipEdge.labelY >= nodeB.y &&
+      skipEdge.labelY <= nodeB.y + nodeB.h;
+    assert.equal(insideB, false);
+    assert.ok(
+      skipEdge.labelX - skipEdge.labelW / 2 >= 0 &&
+        skipEdge.labelX + skipEdge.labelW / 2 <= layout.width &&
+        skipEdge.labelY >= 0 &&
+        skipEdge.labelY <= layout.height,
+    );
+  }
+});
+
+test("parseMermaidDiagram & buildFlowchartLayout: O(N) linear scan prevents ReDoS on 4000-space lines, supports quoted arrows in edge labels, and resolves forward-referenced subgraphs cleanly", () => {
+  // 1. Adversarial whitespace/dash runs without closing arrow MUST complete in < 25ms (previously >10,000ms)
+  const t0 = performance.now();
+  const payloads = [
+    `flowchart TD\nA --${" ".repeat(4000)}B`,
+    `flowchart TD\nA <--${" ".repeat(4000)}B`,
+    `flowchart TD\nA -.${" ".repeat(4000)}B`,
+    `flowchart TD\nA ==${" ".repeat(4000)}B`,
+    `flowchart TD\nA -- ${"word ".repeat(800)}`,
+    `flowchart TD\nA ${"-- ".repeat(1500)}`,
+  ];
+  for (const p of payloads) {
+    parseMermaidDiagram(p);
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(
+    elapsedMs < 25,
+    `Expected adversarial inline-edge ReDoS suite to finish in < 25ms, took ${elapsedMs.toFixed(2)}ms`,
+  );
+
+  // Oversized >64KB source returns unsupported immediately
+  const oversized = parseMermaidDiagram(`flowchart TD\n${"A --> B\n".repeat(9000)}`);
+  assert.equal(oversized.kind, "unsupported");
+
+  // 2. Quoted inline edge label containing an inner `-->` token parses intact without splitting at inner arrow
+  const quotedArrowLabel = parseMermaidDiagram(
+    'flowchart LR\n  A["Start"] -- "50% --> 100%" --> B["Finish"]\n  B -. v1.2 .-> C["Done"]',
+  );
+  assert.equal(quotedArrowLabel.kind, "flowchart");
+  if (quotedArrowLabel.kind === "flowchart") {
+    assert.deepEqual(
+      quotedArrowLabel.nodes.map((n) => n.id),
+      ["A", "B", "C"],
+    );
+    assert.equal(quotedArrowLabel.edges[0].label, "50% --> 100%");
+    assert.equal(quotedArrowLabel.edges[0].to, "B");
+    assert.equal(quotedArrowLabel.edges[1].label, "v1.2");
+    assert.equal(quotedArrowLabel.edges[1].to, "C");
+  }
+
+  // 3. Forward-referenced subgraphs (both top-level edge BEFORE subgraph blocks AND cross-subgraph forward edge)
+  const forwardSubgraphs = parseMermaidDiagram(`
+flowchart TB
+  Client --> Server
+  subgraph Client["Client Layer"]
+    UI["Browser"] --> Server
+  end
+  subgraph Server["Server Layer"]
+    API["REST API"] --> DB[("SQLite")]
+  end
+  Server["Ignored Duplicate Explicit Shape"]
+`);
+  assert.equal(forwardSubgraphs.kind, "flowchart");
+  if (forwardSubgraphs.kind === "flowchart") {
+    const nodeIds = forwardSubgraphs.nodes.map((n) => n.id);
+    // Neither Client nor Server may appear as phantom nodes in nodes[]
+    assert.equal(nodeIds.includes("Client"), false);
+    assert.equal(nodeIds.includes("Server"), false);
+    assert.deepEqual(nodeIds, ["UI", "API", "DB"]);
+
+    const clientSg = forwardSubgraphs.subgraphs.find((s) => s.id === "Client")!;
+    const serverSg = forwardSubgraphs.subgraphs.find((s) => s.id === "Server")!;
+    assert.deepEqual(clientSg.nodeIds, ["UI"]);
+    assert.deepEqual(serverSg.nodeIds, ["API", "DB"]);
+
+    const layout = buildFlowchartLayout(forwardSubgraphs);
+    const clientBox = layout.subgraphs.find((s) => s.id === "Client")!;
+    const serverBox = layout.subgraphs.find((s) => s.id === "Server")!;
+    const uiBox = layout.nodes.find((n) => n.id === "UI")!;
+    const apiBox = layout.nodes.find((n) => n.id === "API")!;
+    assert.ok(uiBox.x >= clientBox.x && uiBox.x + uiBox.w <= clientBox.x + clientBox.w);
+    assert.ok(uiBox.y >= clientBox.y && uiBox.y + uiBox.h <= clientBox.y + clientBox.h);
+    assert.ok(apiBox.x >= serverBox.x && apiBox.x + apiBox.w <= serverBox.x + serverBox.w);
+    assert.ok(apiBox.y >= serverBox.y && apiBox.y + apiBox.h <= serverBox.y + serverBox.h);
+    assert.ok(serverBox.y >= clientBox.y + clientBox.h + 40);
+  }
+});

@@ -138,7 +138,7 @@ function MarkdownCodeRenderer({
 }) {
   const isInsidePre = useContext(InsideMarkdownPreContext);
   const match = /language-([A-Za-z0-9_-]+)/.exec(className || "");
-  const rawString = String(children);
+  const rawString = flattenTextChildren(children);
   const rawText = rawString.replace(/\n$/, "");
   const isBlock = isInsidePre || Boolean(match) || rawString.includes("\n");
 

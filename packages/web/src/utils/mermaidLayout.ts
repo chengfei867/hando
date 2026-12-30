@@ -130,6 +130,123 @@ function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
+function evalCubicBezier(
+  x0: number,
+  y0: number,
+  cx1: number,
+  cy1: number,
+  cx2: number,
+  cy2: number,
+  x3: number,
+  y3: number,
+  t: number,
+): { x: number; y: number } {
+  const mt = 1 - t;
+  const w0 = mt * mt * mt;
+  const w1 = 3 * mt * mt * t;
+  const w2 = 3 * mt * t * t;
+  const w3 = t * t * t;
+  return {
+    x: w0 * x0 + w1 * cx1 + w2 * cx2 + w3 * x3,
+    y: w0 * y0 + w1 * cy1 + w2 * cy2 + w3 * y3,
+  };
+}
+
+function pointToSegmentDistance(
+  px: number,
+  py: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+): number {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-6) {
+    return Math.hypot(px - x0, py - y0);
+  }
+  const t = clamp(((px - x0) * dx + (py - y0) * dy) / lenSq, 0, 1);
+  return Math.hypot(px - (x0 + t * dx), py - (y0 + t * dy));
+}
+
+function segmentsProperlyOrTouchIntersect(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): boolean {
+  const orient = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    (qx - px) * (ry - py) - (qy - py) * (rx - px);
+  const onSeg = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    rx >= Math.min(px, qx) - 1e-6 &&
+    rx <= Math.max(px, qx) + 1e-6 &&
+    ry >= Math.min(py, qy) - 1e-6 &&
+    ry <= Math.max(py, qy) + 1e-6;
+
+  const o1 = orient(ax, ay, bx, by, cx, cy);
+  const o2 = orient(ax, ay, bx, by, dx, dy);
+  const o3 = orient(cx, cy, dx, dy, ax, ay);
+  const o4 = orient(cx, cy, dx, dy, bx, by);
+
+  if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) {
+    return true;
+  }
+  if (Math.abs(o1) <= 1e-6 && onSeg(ax, ay, bx, by, cx, cy)) return true;
+  if (Math.abs(o2) <= 1e-6 && onSeg(ax, ay, bx, by, dx, dy)) return true;
+  if (Math.abs(o3) <= 1e-6 && onSeg(cx, cy, dx, dy, ax, ay)) return true;
+  if (Math.abs(o4) <= 1e-6 && onSeg(cx, cy, dx, dy, bx, by)) return true;
+  return false;
+}
+
+function segmentToRectDistance(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  rect: PlacedRect,
+): number {
+  const rx0 = rect.x;
+  const ry0 = rect.y;
+  const rx1 = rect.x + rect.w;
+  const ry1 = rect.y + rect.h;
+
+  if (
+    (x0 >= rx0 && x0 <= rx1 && y0 >= ry0 && y0 <= ry1) ||
+    (x1 >= rx0 && x1 <= rx1 && y1 >= ry0 && y1 <= ry1)
+  ) {
+    return 0;
+  }
+
+  if (
+    segmentsProperlyOrTouchIntersect(x0, y0, x1, y1, rx0, ry0, rx1, ry0) ||
+    segmentsProperlyOrTouchIntersect(x0, y0, x1, y1, rx1, ry0, rx1, ry1) ||
+    segmentsProperlyOrTouchIntersect(x0, y0, x1, y1, rx1, ry1, rx0, ry1) ||
+    segmentsProperlyOrTouchIntersect(x0, y0, x1, y1, rx0, ry1, rx0, ry0)
+  ) {
+    return 0;
+  }
+
+  const ptRectDist = (px: number, py: number) => {
+    const cx = clamp(px, rx0, rx1);
+    const cy = clamp(py, ry0, ry1);
+    return Math.hypot(px - cx, py - cy);
+  };
+
+  return Math.min(
+    ptRectDist(x0, y0),
+    ptRectDist(x1, y1),
+    pointToSegmentDistance(rx0, ry0, x0, y0, x1, y1),
+    pointToSegmentDistance(rx1, ry0, x0, y0, x1, y1),
+    pointToSegmentDistance(rx1, ry1, x0, y0, x1, y1),
+    pointToSegmentDistance(rx0, ry1, x0, y0, x1, y1),
+  );
+}
+
 // ============================================================================
 // Flowchart Layout Engine
 // ============================================================================
@@ -159,10 +276,17 @@ function layoutLayeredUnits(
   rawEdges: UnitEdge[],
   direction: FlowchartDirection,
   packDisconnectedGrid: boolean,
-): { positions: Map<string, PlacedRect>; width: number; height: number } {
+): {
+  positions: Map<string, PlacedRect>;
+  layerIndex: Map<string, number>;
+  layerCount: number;
+  width: number;
+  height: number;
+} {
   const positions = new Map<string, PlacedRect>();
+  const emptyLayers = new Map<string, number>();
   if (units.length === 0) {
-    return { positions, width: 0, height: 0 };
+    return { positions, layerIndex: emptyLayers, layerCount: 0, width: 0, height: 0 };
   }
 
   const isHorizontal = direction === "LR" || direction === "RL";
@@ -200,12 +324,15 @@ function layoutLayeredUnits(
     const totalW = Math.max(...rowWidths);
 
     let curY = 0;
+    const gridLayerIndex = new Map<string, number>();
     for (let rIdx = 0; rIdx < rows.length; rIdx++) {
       const row = rows[rIdx];
       const rw = rowWidths[rIdx];
       const rh = rowHeights[rIdx];
       let curX = (totalW - rw) / 2;
-      for (const u of row) {
+      for (let cIdx = 0; cIdx < row.length; cIdx++) {
+        const u = row[cIdx];
+        gridLayerIndex.set(u.id, isHorizontal ? cIdx : rIdx);
         positions.set(u.id, {
           x: Math.round(curX),
           y: Math.round(curY + (rh - u.h) / 2),
@@ -217,7 +344,13 @@ function layoutLayeredUnits(
       curY += rh + (rIdx < rows.length - 1 ? rowGap : 0);
     }
 
-    return { positions, width: Math.round(totalW), height: Math.round(curY) };
+    return {
+      positions,
+      layerIndex: gridLayerIndex,
+      layerCount: isHorizontal ? cols : rows.length,
+      width: Math.round(totalW),
+      height: Math.round(curY),
+    };
   }
 
   // 1. Cycle-safe DFS to detect and exclude back-edges during rank assignment
@@ -417,6 +550,8 @@ function layoutLayeredUnits(
 
   return {
     positions,
+    layerIndex: orderedLayerIdx,
+    layerCount: layers.length,
     width: Math.round(isHorizontal ? curPrimary : maxSecondarySpan),
     height: Math.round(isHorizontal ? maxSecondarySpan : curPrimary),
   };
@@ -514,6 +649,8 @@ export function buildFlowchartLayout(diagram: ParsedFlowchartDiagram): Flowchart
       w: number;
       h: number;
       childOffsets: Map<string, PlacedRect>;
+      childLayerIndex: Map<string, number>;
+      childLayerCount: number;
       order: number;
     }
   >();
@@ -559,23 +696,29 @@ export function buildFlowchartLayout(diagram: ParsedFlowchartDiagram): Flowchart
       w: Math.round(innerW + padX * 2),
       h: Math.round(local.height + padTop + padBottom),
       childOffsets,
+      childLayerIndex: local.layerIndex,
+      childLayerCount: local.layerCount,
       order: sgIdx,
     });
   });
 
-  // 2. Top-level units (each subgraph super-node + standalone nodes)
+  // 2. Top-level units (each subgraph super-node + standalone nodes, strictly deduplicated by ID)
   const topUnits: LayoutUnit[] = [];
+  const seenTopUnitIds = new Set<string>();
   let topOrder = 0;
 
   for (const sg of diagram.subgraphs) {
     const sgLocal = subgraphLocalLayouts.get(sg.id);
-    if (sgLocal) {
+    if (sgLocal && !seenTopUnitIds.has(sg.id)) {
+      seenTopUnitIds.add(sg.id);
       topUnits.push({ id: sg.id, w: sgLocal.w, h: sgLocal.h, order: topOrder++ });
     }
   }
   for (const node of diagram.nodes) {
+    if (seenTopUnitIds.has(node.id)) continue;
     if (!node.subgraphId || !subgraphLocalLayouts.has(node.subgraphId)) {
       const m = nodeMeasured.get(node.id)!;
+      seenTopUnitIds.add(node.id);
       topUnits.push({ id: node.id, w: m.w, h: m.h, order: topOrder++ });
     }
   }
@@ -650,11 +793,45 @@ export function buildFlowchartLayout(diagram: ParsedFlowchartDiagram): Flowchart
     });
   }
 
-  // Track dynamic bounds across boxes, curves, and edge label pills
-  let minX = 0;
-  let minY = 0;
-  let maxX = Math.max(topLayout.width, 100);
-  let maxY = Math.max(topLayout.height, 60);
+  // Compute unified flow-axis effective rank for multi-rank skip-edge detection
+  const effectiveRank = new Map<string, number>();
+  const topLayerSubRankSpan = Array.from({ length: Math.max(1, topLayout.layerCount) }, () => 1);
+  for (const [sgId, sgLocal] of subgraphLocalLayouts) {
+    const tl = topLayout.layerIndex.get(sgId);
+    if (tl !== undefined && sgLocal.childLayerCount > topLayerSubRankSpan[tl]) {
+      topLayerSubRankSpan[tl] = sgLocal.childLayerCount;
+    }
+  }
+  const topLayerRankOffset: number[] = [];
+  let accRank = 0;
+  for (let l = 0; l < topLayerSubRankSpan.length; l++) {
+    topLayerRankOffset.push(accRank);
+    accRank += topLayerSubRankSpan[l];
+  }
+  for (const u of topUnits) {
+    const tl = topLayout.layerIndex.get(u.id) ?? 0;
+    const base = topLayerRankOffset[tl] ?? 0;
+    effectiveRank.set(u.id, base);
+    const sgLocal = subgraphLocalLayouts.get(u.id);
+    if (sgLocal) {
+      for (const cid of sgLocal.childOffsets.keys()) {
+        effectiveRank.set(cid, base + (sgLocal.childLayerIndex.get(cid) ?? 0));
+      }
+    }
+  }
+
+  const nodeParentSubgraph = new Map<string, string>();
+  for (const node of diagram.nodes) {
+    if (node.subgraphId && subgraphBoxes.has(node.subgraphId)) {
+      nodeParentSubgraph.set(node.id, node.subgraphId);
+    }
+  }
+
+  // Track dynamic bounds across boxes, Bezier curves, and edge label pills
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
 
   function includePoint(px: number, py: number, pad = 0): void {
     if (px - pad < minX) minX = px - pad;
@@ -671,17 +848,80 @@ export function buildFlowchartLayout(diagram: ParsedFlowchartDiagram): Flowchart
     includePoint(b.x, b.y);
     includePoint(b.x + b.w, b.y + b.h);
   }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    minX = 0;
+    minY = 0;
+    maxX = Math.max(topLayout.width, 100);
+    maxY = Math.max(topLayout.height, 60);
+  }
 
-  // 4. Route cubic Bezier edges cleanly
+  // 4. Route cubic Bezier edges with multi-rank skip-edge obstacle avoidance
   const isHorizontal = diagram.direction === "LR" || diagram.direction === "RL";
   const isReversed = diagram.direction === "BT" || diagram.direction === "RL";
   const pairCounts = new Map<string, number>();
-  const renderedEdges: FlowchartEdgeRender[] = [];
+
+  // Pre-detect primary-axis spans of back-edges so forward skip-edges bow on the opposite side
+  const backEdgePrimarySpans: Array<{ minP: number; maxP: number }> = [];
+  for (const edge of diagram.edges) {
+    if (edge.from === edge.to) continue;
+    const src = nodeBoxes.get(edge.from) ?? subgraphBoxes.get(edge.from);
+    const dst = nodeBoxes.get(edge.to) ?? subgraphBoxes.get(edge.to);
+    if (!src || !dst) continue;
+    const srcCx = src.x + src.w / 2;
+    const srcCy = src.y + src.h / 2;
+    const dstCx = dst.x + dst.w / 2;
+    const dstCy = dst.y + dst.h / 2;
+    if (isHorizontal) {
+      const goingForward = isReversed ? dstCx <= srcCx - 12 : dstCx >= srcCx + 12;
+      if (!goingForward && Math.abs(dstCx - srcCx) >= 24) {
+        backEdgePrimarySpans.push({
+          minP: Math.min(srcCx, dstCx),
+          maxP: Math.max(srcCx, dstCx),
+        });
+      }
+    } else {
+      const goingForward = isReversed ? dstCy <= srcCy - 12 : dstCy >= srcCy + 12;
+      if (!goingForward && Math.abs(dstCy - srcCy) >= 24) {
+        backEdgePrimarySpans.push({
+          minP: Math.min(srcCy, dstCy),
+          maxP: Math.max(srcCy, dstCy),
+        });
+      }
+    }
+  }
+
+  const placedSkipArcs: Array<{ minP: number; maxP: number; side: "neg" | "pos" }> = [];
+
+  interface RawCubicEdge {
+    key: string;
+    x0: number;
+    y0: number;
+    cx1: number;
+    cy1: number;
+    cx2: number;
+    cy2: number;
+    x3: number;
+    y3: number;
+    lineStyle: MermaidEdgeLineStyle;
+    arrowStart: boolean;
+    arrowEnd: boolean;
+    label?: string;
+    labelX: number;
+    labelY: number;
+    labelW: number;
+    labelH: number;
+  }
+
+  const rawCubicEdges: RawCubicEdge[] = [];
 
   diagram.edges.forEach((edge: MermaidFlowEdge, idx: number) => {
     const src = nodeBoxes.get(edge.from) ?? subgraphBoxes.get(edge.from);
     const dst = nodeBoxes.get(edge.to) ?? subgraphBoxes.get(edge.to);
     if (!src || !dst) return;
+
+    const cleanLabel = edge.label ? wrapVisualLines([edge.label], 40, 1)[0] : undefined;
+    const labelW = cleanLabel ? Math.round(measureVisualTextWidth(cleanLabel, 11) + 16) : 0;
+    const labelH = cleanLabel ? 20 : 0;
 
     const pairKey = [edge.from, edge.to].sort().join("::");
     const seenIdx = pairCounts.get(pairKey) ?? 0;
@@ -694,127 +934,441 @@ export function buildFlowchartLayout(diagram: ParsedFlowchartDiagram): Flowchart
     const dstCx = dst.x + dst.w / 2;
     const dstCy = dst.y + dst.h / 2;
 
-    let path = "";
-    let labelX = (srcCx + dstCx) / 2;
-    let labelY = (srcCy + dstCy) / 2;
+    const fromRank = effectiveRank.get(edge.from);
+    const toRank = effectiveRank.get(edge.to);
+    const rankSpan =
+      fromRank !== undefined && toRank !== undefined ? Math.abs(toRank - fromRank) : 0;
+
+    const fromParentSg = nodeParentSubgraph.get(edge.from);
+    const toParentSg = nodeParentSubgraph.get(edge.to);
+    const eligibleObstacles: Array<PlacedRect & { id: string }> = [];
+    for (const n of nodeBoxes.values()) {
+      if (n.id === edge.from || n.id === edge.to) continue;
+      const pSg = nodeParentSubgraph.get(n.id);
+      if (pSg && (pSg === edge.from || pSg === edge.to)) continue;
+      eligibleObstacles.push(n);
+    }
+    for (const sg of subgraphBoxes.values()) {
+      if (
+        sg.id === edge.from ||
+        sg.id === edge.to ||
+        sg.id === fromParentSg ||
+        sg.id === toParentSg
+      ) {
+        continue;
+      }
+      eligibleObstacles.push(sg);
+    }
+
+    let x0 = srcCx;
+    let y0 = srcCy;
+    let cx1 = srcCx;
+    let cy1 = srcCy;
+    let cx2 = dstCx;
+    let cy2 = dstCy;
+    let x3 = dstCx;
+    let y3 = dstCy;
 
     if (edge.from === edge.to) {
-      const x0 = src.x + src.w;
-      const y0 = srcCy - 8;
-      const y1 = srcCy + 8;
-      const loopX = x0 + 44;
+      x0 = src.x + src.w;
+      y0 = srcCy - 8;
+      x3 = src.x + src.w;
+      y3 = srcCy + 8;
+      const loopSpan = Math.max(46, cleanLabel ? Math.ceil((labelW / 2 + 12) / 0.75) : 46);
+      const loopX = x0 + loopSpan;
       const loopTopY = src.y - 22;
-      path = `M ${x0} ${y0} C ${loopX} ${loopTopY}, ${loopX} ${y1 + 18}, ${x0} ${y1}`;
-      labelX = loopX + 4;
-      labelY = srcCy - 10;
-      includePoint(loopX, loopTopY, 16);
+      cx1 = loopX;
+      cy1 = loopTopY;
+      cx2 = loopX;
+      cy2 = y3 + 18;
     } else if (isHorizontal) {
       const goingForward = isReversed ? dstCx <= srcCx - 12 : dstCx >= srcCx + 12;
       if (goingForward) {
-        const x1 = isReversed ? src.x : src.x + src.w;
-        const y1 = srcCy + parallelShift * 0.4;
-        const x2 = isReversed ? dst.x + dst.w : dst.x;
-        const y2 = dstCy + parallelShift * 0.4;
-        const dx = (x2 - x1) * 0.48;
-        const cx1 = x1 + dx;
-        const cy1 = y1 + parallelShift;
-        const cx2 = x2 - dx;
-        const cy2 = y2 + parallelShift;
-        path = `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`;
-        labelX = 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2;
-        labelY = 0.125 * y1 + 0.375 * cy1 + 0.375 * cy2 + 0.125 * y2;
+        const rawX0 = isReversed ? src.x : src.x + src.w;
+        const rawY0 = srcCy + parallelShift * 0.4;
+        const rawX3 = isReversed ? dst.x + dst.w : dst.x;
+        const rawY3 = dstCy + parallelShift * 0.4;
+        const corridorMinX = Math.min(rawX0, rawX3);
+        const corridorMaxX = Math.max(rawX0, rawX3);
+
+        const corridorObstacles = eligibleObstacles.filter((obs) => {
+          const obsRank = effectiveRank.get(obs.id);
+          if (
+            fromRank !== undefined &&
+            toRank !== undefined &&
+            obsRank !== undefined &&
+            (obsRank === fromRank || obsRank === toRank)
+          ) {
+            return false;
+          }
+          const ocx = obs.x + obs.w / 2;
+          return ocx > corridorMinX + 4 && ocx < corridorMaxX - 4;
+        });
+
+        const blockingObstacles = corridorObstacles.filter(
+          (obs) => segmentToRectDistance(rawX0, rawY0, rawX3, rawY3, obs) <= 28,
+        );
+
+        if ((rankSpan > 1 || corridorObstacles.length > 0) && blockingObstacles.length > 0) {
+          const baseClearance = Math.max(28, cleanLabel ? Math.ceil(labelH / 2) + 18 : 28);
+          const rawMidY = (rawY0 + rawY3) / 2;
+
+          let minTop = Math.min(...blockingObstacles.map((o) => o.y));
+          for (let pass = 0; pass < corridorObstacles.length; pass++) {
+            let expanded = false;
+            for (const obs of corridorObstacles) {
+              if (
+                obs.y < minTop &&
+                obs.y + obs.h >= minTop - baseClearance - 10 &&
+                obs.y <= Math.max(rawY0, rawY3)
+              ) {
+                minTop = obs.y;
+                expanded = true;
+              }
+            }
+            if (!expanded) break;
+          }
+
+          let maxBottom = Math.max(...blockingObstacles.map((o) => o.y + o.h));
+          for (let pass = 0; pass < corridorObstacles.length; pass++) {
+            let expanded = false;
+            for (const obs of corridorObstacles) {
+              if (
+                obs.y + obs.h > maxBottom &&
+                obs.y <= maxBottom + baseClearance + 10 &&
+                obs.y + obs.h >= Math.min(rawY0, rawY3)
+              ) {
+                maxBottom = obs.y + obs.h;
+                expanded = true;
+              }
+            }
+            if (!expanded) break;
+          }
+
+          const hasBackEdgeOverlap = backEdgePrimarySpans.some(
+            (b) => b.maxP > corridorMinX && b.minP < corridorMaxX,
+          );
+          const side: "neg" | "pos" =
+            !hasBackEdgeOverlap && rawMidY - minTop > maxBottom - rawMidY + 48
+              ? "pos"
+              : "neg";
+
+          const staggerIdx = placedSkipArcs.filter(
+            (a) => a.side === side && a.maxP > corridorMinX + 8 && a.minP < corridorMaxX - 8,
+          ).length;
+          placedSkipArcs.push({ minP: corridorMinX, maxP: corridorMaxX, side });
+
+          const apexClearance = baseClearance + staggerIdx * 24;
+          x0 = rawX0;
+          x3 = rawX3;
+          const dx = (x3 - x0) * 0.25;
+          cx1 = x0 + dx;
+          cx2 = x3 - dx;
+
+          if (side === "neg") {
+            y0 = Math.max(src.y + 6, srcCy - Math.min(8, src.h * 0.22));
+            y3 = Math.max(dst.y + 6, dstCy - Math.min(8, dst.h * 0.22));
+            const midY = (y0 + y3) / 2;
+            const targetApexY = minTop - apexClearance;
+            const bowY = Math.min(
+              minTop - 44 - staggerIdx * 24,
+              (targetApexY - 0.25 * midY) / 0.75,
+            );
+            cy1 = bowY;
+            cy2 = bowY;
+          } else {
+            y0 = Math.min(src.y + src.h - 6, srcCy + Math.min(8, src.h * 0.22));
+            y3 = Math.min(dst.y + dst.h - 6, dstCy + Math.min(8, dst.h * 0.22));
+            const midY = (y0 + y3) / 2;
+            const targetApexY = maxBottom + apexClearance;
+            const bowY = Math.max(
+              maxBottom + 44 + staggerIdx * 24,
+              (targetApexY - 0.25 * midY) / 0.75,
+            );
+            cy1 = bowY;
+            cy2 = bowY;
+          }
+        } else {
+          x0 = rawX0;
+          y0 = rawY0;
+          x3 = rawX3;
+          y3 = rawY3;
+          const dx = (x3 - x0) * 0.48;
+          cx1 = x0 + dx;
+          cy1 = y0 + parallelShift;
+          cx2 = x3 - dx;
+          cy2 = y3 + parallelShift;
+        }
       } else if (Math.abs(dstCx - srcCx) < 24) {
         const down = dstCy >= srcCy;
-        const x1 = srcCx + parallelShift;
-        const y1 = down ? src.y + src.h : src.y;
-        const x2 = dstCx + parallelShift;
-        const y2 = down ? dst.y : dst.y + dst.h;
-        path = `M ${x1} ${y1} C ${x1 + 22} ${(y1 + y2) / 2}, ${x2 + 22} ${(y1 + y2) / 2}, ${x2} ${y2}`;
-        labelX = Math.max(x1, x2) + 18;
-        labelY = (y1 + y2) / 2;
+        x0 = srcCx + parallelShift;
+        y0 = down ? src.y + src.h : src.y;
+        x3 = dstCx + parallelShift;
+        y3 = down ? dst.y : dst.y + dst.h;
+        const sideOffset = cleanLabel ? Math.max(24, Math.ceil((labelW / 2 + 12) / 0.75)) : 22;
+        cx1 = x0 + sideOffset;
+        cy1 = (y0 + y3) / 2;
+        cx2 = x3 + sideOffset;
+        cy2 = (y0 + y3) / 2;
       } else {
-        const x1 = srcCx;
-        const y1 = src.y + src.h;
-        const x2 = dstCx;
-        const y2 = dst.y + dst.h;
-        const bowY = Math.max(y1, y2) + 44 + Math.abs(parallelShift);
-        path = `M ${x1} ${y1} C ${x1} ${bowY}, ${x2} ${bowY}, ${x2} ${y2}`;
-        labelX = (x1 + x2) / 2;
-        labelY = bowY - 8;
-        includePoint(labelX, bowY, 16);
+        x0 = srcCx;
+        y0 = src.y + src.h;
+        x3 = dstCx;
+        y3 = dst.y + dst.h;
+        const spanMinX = Math.min(x0, x3);
+        const spanMaxX = Math.max(x0, x3);
+        let maxBottom = Math.max(y0, y3);
+        for (const obs of eligibleObstacles) {
+          if (obs.x + obs.w > spanMinX + 4 && obs.x < spanMaxX - 4) {
+            if (obs.y + obs.h > maxBottom) maxBottom = obs.y + obs.h;
+          }
+        }
+        const midY = (y0 + y3) / 2;
+        const apexClearance =
+          Math.max(26, cleanLabel ? Math.ceil(labelH / 2) + 16 : 26) + Math.abs(parallelShift);
+        const targetApexY = maxBottom + apexClearance;
+        const bowY = Math.max(
+          maxBottom + 44 + Math.abs(parallelShift),
+          (targetApexY - 0.25 * midY) / 0.75,
+        );
+        cx1 = x0;
+        cy1 = bowY;
+        cx2 = x3;
+        cy2 = bowY;
       }
     } else {
       const goingForward = isReversed ? dstCy <= srcCy - 12 : dstCy >= srcCy + 12;
       if (goingForward) {
-        const x1 = srcCx + parallelShift * 0.4;
-        const y1 = isReversed ? src.y : src.y + src.h;
-        const x2 = dstCx + parallelShift * 0.4;
-        const y2 = isReversed ? dst.y + dst.h : dst.y;
-        const dy = (y2 - y1) * 0.48;
-        const cx1 = x1 + parallelShift;
-        const cy1 = y1 + dy;
-        const cx2 = x2 + parallelShift;
-        const cy2 = y2 - dy;
-        path = `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`;
-        labelX = 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2;
-        labelY = 0.125 * y1 + 0.375 * cy1 + 0.375 * cy2 + 0.125 * y2;
+        const rawX0 = srcCx + parallelShift * 0.4;
+        const rawY0 = isReversed ? src.y : src.y + src.h;
+        const rawX3 = dstCx + parallelShift * 0.4;
+        const rawY3 = isReversed ? dst.y + dst.h : dst.y;
+        const corridorMinY = Math.min(rawY0, rawY3);
+        const corridorMaxY = Math.max(rawY0, rawY3);
+
+        const corridorObstacles = eligibleObstacles.filter((obs) => {
+          const obsRank = effectiveRank.get(obs.id);
+          if (
+            fromRank !== undefined &&
+            toRank !== undefined &&
+            obsRank !== undefined &&
+            (obsRank === fromRank || obsRank === toRank)
+          ) {
+            return false;
+          }
+          const ocy = obs.y + obs.h / 2;
+          return ocy > corridorMinY + 4 && ocy < corridorMaxY - 4;
+        });
+
+        const blockingObstacles = corridorObstacles.filter(
+          (obs) => segmentToRectDistance(rawX0, rawY0, rawX3, rawY3, obs) <= 28,
+        );
+
+        if ((rankSpan > 1 || corridorObstacles.length > 0) && blockingObstacles.length > 0) {
+          const baseClearance = Math.max(30, cleanLabel ? Math.ceil(labelW / 2) + 14 : 30);
+          const rawMidX = (rawX0 + rawX3) / 2;
+
+          let minLeft = Math.min(...blockingObstacles.map((o) => o.x));
+          for (let pass = 0; pass < corridorObstacles.length; pass++) {
+            let expanded = false;
+            for (const obs of corridorObstacles) {
+              if (
+                obs.x < minLeft &&
+                obs.x + obs.w >= minLeft - baseClearance - 10 &&
+                obs.x <= Math.max(rawX0, rawX3)
+              ) {
+                minLeft = obs.x;
+                expanded = true;
+              }
+            }
+            if (!expanded) break;
+          }
+
+          let maxRight = Math.max(...blockingObstacles.map((o) => o.x + o.w));
+          for (let pass = 0; pass < corridorObstacles.length; pass++) {
+            let expanded = false;
+            for (const obs of corridorObstacles) {
+              if (
+                obs.x + obs.w > maxRight &&
+                obs.x <= maxRight + baseClearance + 10 &&
+                obs.x + obs.w >= Math.min(rawX0, rawX3)
+              ) {
+                maxRight = obs.x + obs.w;
+                expanded = true;
+              }
+            }
+            if (!expanded) break;
+          }
+
+          const hasBackEdgeOverlap = backEdgePrimarySpans.some(
+            (b) => b.maxP > corridorMinY && b.minP < corridorMaxY,
+          );
+          const side: "neg" | "pos" =
+            !hasBackEdgeOverlap && rawMidX - minLeft > maxRight - rawMidX + 60
+              ? "pos"
+              : "neg";
+
+          const staggerIdx = placedSkipArcs.filter(
+            (a) => a.side === side && a.maxP > corridorMinY + 8 && a.minP < corridorMaxY - 8,
+          ).length;
+          placedSkipArcs.push({ minP: corridorMinY, maxP: corridorMaxY, side });
+
+          const apexClearance = baseClearance + staggerIdx * 26;
+          y0 = rawY0;
+          y3 = rawY3;
+          const dy = (y3 - y0) * 0.25;
+          cy1 = y0 + dy;
+          cy2 = y3 - dy;
+
+          if (side === "neg") {
+            x0 = Math.max(src.x + 8, srcCx - Math.min(10, src.w * 0.2));
+            x3 = Math.max(dst.x + 8, dstCx - Math.min(10, dst.w * 0.2));
+            const midX = (x0 + x3) / 2;
+            const targetApexX = minLeft - apexClearance;
+            const bowX = Math.min(
+              minLeft - 48 - staggerIdx * 26,
+              (targetApexX - 0.25 * midX) / 0.75,
+            );
+            cx1 = bowX;
+            cx2 = bowX;
+          } else {
+            x0 = Math.min(src.x + src.w - 8, srcCx + Math.min(10, src.w * 0.2));
+            x3 = Math.min(dst.x + dst.w - 8, dstCx + Math.min(10, dst.w * 0.2));
+            const midX = (x0 + x3) / 2;
+            const targetApexX = maxRight + apexClearance;
+            const bowX = Math.max(
+              maxRight + 48 + staggerIdx * 26,
+              (targetApexX - 0.25 * midX) / 0.75,
+            );
+            cx1 = bowX;
+            cx2 = bowX;
+          }
+        } else {
+          x0 = rawX0;
+          y0 = rawY0;
+          x3 = rawX3;
+          y3 = rawY3;
+          const dy = (y3 - y0) * 0.48;
+          cx1 = x0 + parallelShift;
+          cy1 = y0 + dy;
+          cx2 = x3 + parallelShift;
+          cy2 = y3 - dy;
+        }
       } else if (Math.abs(dstCy - srcCy) < 24) {
         const right = dstCx >= srcCx;
-        const x1 = right ? src.x + src.w : src.x;
-        const y1 = srcCy + parallelShift;
-        const x2 = right ? dst.x : dst.x + dst.w;
-        const y2 = dstCy + parallelShift;
-        path = `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1 - 20}, ${(x1 + x2) / 2} ${y2 - 20}, ${x2} ${y2}`;
-        labelX = (x1 + x2) / 2;
-        labelY = Math.min(y1, y2) - 16;
+        x0 = right ? src.x + src.w : src.x;
+        y0 = srcCy + parallelShift;
+        x3 = right ? dst.x : dst.x + dst.w;
+        y3 = dstCy + parallelShift;
+        cx1 = (x0 + x3) / 2;
+        cy1 = y0 - 22;
+        cx2 = (x0 + x3) / 2;
+        cy2 = y3 - 22;
       } else {
-        const x1 = src.x + src.w;
-        const y1 = srcCy;
-        const x2 = dst.x + dst.w;
-        const y2 = dstCy;
-        const bowX = Math.max(x1, x2) + 48 + Math.abs(parallelShift);
-        path = `M ${x1} ${y1} C ${bowX} ${y1}, ${bowX} ${y2}, ${x2} ${y2}`;
-        labelX = bowX - 10;
-        labelY = (y1 + y2) / 2;
-        includePoint(bowX, labelY, 16);
+        x0 = src.x + src.w;
+        y0 = srcCy;
+        x3 = dst.x + dst.w;
+        y3 = dstCy;
+        const spanMinY = Math.min(y0, y3);
+        const spanMaxY = Math.max(y0, y3);
+        let maxRight = Math.max(x0, x3);
+        for (const obs of eligibleObstacles) {
+          if (obs.y + obs.h > spanMinY + 4 && obs.y < spanMaxY - 4) {
+            if (obs.x + obs.w > maxRight) maxRight = obs.x + obs.w;
+          }
+        }
+        const midX = (x0 + x3) / 2;
+        const apexClearance =
+          Math.max(30, cleanLabel ? Math.ceil(labelW / 2) + 14 : 30) + Math.abs(parallelShift);
+        const targetApexX = maxRight + apexClearance;
+        const bowX = Math.max(
+          maxRight + 48 + Math.abs(parallelShift),
+          (targetApexX - 0.25 * midX) / 0.75,
+        );
+        cx1 = bowX;
+        cy1 = y0;
+        cx2 = bowX;
+        cy2 = y3;
       }
     }
 
-    const cleanLabel = edge.label ? wrapVisualLines([edge.label], 40, 1)[0] : undefined;
-    const labelW = cleanLabel ? Math.round(measureVisualTextWidth(cleanLabel, 11) + 16) : 0;
-    const labelH = cleanLabel ? 20 : 0;
+    // Exact cubic Bezier t = 0.5 midpoint: 0.125 * (p0 + p3) + 0.375 * (c1 + c2)
+    const apex = evalCubicBezier(x0, y0, cx1, cy1, cx2, cy2, x3, y3, 0.5);
+    const labelX = apex.x;
+    const labelY = apex.y;
+
+    for (const sampleT of [0, 0.25, 0.5, 0.75, 1]) {
+      const pt = evalCubicBezier(x0, y0, cx1, cy1, cx2, cy2, x3, y3, sampleT);
+      includePoint(pt.x, pt.y, 4);
+    }
 
     if (cleanLabel) {
       includePoint(labelX - labelW / 2, labelY - labelH / 2, 6);
       includePoint(labelX + labelW / 2, labelY + labelH / 2, 6);
     }
 
-    renderedEdges.push({
+    rawCubicEdges.push({
       key: `edge_${idx}_${edge.from}_${edge.to}`,
-      path,
+      x0,
+      y0,
+      cx1,
+      cy1,
+      cx2,
+      cy2,
+      x3,
+      y3,
       lineStyle: edge.lineStyle,
       arrowStart: edge.arrowStart,
       arrowEnd: edge.arrowEnd,
       label: cleanLabel,
-      labelX: Math.round(labelX),
-      labelY: Math.round(labelY),
+      labelX,
+      labelY,
       labelW,
       labelH,
     });
   });
 
+  // 5. Normalize all coordinates into [0..vw] × [0..vh] so arched skip-edges & back-edges are never clipped
   const pad = 24;
-  const vx = Math.floor(minX - pad);
-  const vy = Math.floor(minY - pad);
-  const vw = Math.ceil(maxX - minX + pad * 2);
-  const vh = Math.ceil(maxY - minY + pad * 2);
+  const shiftX = pad - Math.floor(minX);
+  const shiftY = pad - Math.floor(minY);
+  const vw = Math.max(100, Math.ceil(maxX - Math.floor(minX) + pad * 2));
+  const vh = Math.max(60, Math.ceil(maxY - Math.floor(minY) + pad * 2));
+
+  const shiftedSubgraphs: FlowchartSubgraphRender[] = Array.from(subgraphBoxes.values()).map(
+    (sg) => ({
+      ...sg,
+      x: sg.x + shiftX,
+      y: sg.y + shiftY,
+    }),
+  );
+
+  const shiftedNodes: FlowchartNodeRender[] = Array.from(nodeBoxes.values()).map((node) => ({
+    ...node,
+    x: node.x + shiftX,
+    y: node.y + shiftY,
+  }));
+
+  const fmt = (val: number) => Math.round(val * 10) / 10;
+  const renderedEdges: FlowchartEdgeRender[] = rawCubicEdges.map((e) => ({
+    key: e.key,
+    path: `M ${fmt(e.x0 + shiftX)} ${fmt(e.y0 + shiftY)} C ${fmt(e.cx1 + shiftX)} ${fmt(e.cy1 + shiftY)}, ${fmt(e.cx2 + shiftX)} ${fmt(e.cy2 + shiftY)}, ${fmt(e.x3 + shiftX)} ${fmt(e.y3 + shiftY)}`,
+    lineStyle: e.lineStyle,
+    arrowStart: e.arrowStart,
+    arrowEnd: e.arrowEnd,
+    label: e.label,
+    labelX: Math.round(e.labelX + shiftX),
+    labelY: Math.round(e.labelY + shiftY),
+    labelW: e.labelW,
+    labelH: e.labelH,
+  }));
 
   return {
-    viewBox: `${vx} ${vy} ${vw} ${vh}`,
+    viewBox: `0 0 ${vw} ${vh}`,
     width: vw,
     height: vh,
-    subgraphs: Array.from(subgraphBoxes.values()),
-    nodes: Array.from(nodeBoxes.values()),
+    subgraphs: shiftedSubgraphs,
+    nodes: shiftedNodes,
     edges: renderedEdges,
   };
 }

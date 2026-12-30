@@ -22,7 +22,10 @@ import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import ReplyRoundedIcon from "@mui/icons-material/ReplyRounded";
 import MemoryRoundedIcon from "@mui/icons-material/MemoryRounded";
+import CodeRoundedIcon from "@mui/icons-material/CodeRounded";
+import VisibilityOutlinedIcon from "@mui/icons-material/VisibilityOutlined";
 import type { WorkspaceFileContentResponse, WorkspaceFileEntry } from "@hando/protocol";
+import { ChatMarkdown } from "./ChatMarkdown.js";
 import {
   GitStatusMicroBadge,
   HighlightedFilePath,
@@ -225,6 +228,13 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   const fileData =
     fileState && fileState.requestedPath === selectedFilePath ? fileState.file : null;
 
+  const isMarkdownFile = Boolean(
+    fileData &&
+      !fileData.isBinary &&
+      (fileData.language === "markdown" || /\.(md|mdx)$/i.test(selectedFilePath)),
+  );
+  const [markdownViewMode, setMarkdownViewMode] = useState<"source" | "preview">("source");
+
   const [highlightRange, setHighlightRange] = useState<LineRange | null>(null);
   const [pendingScrollRange, setPendingScrollRange] = useState<{
     seq: number;
@@ -273,12 +283,13 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     );
     setSelectedFilePath(cachedResolved || openFileRequest.targetPath);
 
-    if (openFileRequest.startLine && openFileRequest.startLine >= 1) {
+    if (openFileRequest.startLine !== undefined && openFileRequest.startLine >= 1) {
       const start = openFileRequest.startLine;
       const end =
         openFileRequest.endLine && openFileRequest.endLine >= start
           ? openFileRequest.endLine
           : start;
+      setMarkdownViewMode("source");
       selectionAnchorRef.current = start;
       setHighlightRange({ startLine: start, endLine: end });
       setPendingScrollRange({
@@ -287,6 +298,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
         endLine: end,
       });
     } else {
+      setMarkdownViewMode("preview");
       selectionAnchorRef.current = null;
       setHighlightRange(null);
       setPendingScrollRange({
@@ -501,6 +513,15 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   // Smoothly scroll target line range to center after file content renders
   useEffect(() => {
     if (!pendingScrollRange || loadingFile || !fileData || fileData.isBinary) return;
+    if (isMarkdownFile && markdownViewMode === "preview") {
+      if (highlightRange) return;
+      const raf = window.requestAnimationFrame(() => {
+        codeScrollRef.current?.scrollTo({ top: 0, left: 0 });
+        setPendingScrollRange(null);
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+
     // Ensure loaded file corresponds to current selectedFilePath
     const targetSpan = pendingScrollRange.endLine - pendingScrollRange.startLine;
     const focusLine =
@@ -520,6 +541,8 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     pendingScrollRange,
     loadingFile,
     fileData,
+    isMarkdownFile,
+    markdownViewMode,
     codeLines.length,
     highlightRange,
     scrollToLineInContainer,
@@ -534,6 +557,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
         : first;
     const start = Math.min(first, second);
     const end = Math.max(first, second);
+    setMarkdownViewMode("source");
     selectionAnchorRef.current = start;
     setHighlightRange({ startLine: start, endLine: end });
     setPendingScrollRange({
@@ -565,10 +589,12 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
           targetEndLine && targetEndLine >= 1 ? targetEndLine : first;
         const start = Math.min(first, second);
         const end = Math.max(first, second);
+        setMarkdownViewMode("source");
         selectionAnchorRef.current = start;
         setHighlightRange({ startLine: start, endLine: end });
         setPendingScrollRange({ seq: Date.now(), startLine: start, endLine: end });
       } else {
+        setMarkdownViewMode("preview");
         setHighlightRange(null);
         selectionAnchorRef.current = null;
         setPendingScrollRange({ seq: Date.now(), startLine: 1, endLine: 1 });
@@ -635,6 +661,78 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     const citation = formatFileCitation(pathToCite, highlightRange);
     onCiteInChat(citation);
   }, [displayRelativePath, fileData, selectedFilePath, highlightRange, onCiteInChat]);
+
+  const handleMarkdownPreviewClickCapture = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      const targetEl = e.target instanceof HTMLElement ? e.target : null;
+      const anchor = targetEl?.closest("a");
+      if (!anchor || anchor.getAttribute("data-hando-file-link") === "true") return;
+
+      const rawHref = anchor.getAttribute("href")?.trim() ?? "";
+      if (!rawHref) return;
+
+      if (rawHref.startsWith("#")) {
+        e.preventDefault();
+        return;
+      }
+
+      if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/api\/)/i.test(rawHref)) {
+        return;
+      }
+
+      const hashIdx = rawHref.indexOf("#");
+      const pathAndQuery = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+      const rawHash = hashIdx >= 0 ? rawHref.slice(hashIdx + 1).trim() : "";
+      const qIdx = pathAndQuery.indexOf("?");
+      const relTarget = (qIdx >= 0 ? pathAndQuery.slice(0, qIdx) : pathAndQuery).trim();
+      if (!relTarget) return;
+
+      const baseDirParts = displayRelativePath
+        ? displayRelativePath.split("/").filter(Boolean).slice(0, -1)
+        : [];
+      const stack = relTarget.startsWith("/") ? [] : [...baseDirParts];
+      for (const seg of relTarget.replace(/\\/g, "/").split("/")) {
+        if (!seg || seg === ".") continue;
+        if (seg === "..") {
+          stack.pop();
+        } else {
+          stack.push(seg);
+        }
+      }
+      if (stack.length === 0) return;
+
+      let decodedTarget = stack.join("/");
+      try {
+        decodedTarget = decodeURIComponent(decodedTarget);
+      } catch {
+        // keep undecoded fallback
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      setSelectedFilePath(decodedTarget);
+      setPickerOpen(false);
+      setGotoLineText("");
+
+      const lineMatch =
+        /^L?(\d+)(?:[:C]\d+)?(?:[-\u2013\u2014]L?(\d+)(?:[:C]\d+)?)?$/i.exec(rawHash);
+      if (lineMatch) {
+        const first = Number.parseInt(lineMatch[1], 10);
+        const second = lineMatch[2] ? Number.parseInt(lineMatch[2], 10) : first;
+        if (Number.isFinite(first) && first >= 1) {
+          jumpToLineRange(first, Number.isFinite(second) && second >= 1 ? second : first);
+          return;
+        }
+      }
+
+      setMarkdownViewMode("preview");
+      selectionAnchorRef.current = null;
+      setHighlightRange(null);
+      setPendingScrollRange({ seq: Date.now(), startLine: 1, endLine: 1 });
+    },
+    [displayRelativePath, jumpToLineRange],
+  );
 
   const rowLanguage = useMemo(() => {
     if (!fileData || codeLines.length > 15000) return "plaintext";
@@ -1341,6 +1439,110 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
               useFlexGap
             >
               <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" useFlexGap>
+                {isMarkdownFile && (
+                  <Stack
+                    direction="row"
+                    spacing={0.3}
+                    alignItems="center"
+                    sx={{
+                      p: 0.25,
+                      mr: 0.25,
+                      borderRadius: "999px",
+                      bgcolor: (t) =>
+                        t.palette.mode === "dark"
+                          ? "rgba(0,0,0,0.32)"
+                          : "rgba(15,23,42,0.06)",
+                    }}
+                  >
+                    <Button
+                      size="small"
+                      data-hando-md-view="preview"
+                      onClick={() => setMarkdownViewMode("preview")}
+                      startIcon={
+                        <VisibilityOutlinedIcon sx={{ fontSize: "12.5px !important" }} />
+                      }
+                      sx={{
+                        minWidth: 0,
+                        height: 21,
+                        px: 0.9,
+                        borderRadius: "999px",
+                        fontSize: 10.5,
+                        fontWeight: markdownViewMode === "preview" ? 650 : 500,
+                        whiteSpace: "nowrap",
+                        color:
+                          markdownViewMode === "preview"
+                            ? "primary.main"
+                            : "text.secondary",
+                        bgcolor:
+                          markdownViewMode === "preview"
+                            ? "background.paper"
+                            : "transparent",
+                        boxShadow:
+                          markdownViewMode === "preview"
+                            ? isDark
+                              ? "0 1px 3px rgba(0,0,0,0.4)"
+                              : "0 1px 2px rgba(15,23,42,0.08)"
+                            : "none",
+                        "& .MuiButton-startIcon": { mr: 0.4, ml: 0 },
+                        "&:hover": {
+                          bgcolor:
+                            markdownViewMode === "preview"
+                              ? "background.paper"
+                              : "action.hover",
+                        },
+                      }}
+                    >
+                      {isZh ? "预览" : "Preview"}
+                    </Button>
+                    <Button
+                      size="small"
+                      data-hando-md-view="source"
+                      onClick={() => {
+                        setMarkdownViewMode("source");
+                        if (highlightRange) {
+                          setPendingScrollRange({
+                            seq: Date.now(),
+                            startLine: highlightRange.startLine,
+                            endLine: highlightRange.endLine,
+                          });
+                        }
+                      }}
+                      startIcon={<CodeRoundedIcon sx={{ fontSize: "12.5px !important" }} />}
+                      sx={{
+                        minWidth: 0,
+                        height: 21,
+                        px: 0.9,
+                        borderRadius: "999px",
+                        fontSize: 10.5,
+                        fontWeight: markdownViewMode === "source" ? 650 : 500,
+                        whiteSpace: "nowrap",
+                        color:
+                          markdownViewMode === "source"
+                            ? "primary.main"
+                            : "text.secondary",
+                        bgcolor:
+                          markdownViewMode === "source"
+                            ? "background.paper"
+                            : "transparent",
+                        boxShadow:
+                          markdownViewMode === "source"
+                            ? isDark
+                              ? "0 1px 3px rgba(0,0,0,0.4)"
+                              : "0 1px 2px rgba(15,23,42,0.08)"
+                            : "none",
+                        "& .MuiButton-startIcon": { mr: 0.4, ml: 0 },
+                        "&:hover": {
+                          bgcolor:
+                            markdownViewMode === "source"
+                              ? "background.paper"
+                              : "action.hover",
+                        },
+                      }}
+                    >
+                      {isZh ? "源码" : "Source"}
+                    </Button>
+                  </Stack>
+                )}
                 {fileData?.language && (
                   <Chip
                     size="small"
@@ -1444,6 +1646,15 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                   <Chip
                     size="small"
                     color="warning"
+                    onClick={
+                      isMarkdownFile && markdownViewMode === "preview"
+                        ? () =>
+                            jumpToLineRange(
+                              highlightRange.startLine,
+                              highlightRange.endLine,
+                            )
+                        : undefined
+                    }
                     label={
                       highlightRange.startLine === highlightRange.endLine
                         ? `L${highlightRange.startLine}`
@@ -1637,16 +1848,37 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
             </Stack>
           </Box>
 
-          {/* Monospace Source Reader Area */}
-          <Box
-            ref={codeScrollRef}
-            sx={{
-              flex: 1,
-              minHeight: 0,
-              overflow: "auto",
-              bgcolor: (t) => (t.palette.mode === "dark" ? "#12141A" : "#FAFBFE"),
-            }}
-          >
+          {/* Markdown Preview Reader OR Monospace Source Reader Area */}
+          {!loadingFile &&
+          !fileError &&
+          fileData &&
+          isMarkdownFile &&
+          markdownViewMode === "preview" ? (
+            <Box
+              ref={codeScrollRef}
+              data-hando-md-preview="true"
+              onClickCapture={handleMarkdownPreviewClickCapture}
+              sx={{
+                flex: 1,
+                minHeight: 0,
+                overflowY: "auto",
+                px: 2.5,
+                py: 2,
+                bgcolor: (t) => (t.palette.mode === "dark" ? "#14171F" : "#FFFFFF"),
+              }}
+            >
+              <ChatMarkdown content={fileData.content} onCopy={onCopy} isZh={isZh} />
+            </Box>
+          ) : (
+            <Box
+              ref={codeScrollRef}
+              sx={{
+                flex: 1,
+                minHeight: 0,
+                overflow: "auto",
+                bgcolor: (t) => (t.palette.mode === "dark" ? "#12141A" : "#FAFBFE"),
+              }}
+            >
             {loadingFile && !fileData ? (
               <Stack
                 alignItems="center"
@@ -1809,7 +2041,8 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                 })}
               </Box>
             )}
-          </Box>
+            </Box>
+          )}
         </Paper>
       )}
     </Box>

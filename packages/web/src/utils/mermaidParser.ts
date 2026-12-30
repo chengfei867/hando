@@ -98,10 +98,12 @@ export type ParsedMermaidDiagram =
   | ParsedSequenceDiagram
   | UnsupportedMermaidDiagram;
 
+export const MAX_MERMAID_SOURCE_CHARS = 64_000;
 export const MAX_FLOWCHART_NODES = 60;
 export const MAX_FLOWCHART_EDGES = 120;
 export const MAX_SEQUENCE_PARTICIPANTS = 20;
 export const MAX_SEQUENCE_ITEMS = 80;
+const MAX_INLINE_EDGE_LABEL_SCAN = 512;
 
 function decodeMermaidEntities(text: string): string {
   return text
@@ -297,6 +299,128 @@ function readTrailingPipeLabel(
   return null;
 }
 
+function scanInlineLabeledEdge(
+  slice: string,
+  prefixLen: number,
+  requireSpaceAroundLabel: boolean,
+  matchClosingAt: (
+    s: string,
+    idx: number,
+  ) => { closingLen: number; arrowEnd: boolean } | null,
+): { consumed: number; label?: string; arrowEnd: boolean } | null {
+  if (requireSpaceAroundLabel) {
+    const firstAfter = slice[prefixLen];
+    if (firstAfter !== " " && firstAfter !== "\t") return null;
+  }
+
+  let labelStart = prefixLen;
+  while (
+    labelStart < slice.length &&
+    (slice[labelStart] === " " || slice[labelStart] === "\t")
+  ) {
+    labelStart += 1;
+  }
+  if (labelStart >= slice.length) return null;
+
+  const scanLimit = Math.min(slice.length, labelStart + MAX_INLINE_EDGE_LABEL_SCAN);
+  let quote: '"' | "'" | null = null;
+
+  for (let j = labelStart; j < scanLimit; j++) {
+    const ch = slice[j];
+    if (quote) {
+      if (ch === "\\" && j + 1 < scanLimit) {
+        j += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (j > labelStart) {
+      if (requireSpaceAroundLabel) {
+        const prev = slice[j - 1];
+        if (prev !== " " && prev !== "\t") continue;
+      }
+      const closing = matchClosingAt(slice, j);
+      if (closing) {
+        const rawLabel = slice.slice(labelStart, j).trim();
+        if (!rawLabel) return null;
+        return {
+          consumed: j + closing.closingLen,
+          label: cleanMermaidLabel(rawLabel).join(" ").trim() || undefined,
+          arrowEnd: closing.arrowEnd,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+function matchBiSolidClosingAt(
+  s: string,
+  idx: number,
+): { closingLen: number; arrowEnd: boolean } | null {
+  if (s[idx] !== "-" || s[idx + 1] !== "-") return null;
+  let k = idx + 2;
+  while (k < s.length && s[k] === "-") k += 1;
+  if (s[k] === ">") {
+    return { closingLen: k + 1 - idx, arrowEnd: true };
+  }
+  return null;
+}
+
+function matchDottedClosingAt(
+  s: string,
+  idx: number,
+): { closingLen: number; arrowEnd: boolean } | null {
+  if (s[idx] !== ".") return null;
+  let k = idx + 1;
+  while (k < s.length && s[k] === ".") k += 1;
+  if (s[k] !== "-") return null;
+  if (s[k + 1] === ">") {
+    return { closingLen: k + 2 - idx, arrowEnd: true };
+  }
+  return { closingLen: k + 1 - idx, arrowEnd: false };
+}
+
+function matchThickClosingAt(
+  s: string,
+  idx: number,
+): { closingLen: number; arrowEnd: boolean } | null {
+  if (s[idx] !== "=" || s[idx + 1] !== "=") return null;
+  let k = idx + 2;
+  while (k < s.length && s[k] === "=") k += 1;
+  if (s[k] === ">") {
+    return { closingLen: k + 1 - idx, arrowEnd: true };
+  }
+  if (k - idx >= 3) {
+    return { closingLen: k - idx, arrowEnd: false };
+  }
+  return null;
+}
+
+function matchSolidClosingAt(
+  s: string,
+  idx: number,
+): { closingLen: number; arrowEnd: boolean } | null {
+  if (s[idx] !== "-" || s[idx + 1] !== "-") return null;
+  let k = idx + 2;
+  while (k < s.length && s[k] === "-") k += 1;
+  const term = s[k];
+  if (term === ">" || term === "x" || term === "o") {
+    return { closingLen: k + 1 - idx, arrowEnd: true };
+  }
+  if (k - idx >= 3) {
+    return { closingLen: k - idx, arrowEnd: false };
+  }
+  return null;
+}
+
 function tryMatchFlowchartEdgeAt(stmt: string, pos: number): RawEdgeOperator | null {
   const slice = stmt.slice(pos);
 
@@ -338,15 +462,17 @@ function tryMatchFlowchartEdgeAt(stmt: string, pos: number): RawEdgeOperator | n
       };
     }
 
-    const biLabeledSolid = /^<--\s+(.+?)\s+--+>/.exec(slice);
-    if (biLabeledSolid) {
-      return {
-        consumed: biLabeledSolid[0].length,
-        lineStyle: "solid",
-        arrowStart: true,
-        arrowEnd: true,
-        label: cleanMermaidLabel(biLabeledSolid[1]).join(" ").trim() || undefined,
-      };
+    if (slice.startsWith("<--")) {
+      const biLabeled = scanInlineLabeledEdge(slice, 3, true, matchBiSolidClosingAt);
+      if (biLabeled) {
+        return {
+          consumed: biLabeled.consumed,
+          lineStyle: "solid",
+          arrowStart: true,
+          arrowEnd: true,
+          label: biLabeled.label,
+        };
+      }
     }
     return null;
   }
@@ -377,25 +503,14 @@ function tryMatchFlowchartEdgeAt(stmt: string, pos: number): RawEdgeOperator | n
       };
     }
 
-    const dottedLabeledArrow = /^-\.\s*(.+?)\s*\.+->/.exec(slice);
-    if (dottedLabeledArrow) {
+    const dottedLabeled = scanInlineLabeledEdge(slice, 2, false, matchDottedClosingAt);
+    if (dottedLabeled) {
       return {
-        consumed: dottedLabeledArrow[0].length,
+        consumed: dottedLabeled.consumed,
         lineStyle: "dotted",
         arrowStart: false,
-        arrowEnd: true,
-        label: cleanMermaidLabel(dottedLabeledArrow[1]).join(" ").trim() || undefined,
-      };
-    }
-
-    const dottedLabeledLine = /^-\.\s*(.+?)\s*\.+-(?!>)/.exec(slice);
-    if (dottedLabeledLine) {
-      return {
-        consumed: dottedLabeledLine[0].length,
-        lineStyle: "dotted",
-        arrowStart: false,
-        arrowEnd: false,
-        label: cleanMermaidLabel(dottedLabeledLine[1]).join(" ").trim() || undefined,
+        arrowEnd: dottedLabeled.arrowEnd,
+        label: dottedLabeled.label,
       };
     }
     return null;
@@ -427,25 +542,14 @@ function tryMatchFlowchartEdgeAt(stmt: string, pos: number): RawEdgeOperator | n
       };
     }
 
-    const thickLabeledArrow = /^==\s*(.+?)\s*==+>/.exec(slice);
-    if (thickLabeledArrow) {
+    const thickLabeled = scanInlineLabeledEdge(slice, 2, false, matchThickClosingAt);
+    if (thickLabeled) {
       return {
-        consumed: thickLabeledArrow[0].length,
+        consumed: thickLabeled.consumed,
         lineStyle: "thick",
         arrowStart: false,
-        arrowEnd: true,
-        label: cleanMermaidLabel(thickLabeledArrow[1]).join(" ").trim() || undefined,
-      };
-    }
-
-    const thickLabeledLine = /^==\s*(.+?)\s*===+(?!>)/.exec(slice);
-    if (thickLabeledLine) {
-      return {
-        consumed: thickLabeledLine[0].length,
-        lineStyle: "thick",
-        arrowStart: false,
-        arrowEnd: false,
-        label: cleanMermaidLabel(thickLabeledLine[1]).join(" ").trim() || undefined,
+        arrowEnd: thickLabeled.arrowEnd,
+        label: thickLabeled.label,
       };
     }
     return null;
@@ -477,25 +581,14 @@ function tryMatchFlowchartEdgeAt(stmt: string, pos: number): RawEdgeOperator | n
       };
     }
 
-    const solidLabeledArrow = /^--\s+(.+?)\s+--+[>xo]/.exec(slice);
-    if (solidLabeledArrow) {
+    const solidLabeled = scanInlineLabeledEdge(slice, 2, true, matchSolidClosingAt);
+    if (solidLabeled) {
       return {
-        consumed: solidLabeledArrow[0].length,
+        consumed: solidLabeled.consumed,
         lineStyle: "solid",
         arrowStart: false,
-        arrowEnd: true,
-        label: cleanMermaidLabel(solidLabeledArrow[1]).join(" ").trim() || undefined,
-      };
-    }
-
-    const solidLabeledLine = /^--\s+(.+?)\s+---+(?![>xo])/.exec(slice);
-    if (solidLabeledLine) {
-      return {
-        consumed: solidLabeledLine[0].length,
-        lineStyle: "solid",
-        arrowStart: false,
-        arrowEnd: false,
-        label: cleanMermaidLabel(solidLabeledLine[1]).join(" ").trim() || undefined,
+        arrowEnd: solidLabeled.arrowEnd,
+        label: solidLabeled.label,
       };
     }
   }
@@ -777,10 +870,38 @@ function parseFlowchart(
   let truncated = false;
   let autoSubgraphIdx = 1;
 
+  // Pass 1: Pre-register all declared `subgraph` headers so forward references
+  // (`Web --> Daemon` before `subgraph Web`, or `UI --> Server` inside `subgraph Client`
+  // before `subgraph Server`) resolve to the subgraph container instead of creating phantom nodes.
+  let preAutoSubgraphIdx = 1;
+  const subgraphHeaderQueue: Array<{ id: string; title: string }> = [];
+  for (const stmt of statements) {
+    if (!stmt || FLOWCHART_IGNORED_DIRECTIVES.test(stmt)) continue;
+    const subgraphMatch = /^subgraph\b(.*)$/i.exec(stmt);
+    if (subgraphMatch) {
+      const header = parseSubgraphHeader(subgraphMatch[1], preAutoSubgraphIdx++);
+      subgraphHeaderQueue.push(header);
+      if (!subgraphsById.has(header.id)) {
+        const sg: MermaidSubgraph = { id: header.id, title: header.title, nodeIds: [] };
+        subgraphsById.set(sg.id, sg);
+        subgraphsOrder.push(sg);
+      }
+    }
+  }
+
   function registerNode(parsed: ParsedNodeToken): string | null {
-    // If bare identifier references an already-declared subgraph, treat it as a subgraph endpoint!
-    if (!parsed.explicitShape && subgraphsById.has(parsed.id)) {
-      return parsed.id;
+    // If identifier matches a declared subgraph (forward or backward), treat it as a subgraph endpoint
+    // and never insert a duplicate node with the same ID into `nodesById` or a parent subgraph's `nodeIds`.
+    const declaredSubgraph = subgraphsById.get(parsed.id);
+    if (declaredSubgraph) {
+      if (
+        parsed.explicitShape &&
+        parsed.label &&
+        declaredSubgraph.title === declaredSubgraph.id
+      ) {
+        declaredSubgraph.title = parsed.label.join(" ");
+      }
+      return declaredSubgraph.id;
     }
 
     const currentSubgraphId =
@@ -824,9 +945,16 @@ function parseFlowchart(
     return created.id;
   }
 
+  let subgraphHeaderCursor = 0;
+
   for (const stmt of statements) {
     if (!stmt || FLOWCHART_IGNORED_DIRECTIVES.test(stmt)) {
       continue;
+    }
+
+    if (nodesById.size >= MAX_FLOWCHART_NODES && edges.length >= MAX_FLOWCHART_EDGES) {
+      truncated = true;
+      break;
     }
 
     const dirMatch = /^direction\s+(TB|TD|BT|LR|RL)$/i.exec(stmt);
@@ -839,7 +967,9 @@ function parseFlowchart(
 
     const subgraphMatch = /^subgraph\b(.*)$/i.exec(stmt);
     if (subgraphMatch) {
-      const { id, title } = parseSubgraphHeader(subgraphMatch[1], autoSubgraphIdx++);
+      const { id, title } =
+        subgraphHeaderQueue[subgraphHeaderCursor++] ??
+        parseSubgraphHeader(subgraphMatch[1], autoSubgraphIdx++);
       let sg = subgraphsById.get(id);
       if (!sg) {
         sg = { id, title, nodeIds: [] };
@@ -1155,6 +1285,13 @@ function parseSequence(statements: string[]): ParsedMermaidDiagram {
 export function parseMermaidDiagram(source: string): ParsedMermaidDiagram {
   if (!source || typeof source !== "string") {
     return { kind: "unsupported", reason: "Empty Mermaid source" };
+  }
+
+  if (source.length > MAX_MERMAID_SOURCE_CHARS) {
+    return {
+      kind: "unsupported",
+      reason: `Mermaid source exceeds ${MAX_MERMAID_SOURCE_CHARS} characters`,
+    };
   }
 
   const cleaned = stripFrontmatterAndDirectives(source);
