@@ -19,6 +19,152 @@ export interface PathHighlightSegment {
   matched: boolean;
 }
 
+export interface ParsedExplorerSearchQuery {
+  fileQuery: string;
+  targetLine?: number;
+  targetEndLine?: number;
+}
+
+const RECOGNIZED_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".go",
+  ".rs",
+  ".java",
+  ".kt",
+  ".kts",
+  ".swift",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".cs",
+  ".rb",
+  ".php",
+  ".sh",
+  ".zsh",
+  ".bash",
+  ".md",
+  ".mdx",
+  ".json",
+  ".jsonc",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".xml",
+  ".html",
+  ".css",
+  ".scss",
+  ".less",
+  ".sql",
+  ".graphql",
+  ".gql",
+  ".proto",
+  ".vue",
+  ".svelte",
+  ".astro",
+  ".dockerfile",
+  ".tf",
+  ".lua",
+  ".zig",
+  ".ex",
+  ".exs",
+  ".prisma",
+  ".svg",
+]);
+
+const RECOGNIZED_EXACT_FILENAMES: ReadonlySet<string> = new Set([
+  "Dockerfile",
+  "Makefile",
+  "Justfile",
+  "Gemfile",
+  "Procfile",
+  "CMakeLists.txt",
+  "Cargo.toml",
+  "Cargo.lock",
+  "go.mod",
+  "go.sum",
+  "package.json",
+  "tsconfig.json",
+  "README.md",
+  ".gitignore",
+  ".dockerignore",
+  ".editorconfig",
+  ".npmrc",
+  ".nvmrc",
+  ".env.example",
+]);
+
+const BARE_DOMAIN_OR_RUNTIME_DENYLIST: ReadonlySet<string> = new Set([
+  "node.js",
+  "next.js",
+  "nuxt.js",
+  "vue.js",
+  "react.js",
+  "three.js",
+  "angular.js",
+  "express.js",
+  "nest.js",
+  "xterm.js",
+  "d3.js",
+  "p5.js",
+  "chart.js",
+  "highlight.js",
+  "prism.js",
+  "bun.sh",
+  "esm.sh",
+  "brew.sh",
+  "cht.sh",
+  "cursor.sh",
+  "platform.sh",
+  "docs.rs",
+  "crates.rs",
+  "lib.rs",
+]);
+
+const INLINE_CODE_FORBIDDEN_CHARS_RE = /[=;|&<>(){}[\]$*?"'`]/;
+
+function normalizeParsedLineNumbers(
+  firstRaw: string | undefined,
+  secondRaw: string | undefined,
+): { startLine?: number; endLine?: number; lineLabel?: string } {
+  const first = firstRaw ? Number.parseInt(firstRaw, 10) : Number.NaN;
+  const second = secondRaw ? Number.parseInt(secondRaw, 10) : Number.NaN;
+  const firstValid = Number.isFinite(first) && first >= 1 ? first : undefined;
+  const secondValid = Number.isFinite(second) && second >= 1 ? second : undefined;
+
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+
+  if (firstValid !== undefined && secondValid !== undefined) {
+    const lo = Math.min(firstValid, secondValid);
+    const hi = Math.max(firstValid, secondValid);
+    startLine = lo;
+    endLine = hi > lo ? hi : undefined;
+  } else if (firstValid !== undefined) {
+    startLine = firstValid;
+  } else if (secondValid !== undefined) {
+    startLine = secondValid;
+  }
+
+  const lineLabel =
+    startLine !== undefined
+      ? endLine !== undefined && endLine !== startLine
+        ? `L${startLine}-L${endLine}`
+        : `L${startLine}`
+      : undefined;
+
+  return { startLine, endLine, lineLabel };
+}
+
 function safeDecodeUriComponent(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -70,18 +216,12 @@ export function parseFileLinkHref(href: string | null | undefined): ParsedFileLi
   let endLine: number | undefined;
 
   if (rawHash) {
-    const lineMatch = /^L?(\d+)(?:[:C]\d+)?(?:-L?(\d+)(?:[:C]\d+)?)?$/i.exec(rawHash);
+    const lineMatch =
+      /^L?(\d+)(?:[:C]\d+)?(?:[-\u2013\u2014]L?(\d+)(?:[:C]\d+)?)?$/i.exec(rawHash);
     if (lineMatch) {
-      const first = Number.parseInt(lineMatch[1], 10);
-      const second = lineMatch[2] ? Number.parseInt(lineMatch[2], 10) : undefined;
-      if (Number.isFinite(first) && first >= 1) {
-        if (second !== undefined && Number.isFinite(second) && second >= 1) {
-          startLine = Math.min(first, second);
-          endLine = Math.max(first, second);
-        } else {
-          startLine = first;
-        }
-      }
+      const norm = normalizeParsedLineNumbers(lineMatch[1], lineMatch[2]);
+      startLine = norm.startLine;
+      endLine = norm.endLine;
     }
   }
 
@@ -341,4 +481,197 @@ export function sortWorkspaceTasks<
     const tb = Date.parse(latestTimestampByTask[b.id] || b.updatedAt || b.createdAt || "") || 0;
     return tb - ta;
   });
+}
+
+/**
+ * Parses backticked inline-code file & line references emitted by Codex CLI, Claude Code, etc.
+ * Examples:
+ * - `packages/daemon/src/handoff-builder.ts:288`
+ * - `controllers/ax/sandbox_facade_extra.go:119–154` (ASCII `-`, en-dash `\u2013`, em-dash `\u2014`)
+ * - `src/App.tsx#L10-L25`
+ * - `README.md`
+ */
+export function parseInlineCodeFileReference(
+  rawText: string | null | undefined,
+): ParsedFileLink | null {
+  if (!rawText) return null;
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed.length > 240) return null;
+
+  if (/^file:\/\//i.test(trimmed)) {
+    return /\s/.test(trimmed) ? null : parseFileLinkHref(trimmed);
+  }
+  if (/\s/.test(trimmed)) return null;
+  if (trimmed.startsWith("-") || trimmed.startsWith("@") || trimmed.startsWith("~")) {
+    return null;
+  }
+  if (trimmed.includes("://")) return null;
+  if (INLINE_CODE_FORBIDDEN_CHARS_RE.test(trimmed)) return null;
+
+  let rawFilePath = trimmed;
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+  let lineLabel: string | undefined;
+
+  const hashIdx = trimmed.indexOf("#");
+  if (hashIdx >= 0) {
+    rawFilePath = trimmed.slice(0, hashIdx);
+    const rawHash = trimmed.slice(hashIdx + 1);
+    const hashLineMatch =
+      /^L?(\d+)(?:[:C]\d+)?(?:[-\u2013\u2014]L?(\d+)(?:[:C]\d+)?)?$/i.exec(rawHash);
+    if (!hashLineMatch) {
+      return null;
+    }
+    const norm = normalizeParsedLineNumbers(hashLineMatch[1], hashLineMatch[2]);
+    startLine = norm.startLine;
+    endLine = norm.endLine;
+    lineLabel = norm.lineLabel;
+  } else {
+    const colonLineMatch =
+      /:L?(\d+)(?::\d+)?(?:[-\u2013\u2014]L?(\d+)(?::\d+)?)?$/i.exec(trimmed);
+    if (colonLineMatch && colonLineMatch.index > 0) {
+      rawFilePath = trimmed.slice(0, colonLineMatch.index);
+      const norm = normalizeParsedLineNumbers(colonLineMatch[1], colonLineMatch[2]);
+      startLine = norm.startLine;
+      endLine = norm.endLine;
+      lineLabel = norm.lineLabel;
+    }
+  }
+
+  if (
+    !rawFilePath ||
+    rawFilePath.endsWith("/") ||
+    rawFilePath.includes("//") ||
+    rawFilePath.includes("\\") ||
+    rawFilePath.includes("...") ||
+    rawFilePath.includes("#")
+  ) {
+    return null;
+  }
+
+  // Reject scheme-like prefixes (`node:fs`, `node:path`) while allowing Windows drive letters (`C:/...`)
+  if (rawFilePath.includes(":") && !/^[A-Za-z]:\//.test(rawFilePath)) {
+    return null;
+  }
+
+  // Reject IPv4/dotted numeric strings (`127.0.0.1`), semver strings (`v1.2.3`), and `localhost`
+  if (
+    rawFilePath.toLowerCase() === "localhost" ||
+    /^\d+(?:\.\d+)+$/.test(rawFilePath) ||
+    /^v\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.-]+)?$/i.test(rawFilePath)
+  ) {
+    return null;
+  }
+
+  const segments = rawFilePath.split("/");
+  const basename = segments[segments.length - 1] || "";
+  if (!basename || basename === "." || basename === "..") {
+    return null;
+  }
+
+  if (
+    !rawFilePath.includes("/") &&
+    startLine === undefined &&
+    (BARE_DOMAIN_OR_RUNTIME_DENYLIST.has(basename.toLowerCase()) ||
+      /^www\./i.test(basename))
+  ) {
+    return null;
+  }
+
+  const isExactWellKnown = RECOGNIZED_EXACT_FILENAMES.has(basename);
+  let hasRecognizedExt = false;
+  if (!isExactWellKnown) {
+    const lastDot = basename.lastIndexOf(".");
+    if (lastDot > 0) {
+      const stem = basename.slice(0, lastDot);
+      const ext = basename.slice(lastDot).toLowerCase();
+      if (!/^\.+$/.test(stem) && RECOGNIZED_FILE_EXTENSIONS.has(ext)) {
+        hasRecognizedExt = true;
+      }
+    }
+  }
+
+  if (!isExactWellKnown && !hasRecognizedExt) {
+    return null;
+  }
+
+  return {
+    path: rawFilePath,
+    basename,
+    startLine,
+    endLine,
+    lineLabel,
+  };
+}
+
+/**
+ * Splits a Code Browser search query into a clean fuzzy `fileQuery` and optional `targetLine` / `targetEndLine`.
+ * Supports `:250`, `:250-270`, `App.tsx:128`, and `src/server.ts#L40-L55`.
+ */
+export function parseExplorerSearchQuery(raw: string): ParsedExplorerSearchQuery {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { fileQuery: "" };
+  }
+
+  const pureLineMatch =
+    /^[:#]L?(\d+)(?:[:C]\d+)?(?:[-\u2013\u2014]L?(\d+)(?:[:C]\d+)?)?$/i.exec(trimmed);
+  if (pureLineMatch) {
+    const norm = normalizeParsedLineNumbers(pureLineMatch[1], pureLineMatch[2]);
+    return {
+      fileQuery: "",
+      ...(norm.startLine !== undefined ? { targetLine: norm.startLine } : {}),
+      ...(norm.endLine !== undefined ? { targetEndLine: norm.endLine } : {}),
+    };
+  }
+
+  const hashLineMatch =
+    /^(.*?)#L?(\d+)(?:[:C]\d+)?(?:[-\u2013\u2014]L?(\d+)(?:[:C]\d+)?)?$/i.exec(trimmed);
+  if (hashLineMatch) {
+    const fileQuery = hashLineMatch[1].trim();
+    const norm = normalizeParsedLineNumbers(hashLineMatch[2], hashLineMatch[3]);
+    return {
+      fileQuery,
+      ...(norm.startLine !== undefined ? { targetLine: norm.startLine } : {}),
+      ...(norm.endLine !== undefined ? { targetEndLine: norm.endLine } : {}),
+    };
+  }
+
+  const colonLineMatch =
+    /:L?(\d+)(?::\d+)?(?:[-\u2013\u2014]L?(\d+)(?::\d+)?)?$/i.exec(trimmed);
+  if (colonLineMatch && colonLineMatch.index > 0) {
+    const fileQuery = trimmed.slice(0, colonLineMatch.index).trim();
+    const norm = normalizeParsedLineNumbers(colonLineMatch[1], colonLineMatch[2]);
+    return {
+      fileQuery,
+      ...(norm.startLine !== undefined ? { targetLine: norm.startLine } : {}),
+      ...(norm.endLine !== undefined ? { targetEndLine: norm.endLine } : {}),
+    };
+  }
+
+  const incompleteSuffixMatch = /^(.*?)(?::L?|#L?)$/i.exec(trimmed);
+  if (incompleteSuffixMatch) {
+    return { fileQuery: incompleteSuffixMatch[1].trim() };
+  }
+
+  return { fileQuery: trimmed };
+}
+
+/**
+ * Parses a compact Go-To-Line input value (`250`, `:250`, `250-270`, `L250–L270`) into 1-based line bounds.
+ */
+export function parseGotoLineInput(
+  raw: string,
+): { startLine: number; endLine?: number } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match =
+    /^[:#]?L?(\d+)(?:[:C]\d+)?(?:[-\u2013\u2014]L?(\d+)(?:[:C]\d+)?)?$/i.exec(trimmed);
+  if (!match) return null;
+  const norm = normalizeParsedLineNumbers(match[1], match[2]);
+  if (norm.startLine === undefined) return null;
+  return {
+    startLine: norm.startLine,
+    ...(norm.endLine !== undefined ? { endLine: norm.endLine } : {}),
+  };
 }

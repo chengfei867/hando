@@ -14,11 +14,13 @@ import {
   IconButton,
   Paper,
   Stack,
+  Tooltip,
   Typography,
 } from "@mui/material";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import SwapHorizRoundedIcon from "@mui/icons-material/SwapHorizRounded";
@@ -80,6 +82,84 @@ function formatExactTimestamp(iso?: string): string {
   }
   return `${md} ${time}`;
 }
+
+const TurnCopyIconButton = memo(function TurnCopyIconButton({
+  text,
+  onCopy,
+  tooltip,
+  copiedTooltip,
+  dataRole,
+  revealOnHover = false,
+}: {
+  text: string;
+  onCopy: (text: string) => void;
+  tooltip: string;
+  copiedTooltip: string;
+  dataRole: "assistant" | "user";
+  revealOnHover?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  return (
+    <Tooltip title={copied ? copiedTooltip : tooltip} enterDelay={250}>
+      <IconButton
+        size="small"
+        data-hando-copy-turn={dataRole}
+        aria-label={tooltip}
+        onClick={(e) => {
+          e.stopPropagation();
+          onCopy(text);
+          setCopied(true);
+          if (timerRef.current !== null) {
+            window.clearTimeout(timerRef.current);
+          }
+          timerRef.current = window.setTimeout(() => {
+            setCopied(false);
+            timerRef.current = null;
+          }, 1500);
+        }}
+        sx={{
+          p: 0.4,
+          borderRadius: "6px",
+          color: copied ? "success.main" : "text.secondary",
+          opacity: copied ? 1 : revealOnHover ? 0 : 0.55,
+          transition:
+            "opacity 140ms ease, color 140ms ease, background-color 140ms ease",
+          ...(revealOnHover
+            ? {
+                ".hando-user-turn:hover &, &:focus-visible": {
+                  opacity: copied ? 1 : 0.72,
+                },
+                "@media (hover: none)": {
+                  opacity: copied ? 1 : 0.55,
+                },
+              }
+            : null),
+          "&:hover": {
+            opacity: "1 !important",
+            color: copied ? "success.main" : "text.primary",
+            bgcolor: "action.hover",
+          },
+        }}
+      >
+        {copied ? (
+          <CheckRoundedIcon sx={{ fontSize: 13.5 }} />
+        ) : (
+          <ContentCopyRoundedIcon sx={{ fontSize: 13.5 }} />
+        )}
+      </IconButton>
+    </Tooltip>
+  );
+});
 
 const CompactToolRow = memo(function CompactToolRow({
   step,
@@ -695,18 +775,38 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
         )}
 
         {/* Final Markdown Reply */}
-        {turn.replies.length > 0 && (
-          <Stack spacing={1.25}>
-            {turn.replies.map((reply) => (
-              <ChatMarkdown
-                key={reply.id}
-                content={localizeDelegationPrefix(reply.content, isZh)}
-                onCopy={onCopy}
-                isZh={isZh}
-              />
-            ))}
-          </Stack>
-        )}
+        {turn.replies.length > 0 && (() => {
+          const combinedReplyMarkdown = turn.replies
+            .map((reply) => localizeDelegationPrefix(reply.content, isZh))
+            .filter((text) => text.trim().length > 0)
+            .join("\n\n");
+
+          return (
+            <>
+              <Stack spacing={1.25}>
+                {turn.replies.map((reply) => (
+                  <ChatMarkdown
+                    key={reply.id}
+                    content={localizeDelegationPrefix(reply.content, isZh)}
+                    onCopy={onCopy}
+                    isZh={isZh}
+                  />
+                ))}
+              </Stack>
+              {Boolean(onCopy) && combinedReplyMarkdown.trim().length > 0 && (
+                <Box sx={{ mt: 0.4, ml: -0.4, display: "flex", alignItems: "center" }}>
+                  <TurnCopyIconButton
+                    text={combinedReplyMarkdown}
+                    onCopy={onCopy}
+                    tooltip={isZh ? "复制回复" : "Copy reply"}
+                    copiedTooltip={isZh ? "已复制" : "Copied"}
+                    dataRole="assistant"
+                  />
+                </Box>
+              )}
+            </>
+          );
+        })()}
 
         {/* Standalone recovery banner for imported turns ending in tool/step failure without a system_notice */}
         {standaloneFailureText && (
@@ -901,7 +1001,10 @@ const TimelineEventRow = memo(function TimelineEventRow({
     const userTsText = formatExactTimestamp(evt.timestamp);
 
     return (
-      <Box sx={{ ...perfSx, display: "flex", flexDirection: "column", alignItems: "flex-end" }}>
+      <Box
+        className="hando-user-turn"
+        sx={{ ...perfSx, display: "flex", flexDirection: "column", alignItems: "flex-end" }}
+      >
         <Paper
           elevation={0}
           sx={{
@@ -963,19 +1066,36 @@ const TimelineEventRow = memo(function TimelineEventRow({
             </Typography>
           )}
         </Paper>
-        {userTsText && (
-          <Typography
-            variant="caption"
-            color="text.disabled"
-            sx={{
-              mt: 0.4,
-              pr: 0.5,
-              fontSize: 10.5,
-              fontFamily: '"JetBrains Mono", monospace',
-            }}
+        {(userTsText || (Boolean(onCopy) && Boolean(trimmed))) && (
+          <Stack
+            direction="row"
+            spacing={0.35}
+            alignItems="center"
+            sx={{ mt: 0.3, pr: 0.5, minHeight: 20 }}
           >
-            {userTsText}
-          </Typography>
+            {Boolean(onCopy) && Boolean(trimmed) && (
+              <TurnCopyIconButton
+                text={displayContent}
+                onCopy={onCopy}
+                tooltip={isZh ? "复制消息" : "Copy message"}
+                copiedTooltip={isZh ? "已复制" : "Copied"}
+                dataRole="user"
+                revealOnHover
+              />
+            )}
+            {userTsText && (
+              <Typography
+                variant="caption"
+                color="text.disabled"
+                sx={{
+                  fontSize: 10.5,
+                  fontFamily: '"JetBrains Mono", monospace',
+                }}
+              >
+                {userTsText}
+              </Typography>
+            )}
+          </Stack>
         )}
       </Box>
     );

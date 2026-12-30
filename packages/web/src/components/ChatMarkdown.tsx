@@ -1,18 +1,23 @@
-import { memo, useMemo } from "react";
+import { createContext, memo, useContext, useMemo } from "react";
 import { Box, IconButton, Tooltip, Typography } from "@mui/material";
 import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
 import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { useFileLinkContext } from "../utils/fileLinkContext.js";
+import {
+  useFileLinkContext,
+  type OpenFileLinkHandler,
+} from "../utils/fileLinkContext.js";
 import {
   allowSafeAndFileUrlTransform,
   parseFileLinkHref,
+  parseInlineCodeFileReference,
 } from "../utils/workspaceFileHelpers.js";
 
 export { allowSafeAndFileUrlTransform };
 
 const REMARK_PLUGINS = [remarkGfm];
+const InsideMarkdownLinkContext = createContext(false);
 
 interface ChatMarkdownProps {
   content: string;
@@ -29,6 +34,124 @@ function flattenTextChildren(children: React.ReactNode): string {
     return children.map(flattenTextChildren).join("");
   }
   return "";
+}
+
+function InlineCodeToken({
+  rawText,
+  isZh,
+  onOpenFileLink,
+  children,
+  codeProps,
+}: {
+  rawText: string;
+  isZh: boolean;
+  onOpenFileLink?: OpenFileLinkHandler;
+  children: React.ReactNode;
+  codeProps: React.HTMLAttributes<HTMLElement>;
+}) {
+  const isInsideLink = useContext(InsideMarkdownLinkContext);
+  const inlineFileRef =
+    onOpenFileLink && !isInsideLink ? parseInlineCodeFileReference(rawText) : null;
+
+  if (inlineFileRef && onOpenFileLink) {
+    const tooltipTitle = isZh
+      ? `点击在右侧「代码浏览」打开${inlineFileRef.lineLabel ? ` (${inlineFileRef.lineLabel})` : ""}`
+      : `Click to open in Code Browser${inlineFileRef.lineLabel ? ` (${inlineFileRef.lineLabel})` : ""}`;
+
+    return (
+      <Tooltip
+        title={<Box sx={{ whiteSpace: "pre-line", fontSize: 11.5 }}>{tooltipTitle}</Box>}
+        enterDelay={300}
+      >
+        <Box
+          component="code"
+          data-hando-inline-file="true"
+          role="button"
+          tabIndex={0}
+          onClick={(e: React.MouseEvent<HTMLElement>) => {
+            const sel =
+              typeof window !== "undefined" ? window.getSelection()?.toString() : "";
+            if (sel) return;
+            e.preventDefault();
+            e.stopPropagation();
+            onOpenFileLink(
+              inlineFileRef.path,
+              inlineFileRef.startLine,
+              inlineFileRef.endLine,
+            );
+          }}
+          onKeyDown={(e: React.KeyboardEvent<HTMLElement>) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenFileLink(
+                inlineFileRef.path,
+                inlineFileRef.startLine,
+                inlineFileRef.endLine,
+              );
+            }
+          }}
+          sx={{
+            fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+            fontSize: "0.86em",
+            px: 0.75,
+            py: 0.15,
+            borderRadius: "6px",
+            cursor: "pointer",
+            color: (t) => (t.palette.mode === "dark" ? "#93C5FD" : "#1967D2"),
+            border: "1px solid",
+            borderColor: (t) =>
+              t.palette.mode === "dark"
+                ? "rgba(138, 180, 248, 0.26)"
+                : "rgba(26, 115, 232, 0.22)",
+            bgcolor: (t) =>
+              t.palette.mode === "dark"
+                ? "rgba(138, 180, 248, 0.10)"
+                : "rgba(26, 115, 232, 0.055)",
+            textDecoration: "underline",
+            textDecorationColor: (t) =>
+              t.palette.mode === "dark"
+                ? "rgba(138, 180, 248, 0.34)"
+                : "rgba(26, 115, 232, 0.28)",
+            textUnderlineOffset: "2.5px",
+            transition:
+              "background-color 140ms ease, border-color 140ms ease, text-decoration-color 140ms ease",
+            "&:hover": {
+              borderColor: "primary.main",
+              textDecorationColor: "primary.main",
+              bgcolor: (t) =>
+                t.palette.mode === "dark"
+                  ? "rgba(138, 180, 248, 0.19)"
+                  : "rgba(26, 115, 232, 0.115)",
+            },
+          }}
+          {...codeProps}
+        >
+          {children}
+        </Box>
+      </Tooltip>
+    );
+  }
+
+  return (
+    <Box
+      component="code"
+      sx={{
+        fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+        fontSize: "0.86em",
+        px: 0.75,
+        py: 0.15,
+        borderRadius: "6px",
+        bgcolor: (t) =>
+          t.palette.mode === "dark"
+            ? "rgba(255,255,255,0.09)"
+            : "rgba(15,23,42,0.06)",
+      }}
+      {...codeProps}
+    >
+      {children}
+    </Box>
+  );
 }
 
 export const ChatMarkdown = memo(function ChatMarkdown({
@@ -57,85 +180,89 @@ export const ChatMarkdown = memo(function ChatMarkdown({
             : `Click to open in Code Browser${parsedFile.lineLabel ? ` (${parsedFile.lineLabel})` : ""}\n${parsedFile.path}`;
 
           return (
-            <Tooltip
-              title={<Box sx={{ whiteSpace: "pre-line", fontSize: 11.5 }}>{tooltipTitle}</Box>}
-              enterDelay={350}
-            >
-              <Box
-                component="a"
-                href={href}
-                data-hando-file-link="true"
-                onClick={(e: React.MouseEvent<HTMLAnchorElement>) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onOpenFileLink?.(
-                    parsedFile.path,
-                    parsedFile.startLine,
-                    parsedFile.endLine,
-                  );
-                }}
-                sx={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 0.4,
-                  px: 0.7,
-                  py: "1px",
-                  mx: "1px",
-                  borderRadius: "6px",
-                  fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
-                  fontSize: "0.86em",
-                  fontWeight: 500,
-                  lineHeight: 1.45,
-                  verticalAlign: "baseline",
-                  textDecoration: "none !important",
-                  cursor: "pointer",
-                  color: "primary.main",
-                  border: "1px solid",
-                  borderColor: (t) =>
-                    t.palette.mode === "dark"
-                      ? "rgba(138, 180, 248, 0.28)"
-                      : "rgba(26, 115, 232, 0.22)",
-                  bgcolor: (t) =>
-                    t.palette.mode === "dark"
-                      ? "rgba(138, 180, 248, 0.11)"
-                      : "rgba(26, 115, 232, 0.065)",
-                  transition:
-                    "background-color 140ms ease, border-color 140ms ease",
-                  "&:hover": {
+            <InsideMarkdownLinkContext.Provider value={true}>
+              <Tooltip
+                title={<Box sx={{ whiteSpace: "pre-line", fontSize: 11.5 }}>{tooltipTitle}</Box>}
+                enterDelay={350}
+              >
+                <Box
+                  component="a"
+                  href={href}
+                  data-hando-file-link="true"
+                  onClick={(e: React.MouseEvent<HTMLAnchorElement>) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onOpenFileLink?.(
+                      parsedFile.path,
+                      parsedFile.startLine,
+                      parsedFile.endLine,
+                    );
+                  }}
+                  sx={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 0.4,
+                    px: 0.7,
+                    py: "1px",
+                    mx: "1px",
+                    borderRadius: "6px",
+                    fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+                    fontSize: "0.86em",
+                    fontWeight: 500,
+                    lineHeight: 1.45,
+                    verticalAlign: "baseline",
                     textDecoration: "none !important",
-                    borderColor: "primary.main",
+                    cursor: "pointer",
+                    color: "primary.main",
+                    border: "1px solid",
+                    borderColor: (t) =>
+                      t.palette.mode === "dark"
+                        ? "rgba(138, 180, 248, 0.28)"
+                        : "rgba(26, 115, 232, 0.22)",
                     bgcolor: (t) =>
                       t.palette.mode === "dark"
-                        ? "rgba(138, 180, 248, 0.20)"
-                        : "rgba(26, 115, 232, 0.12)",
-                  },
-                }}
-              >
-                <DescriptionOutlinedIcon
-                  sx={{ fontSize: "1.02em", opacity: 0.85, flexShrink: 0 }}
-                />
-                <span>{children}</span>
-                {!alreadyHasLineHint && parsedFile.lineLabel && (
-                  <Box
-                    component="span"
-                    sx={{
-                      fontSize: "0.88em",
-                      fontWeight: 600,
-                      opacity: 0.78,
-                    }}
-                  >
-                    #{parsedFile.lineLabel}
-                  </Box>
-                )}
-              </Box>
-            </Tooltip>
+                        ? "rgba(138, 180, 248, 0.11)"
+                        : "rgba(26, 115, 232, 0.065)",
+                    transition:
+                      "background-color 140ms ease, border-color 140ms ease",
+                    "&:hover": {
+                      textDecoration: "none !important",
+                      borderColor: "primary.main",
+                      bgcolor: (t) =>
+                        t.palette.mode === "dark"
+                          ? "rgba(138, 180, 248, 0.20)"
+                          : "rgba(26, 115, 232, 0.12)",
+                    },
+                  }}
+                >
+                  <DescriptionOutlinedIcon
+                    sx={{ fontSize: "1.02em", opacity: 0.85, flexShrink: 0 }}
+                  />
+                  <span>{children}</span>
+                  {!alreadyHasLineHint && parsedFile.lineLabel && (
+                    <Box
+                      component="span"
+                      sx={{
+                        fontSize: "0.88em",
+                        fontWeight: 600,
+                        opacity: 0.78,
+                      }}
+                    >
+                      #{parsedFile.lineLabel}
+                    </Box>
+                  )}
+                </Box>
+              </Tooltip>
+            </InsideMarkdownLinkContext.Provider>
           );
         }
 
         return (
-          <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
-            {children}
-          </a>
+          <InsideMarkdownLinkContext.Provider value={true}>
+            <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+              {children}
+            </a>
+          </InsideMarkdownLinkContext.Provider>
         );
       },
       table({ children, ...props }) {
@@ -152,23 +279,14 @@ export const ChatMarkdown = memo(function ChatMarkdown({
 
         if (!isBlock) {
           return (
-            <Box
-              component="code"
-              sx={{
-                fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
-                fontSize: "0.86em",
-                px: 0.75,
-                py: 0.15,
-                borderRadius: "6px",
-                bgcolor: (t) =>
-                  t.palette.mode === "dark"
-                    ? "rgba(255,255,255,0.09)"
-                    : "rgba(15,23,42,0.06)",
-              }}
-              {...props}
+            <InlineCodeToken
+              rawText={rawText}
+              isZh={isZh}
+              onOpenFileLink={onOpenFileLink}
+              codeProps={props}
             >
               {children}
-            </Box>
+            </InlineCodeToken>
           );
         }
 

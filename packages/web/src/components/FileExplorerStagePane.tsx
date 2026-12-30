@@ -32,6 +32,8 @@ import {
 import {
   formatFileCitation,
   formatRelativeWorkspacePath,
+  parseExplorerSearchQuery,
+  parseGotoLineInput,
 } from "../utils/workspaceFileHelpers.js";
 
 export interface FileOpenRequest {
@@ -162,6 +164,11 @@ const CodeLineRow = memo(function CodeLineRow({
       <span
         className="hando-code-gutter"
         title={gutterHint}
+        onMouseDown={(e) => {
+          if (e.shiftKey) {
+            e.preventDefault();
+          }
+        }}
         onClick={(e) => {
           e.preventDefault();
           onLineClick(lineNumber, e.shiftKey);
@@ -227,6 +234,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   } | null>(null);
 
   const [copiedKind, setCopiedKind] = useState<"path" | "code" | null>(null);
+  const [gotoLineText, setGotoLineText] = useState("");
 
   const searchBoxRootRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -236,28 +244,35 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
   const selectionAnchorRef = useRef<number | null>(null);
   const prevWorkspaceRef = useRef<string>(workspacePath);
   const lastHandledOpenSeqRef = useRef<number>(0);
+  const resolvedSuffixCacheRef = useRef<Map<string, string>>(new Map());
 
   // Reset open file when switching to a different workspace repo/worktree (unless driven by openFileRequest)
   useEffect(() => {
     if (prevWorkspaceRef.current !== workspacePath) {
       prevWorkspaceRef.current = workspacePath;
+      resolvedSuffixCacheRef.current.clear();
       if (!openFileRequest || openFileRequest.seq === lastHandledOpenSeqRef.current) {
         setSelectedFilePath("");
         setFileState(null);
         setFileError(null);
         setHighlightRange(null);
+        setGotoLineText("");
       }
     }
   }, [workspacePath, openFileRequest]);
 
-  // Handle external `file://...#L10-L25` open requests
+  // Handle external `file://...#L10-L25` and inline-code `path:line` open requests
   useEffect(() => {
     if (!openFileRequest || openFileRequest.seq <= 0) return;
     if (openFileRequest.seq === lastHandledOpenSeqRef.current) return;
     lastHandledOpenSeqRef.current = openFileRequest.seq;
 
     setPickerOpen(false);
-    setSelectedFilePath(openFileRequest.targetPath);
+    setGotoLineText("");
+    const cachedResolved = resolvedSuffixCacheRef.current.get(
+      `${workspacePath}::${openFileRequest.targetPath}`,
+    );
+    setSelectedFilePath(cachedResolved || openFileRequest.targetPath);
 
     if (openFileRequest.startLine && openFileRequest.startLine >= 1) {
       const start = openFileRequest.startLine;
@@ -281,14 +296,22 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
         endLine: 1,
       });
     }
-  }, [openFileRequest]);
+  }, [openFileRequest, workspacePath]);
+
+  const parsedSearch = useMemo(
+    () => parseExplorerSearchQuery(searchQuery),
+    [searchQuery],
+  );
+  const isTypingPureLineJump = Boolean(
+    selectedFilePath && /^[:#]/.test(searchQuery.trim()),
+  );
 
   // Search workspace files whenever the dropdown picker is open OR no file is open yet
-  const shouldFetchFileList = pickerOpen || !selectedFilePath;
+  const shouldFetchFileList = (pickerOpen || !selectedFilePath) && !isTypingPureLineJump;
   const { files: matchedFiles, loading: loadingFiles } = useWorkspaceFilesSearch(
     shouldFetchFileList,
     workspacePath,
-    searchQuery,
+    parsedSearch.fileQuery,
     70,
     120,
     filesRefreshNonce,
@@ -350,6 +373,44 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
         signal: controller.signal,
       })
         .then(async (res) => {
+          if (
+            res.status === 404 &&
+            workspacePath &&
+            !targetReqPath.startsWith("/") &&
+            !targetReqPath.includes("..")
+          ) {
+            const cleanRel = targetReqPath.replace(/^(?:\.\/)+/, "");
+            const baseName = cleanRel.split("/").pop() || "";
+            if (baseName) {
+              const searchParams = new URLSearchParams({
+                path: workspacePath,
+                q: baseName,
+                limit: "60",
+              });
+              const listRes = await fetch(
+                `/api/workspace/files?${searchParams.toString()}`,
+                { signal: controller.signal },
+              ).catch(() => null);
+              if (listRes && listRes.ok) {
+                const listData = (await listRes.json().catch(() => ({}))) as {
+                  files?: WorkspaceFileEntry[];
+                };
+                const candidates = (listData.files ?? []).filter(
+                  (f) => f.path === cleanRel || f.path.endsWith(`/${cleanRel}`),
+                );
+                if (candidates.length > 0 && candidates[0].path !== targetReqPath) {
+                  resolvedSuffixCacheRef.current.set(
+                    `${workspacePath}::${targetReqPath}`,
+                    candidates[0].path,
+                  );
+                  if (!controller.signal.aborted) {
+                    setSelectedFilePath(candidates[0].path);
+                  }
+                  return null;
+                }
+              }
+            }
+          }
           if (!res.ok) {
             const err = (await res.json().catch(() => ({}))) as { error?: string };
             throw new Error(err.error || `HTTP ${res.status}`);
@@ -357,7 +418,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
           return (await res.json()) as { file: WorkspaceFileContentResponse };
         })
         .then((data) => {
-          if (controller.signal.aborted) return;
+          if (!data || controller.signal.aborted) return;
           setFileState({ requestedPath: targetReqPath, file: data.file });
           setFileError(null);
         })
@@ -436,13 +497,48 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
     return () => window.cancelAnimationFrame(raf);
   }, [pendingScrollRange, loadingFile, fileData, codeLines.length, highlightRange]);
 
-  const handlePickFile = useCallback((entry: WorkspaceFileEntry) => {
-    setSelectedFilePath(entry.path);
-    setPickerOpen(false);
-    setHighlightRange(null);
-    selectionAnchorRef.current = null;
-    setPendingScrollRange({ seq: Date.now(), startLine: 1, endLine: 1 });
+  const jumpToLineRange = useCallback((rawStart: number, rawEnd?: number) => {
+    if (!Number.isFinite(rawStart) || rawStart < 1) return;
+    const first = Math.max(1, Math.floor(rawStart));
+    const second =
+      rawEnd !== undefined && Number.isFinite(rawEnd) && rawEnd >= 1
+        ? Math.max(1, Math.floor(rawEnd))
+        : first;
+    const start = Math.min(first, second);
+    const end = Math.max(first, second);
+    selectionAnchorRef.current = start;
+    setHighlightRange({ startLine: start, endLine: end });
+    setPendingScrollRange({
+      seq: Date.now(),
+      startLine: start,
+      endLine: end,
+    });
   }, []);
+
+  const handlePickFile = useCallback(
+    (entry: WorkspaceFileEntry) => {
+      setSelectedFilePath(entry.path);
+      setPickerOpen(false);
+      setGotoLineText("");
+      if (parsedSearch.targetLine !== undefined && parsedSearch.targetLine >= 1) {
+        const first = parsedSearch.targetLine;
+        const second =
+          parsedSearch.targetEndLine && parsedSearch.targetEndLine >= 1
+            ? parsedSearch.targetEndLine
+            : first;
+        const start = Math.min(first, second);
+        const end = Math.max(first, second);
+        selectionAnchorRef.current = start;
+        setHighlightRange({ startLine: start, endLine: end });
+        setPendingScrollRange({ seq: Date.now(), startLine: start, endLine: end });
+      } else {
+        setHighlightRange(null);
+        selectionAnchorRef.current = null;
+        setPendingScrollRange({ seq: Date.now(), startLine: 1, endLine: 1 });
+      }
+    },
+    [parsedSearch.targetLine, parsedSearch.targetEndLine],
+  );
 
   const handleLineNumberClick = useCallback((lineNum: number, shiftKey: boolean) => {
     if (shiftKey) {
@@ -584,6 +680,18 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                   }
                   return;
                 }
+                if (e.key === "Enter" && isTypingPureLineJump) {
+                  e.preventDefault();
+                  if (parsedSearch.targetLine !== undefined) {
+                    jumpToLineRange(
+                      parsedSearch.targetLine,
+                      parsedSearch.targetEndLine,
+                    );
+                    setPickerOpen(false);
+                    setSearchQuery("");
+                  }
+                  return;
+                }
                 if (matchedFiles.length > 0 && (pickerOpen || !selectedFilePath)) {
                   if (e.key === "ArrowDown") {
                     e.preventDefault();
@@ -605,8 +713,8 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
               }}
               placeholder={
                 isZh
-                  ? "快速模糊搜索工作区文件 (输入文件名或路径)…"
-                  : "Quick fuzzy search workspace files…"
+                  ? "搜索工作区文件，或输入 :行号 / 文件:行号 直达…"
+                  : "Search workspace files, or type :line / file:line…"
               }
               sx={{ fontSize: 12.5 }}
             />
@@ -682,7 +790,55 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
             }}
             ref={pickerListRef}
           >
-            {matchedFiles.length === 0 ? (
+            {isTypingPureLineJump ? (
+              <Box
+                onClick={() => {
+                  if (parsedSearch.targetLine !== undefined) {
+                    jumpToLineRange(
+                      parsedSearch.targetLine,
+                      parsedSearch.targetEndLine,
+                    );
+                    setPickerOpen(false);
+                    setSearchQuery("");
+                  }
+                }}
+                sx={{
+                  px: 1.25,
+                  py: 1,
+                  borderRadius: "8px",
+                  cursor: parsedSearch.targetLine !== undefined ? "pointer" : "default",
+                  bgcolor: (t) =>
+                    parsedSearch.targetLine !== undefined
+                      ? t.palette.mode === "dark"
+                        ? "rgba(138,180,248,0.13)"
+                        : "rgba(26,115,232,0.07)"
+                      : "transparent",
+                }}
+              >
+                <Typography
+                  variant="caption"
+                  color={parsedSearch.targetLine !== undefined ? "primary.main" : "text.secondary"}
+                  fontWeight={600}
+                  sx={{ fontFamily: '"JetBrains Mono", monospace' }}
+                >
+                  {parsedSearch.targetLine !== undefined
+                    ? isZh
+                      ? `↵ 跳转到当前文件第 ${parsedSearch.targetLine}${
+                          parsedSearch.targetEndLine
+                            ? `–${parsedSearch.targetEndLine}`
+                            : ""
+                        } 行`
+                      : `↵ Jump to line ${parsedSearch.targetLine}${
+                          parsedSearch.targetEndLine
+                            ? `–${parsedSearch.targetEndLine}`
+                            : ""
+                        } in current file`
+                    : isZh
+                      ? "输入行号或区间（如 :250 或 :250-270）按 Enter 跳行"
+                      : "Type a line or range (e.g. :250 or :250-270) and press Enter"}
+                </Typography>
+              </Box>
+            ) : matchedFiles.length === 0 ? (
               <Box sx={{ px: 1.5, py: 2, textAlign: "center" }}>
                 <Typography variant="caption" color="text.secondary">
                   {loadingFiles
@@ -724,7 +880,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                       <Box sx={{ flex: 1, minWidth: 0 }}>
                         <HighlightedFilePath
                           filePath={entry.path}
-                          query={searchQuery}
+                          query={parsedSearch.fileQuery}
                           selected={active}
                         />
                       </Box>
@@ -854,7 +1010,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                       <Box sx={{ flex: 1, minWidth: 0 }}>
                         <HighlightedFilePath
                           filePath={entry.path}
-                          query={searchQuery}
+                          query={parsedSearch.fileQuery}
                           selected={active}
                         />
                       </Box>
@@ -1005,20 +1161,81 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                   />
                 )}
                 {fileData && !fileData.isBinary && (
-                  <Chip
-                    size="small"
-                    label={
-                      isZh ? `${fileData.totalLines} 行` : `${fileData.totalLines} lines`
-                    }
-                    sx={{
-                      height: 20,
-                      fontSize: 10.5,
-                      fontFamily: '"JetBrains Mono", monospace',
-                      bgcolor: "action.hover",
-                      color: "text.secondary",
-                      "& .MuiChip-label": { px: 0.7 },
-                    }}
-                  />
+                  <>
+                    <Chip
+                      size="small"
+                      label={
+                        isZh ? `${fileData.totalLines} 行` : `${fileData.totalLines} lines`
+                      }
+                      sx={{
+                        height: 20,
+                        fontSize: 10.5,
+                        fontFamily: '"JetBrains Mono", monospace',
+                        bgcolor: "action.hover",
+                        color: "text.secondary",
+                        "& .MuiChip-label": { px: 0.7 },
+                      }}
+                    />
+                    <Tooltip
+                      title={
+                        isZh
+                          ? "输入行号或区间 (如 250 或 250-270) 按 Enter 跳行"
+                          : "Type line or range (e.g. 250 or 250-270) and press Enter"
+                      }
+                    >
+                      <InputBase
+                        data-hando-goto-line="true"
+                        value={gotoLineText}
+                        onChange={(e) => setGotoLineText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing) return;
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            const parsed = parseGotoLineInput(gotoLineText);
+                            if (parsed) {
+                              jumpToLineRange(parsed.startLine, parsed.endLine);
+                              setGotoLineText("");
+                            }
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            setGotoLineText("");
+                            (e.target as HTMLInputElement).blur();
+                          }
+                        }}
+                        placeholder={isZh ? ":行号" : ":Line"}
+                        inputProps={{
+                          "aria-label": isZh ? "跳转到行号" : "Go to line",
+                        }}
+                        sx={{
+                          width: 68,
+                          height: 20,
+                          px: 0.75,
+                          borderRadius: "6px",
+                          border: "1px solid",
+                          borderColor: "divider",
+                          fontSize: 10.5,
+                          fontFamily: '"JetBrains Mono", monospace',
+                          color: "text.primary",
+                          bgcolor: (t) =>
+                            t.palette.mode === "dark"
+                              ? "rgba(255,255,255,0.03)"
+                              : "rgba(255,255,255,0.85)",
+                          transition:
+                            "border-color 140ms ease, background-color 140ms ease",
+                          "&.Mui-focused": {
+                            borderColor: "primary.main",
+                            bgcolor: "background.paper",
+                          },
+                          "& input": {
+                            p: 0,
+                            "&::placeholder": {
+                              opacity: 0.65,
+                            },
+                          },
+                        }}
+                      />
+                    </Tooltip>
+                  </>
                 )}
                 {fileData?.truncated && (
                   <Chip
@@ -1333,6 +1550,7 @@ export const FileExplorerStagePane = memo(function FileExplorerStagePane({
                   "& .hando-code-gutter": {
                     px: 1,
                     textAlign: "right",
+                    WebkitUserSelect: "none",
                     userSelect: "none",
                     cursor: "pointer",
                     fontSize: 11,

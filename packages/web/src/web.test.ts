@@ -61,7 +61,10 @@ import {
   detectAtFileToken,
   formatFileCitation,
   formatRelativeWorkspacePath,
+  parseExplorerSearchQuery,
   parseFileLinkHref,
+  parseGotoLineInput,
+  parseInlineCodeFileReference,
   sortWorkspaceTasks,
   splitPathHighlightSegments,
 } from "./utils/workspaceFileHelpers.js";
@@ -1498,4 +1501,162 @@ test("rebindPromotedSubagentId: seamlessly promotes pending_* and codex_sub_* ID
     "8d0160e2-224d-4308-98d8-2896b46fb117",
   );
   assert.equal(rebindPromotedSubagentId(prevList, [], "pending_4_0"), null);
+});
+
+test("parseInlineCodeFileReference: parses Codex/Claude inline code file:line spans (including Unicode en-dash) and rejects URLs, npm packages, flags, IPs, and code expressions", () => {
+  // Single line with colon
+  assert.deepEqual(
+    parseInlineCodeFileReference("packages/daemon/src/handoff-builder.ts:288"),
+    {
+      path: "packages/daemon/src/handoff-builder.ts",
+      basename: "handoff-builder.ts",
+      startLine: 288,
+      endLine: undefined,
+      lineLabel: "L288",
+    },
+  );
+
+  // Line range with Unicode en-dash (\u2013)
+  assert.deepEqual(
+    parseInlineCodeFileReference("controllers/ax/sandbox_facade_extra.go:119\u2013154"),
+    {
+      path: "controllers/ax/sandbox_facade_extra.go",
+      basename: "sandbox_facade_extra.go",
+      startLine: 119,
+      endLine: 154,
+      lineLabel: "L119-L154",
+    },
+  );
+
+  // Hash #L10-L25 range
+  assert.deepEqual(parseInlineCodeFileReference("src/App.tsx#L10-L25"), {
+    path: "src/App.tsx",
+    basename: "App.tsx",
+    startLine: 10,
+    endLine: 25,
+    lineLabel: "L10-L25",
+  });
+
+  // Root well-known filenames & bare source files
+  assert.deepEqual(parseInlineCodeFileReference("README.md"), {
+    path: "README.md",
+    basename: "README.md",
+    startLine: undefined,
+    endLine: undefined,
+    lineLabel: undefined,
+  });
+  assert.deepEqual(parseInlineCodeFileReference("Dockerfile:14"), {
+    path: "Dockerfile",
+    basename: "Dockerfile",
+    startLine: 14,
+    endLine: undefined,
+    lineLabel: "L14",
+  });
+
+  // Line:column and reversed :L55-L40 normalization
+  assert.deepEqual(parseInlineCodeFileReference("src/server.ts:42:9"), {
+    path: "src/server.ts",
+    basename: "server.ts",
+    startLine: 42,
+    endLine: undefined,
+    lineLabel: "L42",
+  });
+  assert.deepEqual(parseInlineCodeFileReference("src/server.ts:L55-L40"), {
+    path: "src/server.ts",
+    basename: "server.ts",
+    startLine: 40,
+    endLine: 55,
+    lineLabel: "L40-L55",
+  });
+
+  // Delegates local file:// URIs to parseFileLinkHref
+  assert.deepEqual(
+    parseInlineCodeFileReference("file:///workspace/hando/README.md#L3-L8"),
+    {
+      path: "/workspace/hando/README.md",
+      basename: "README.md",
+      startLine: 3,
+      endLine: 8,
+      lineLabel: "L3-L8",
+    },
+  );
+
+  // Strict rejections: URLs, @scope/pkg, host:port, CLI flags, node: builtins, operators/expressions, versions, domains
+  const rejectedInputs = [
+    "https://github.com/foo/bar.ts",
+    "http://localhost:4310/index.html",
+    "@hando/web",
+    "@mui/material",
+    "127.0.0.1:4310",
+    "localhost:4311",
+    "example.com",
+    "v1.2.3",
+    "--port=4310",
+    "-p",
+    "node:fs",
+    "node:path",
+    "a/b + c",
+    "arr[0].ts",
+    "render(App.tsx)",
+    "Node.js",
+    "xterm.js",
+    "bun.sh",
+    "",
+    "   ",
+    `src/${"a".repeat(250)}.ts`,
+  ];
+
+  for (const bad of rejectedInputs) {
+    assert.equal(
+      parseInlineCodeFileReference(bad),
+      null,
+      `Expected parseInlineCodeFileReference(${JSON.stringify(bad)}) to return null`,
+    );
+  }
+});
+
+test("parseExplorerSearchQuery & parseGotoLineInput: extracts :line, :start-end, file:line, and file#Lstart-Lend cleanly", () => {
+  assert.deepEqual(parseExplorerSearchQuery(":250"), {
+    fileQuery: "",
+    targetLine: 250,
+  });
+  assert.deepEqual(parseExplorerSearchQuery(":250-270"), {
+    fileQuery: "",
+    targetLine: 250,
+    targetEndLine: 270,
+  });
+  assert.deepEqual(parseExplorerSearchQuery(":270\u2013250"), {
+    fileQuery: "",
+    targetLine: 250,
+    targetEndLine: 270,
+  });
+  assert.deepEqual(parseExplorerSearchQuery("App.tsx:128"), {
+    fileQuery: "App.tsx",
+    targetLine: 128,
+  });
+  assert.deepEqual(parseExplorerSearchQuery("src/server.ts#L40-L55"), {
+    fileQuery: "src/server.ts",
+    targetLine: 40,
+    targetEndLine: 55,
+  });
+  // Mid-typing trailing colon keeps fileQuery stable without breaking fuzzy search
+  assert.deepEqual(parseExplorerSearchQuery("App.tsx:"), {
+    fileQuery: "App.tsx",
+  });
+  assert.deepEqual(parseExplorerSearchQuery("  FileExplorerStagePane.tsx  "), {
+    fileQuery: "FileExplorerStagePane.tsx",
+  });
+
+  // Compact Go-To-Line toolbar input parser
+  assert.deepEqual(parseGotoLineInput("250"), { startLine: 250 });
+  assert.deepEqual(parseGotoLineInput(":250-270"), {
+    startLine: 250,
+    endLine: 270,
+  });
+  assert.deepEqual(parseGotoLineInput("L30\u2013L15"), {
+    startLine: 15,
+    endLine: 30,
+  });
+  assert.equal(parseGotoLineInput(""), null);
+  assert.equal(parseGotoLineInput("abc"), null);
 });
