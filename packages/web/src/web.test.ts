@@ -11,6 +11,7 @@ import {
   formatTaskStatus,
   isImeComposing,
   isMacPlatform,
+  localizeDelegationPrefix,
   localizeQuickRootLabel,
   localizeQuotaSnapshot,
   localizeSystemNotice,
@@ -23,9 +24,20 @@ import {
   doesPlanStepsMatchQuery,
   doesTurnTraceMatchQuery,
   escapeNestedDetailsClose,
+  matchesSearchQuery,
   matchTimelineItems,
   sanitizeMarkdownFilename,
 } from "./utils/exportSessionMarkdown.js";
+import {
+  formatSearchMatchKindLabel,
+  parseCrossTaskSearchResponse,
+  splitSearchSnippetHighlight,
+} from "./utils/crossTaskSearchHelpers.js";
+import {
+  classifyNoticeRecovery,
+  findPrecedingUserPrompt,
+  getStandaloneTurnFailureText,
+} from "./utils/timelineRetryHelpers.js";
 import {
   filterSubagents,
   formatSubagentActivity,
@@ -1087,4 +1099,266 @@ test("exportSessionMarkdown & keyboardHelpers: escapes nested </details>, matche
   assert.equal(isImeComposing({ keyCode: 229 }), true);
   assert.equal(isMacPlatform({ platform: "MacIntel", userAgent: "" }), true);
   assert.equal(isMacPlatform({ platform: "Linux x86_64", userAgent: "X11; Linux" }), false);
+});
+
+test("localizeDelegationPrefix: translates [NEW_TASK] 父会话委派子任务 & [FINAL_ANSWER] cleanly in EN mode", () => {
+  const cjkRegex = /[\u4e00-\u9fff]/;
+
+  const rawBare = "[NEW_TASK] 父会话委派子任务";
+  assert.equal(localizeDelegationPrefix(rawBare, false), "[NEW_TASK] Delegated subagent task");
+  assert.equal(localizeDelegationPrefix(rawBare, true), rawBare);
+
+  const rawWithRecipient = "[NEW_TASK] 父会话委派子任务 (/root/pro_only_1a)";
+  const enWithRecipient = localizeDelegationPrefix(rawWithRecipient, false);
+  assert.equal(enWithRecipient, "[NEW_TASK] Delegated subagent task (/root/pro_only_1a)");
+  assert.equal(cjkRegex.test(enWithRecipient), false);
+
+  const rawFinal = "[FINAL_ANSWER] 子任务已完成并向父会话回传结果 (/root)";
+  const enFinal = localizeDelegationPrefix(rawFinal, false);
+  assert.equal(enFinal, "[FINAL_ANSWER] Subagent final answer (/root)");
+  assert.equal(cjkRegex.test(enFinal), false);
+
+  const rawFollowUp = "[FOLLOW_UP] 父会话追问子任务: verify retry edge case";
+  const enFollowUp = localizeDelegationPrefix(rawFollowUp, false);
+  assert.equal(enFollowUp, "[FOLLOW_UP] Delegated follow-up instruction: verify retry edge case");
+  assert.equal(cjkRegex.test(enFollowUp), false);
+
+  // Also verify Subagent startup timeout notice and Markdown report export in EN mode have 0% Chinese
+  assert.equal(
+    localizeSystemNotice("子 Agent 启动超时未响应", false),
+    "Subagent timed out during startup",
+  );
+
+  const subEvents: UnifiedEvent[] = [
+    {
+      id: "evt_sub_u1",
+      taskId: "task_codex_parent",
+      harnessId: "codex",
+      timestamp: "2026-12-30T05:10:00.000Z",
+      type: "user_message",
+      content: "[NEW_TASK] 父会话委派子任务 (/root/explorer_2)",
+    },
+    {
+      id: "evt_sub_a1",
+      taskId: "task_codex_parent",
+      harnessId: "codex",
+      timestamp: "2026-12-30T05:10:15.000Z",
+      type: "assistant_message",
+      content: "Audit passed with zero P0 issues.",
+    },
+  ];
+  const reportEn = buildSubagentReportMarkdown({
+    subagent: {
+      id: "sub_codex_2",
+      parentTaskId: "task_codex_parent",
+      harnessId: "codex",
+      role: "Explorer 2",
+      status: "completed",
+      currentActivity: "已完成子任务",
+      stepCount: 4,
+      startedAt: "2026-12-30T05:10:00.000Z",
+      updatedAt: "2026-12-30T05:10:15.000Z",
+    },
+    parentTaskTitle: "Billing Concurrency Audit",
+    items: groupTimelineEvents(subEvents),
+    harnessModels: { codex: "gpt-5.3-codex" },
+    getHarnessLabel: (id) => FALLBACK_HARNESS_LABELS[id] ?? id,
+    isZh: false,
+  });
+  assert.match(reportEn, /\[NEW_TASK\] Delegated subagent task \(\/root\/explorer_2\)/);
+  assert.equal(cjkRegex.test(reportEn), false);
+});
+
+test("crossTaskSearchHelpers: parses search payloads, formats matchKind badges, and highlights snippets", () => {
+  const sampleHit = {
+    taskId: "t_search_1",
+    taskTitle: "Auth Token Refresh",
+    harnessId: "claude-code",
+    repoPath: "/workspace/hando",
+    branch: "feat/auth",
+    pinned: true,
+    updatedAt: "2026-12-30T05:20:00.000Z",
+    matchKind: "tool_call",
+    eventId: "evt_tc_9",
+    snippet: "read_file: packages/daemon/src/harness-runner.ts",
+    matchIndex: 31,
+    matchLength: 14,
+  };
+
+  assert.equal(parseCrossTaskSearchResponse(null).length, 0);
+  assert.equal(parseCrossTaskSearchResponse({ hits: [sampleHit, { invalid: true }] }).length, 1);
+  assert.equal(parseCrossTaskSearchResponse({ results: [sampleHit] }).length, 1);
+  assert.equal(parseCrossTaskSearchResponse([sampleHit]).length, 1);
+
+  const parsed = parseCrossTaskSearchResponse({ hits: [sampleHit] })[0];
+  assert.equal(parsed.taskId, "t_search_1");
+  assert.equal(parsed.matchKind, "tool_call");
+  assert.equal(parsed.pinned, true);
+
+  // Bilingual micro-badge labels for all matchKinds
+  assert.equal(formatSearchMatchKindLabel("user_message", true), "对话");
+  assert.equal(formatSearchMatchKindLabel("assistant_message", false), "Chat");
+  assert.equal(formatSearchMatchKindLabel("thinking", true), "思考");
+  assert.equal(formatSearchMatchKindLabel("thinking", false), "Thought");
+  assert.equal(formatSearchMatchKindLabel("tool_call", true), "工具");
+  assert.equal(formatSearchMatchKindLabel("tool_call", false), "Tool");
+  assert.equal(formatSearchMatchKindLabel("decision", true), "决策");
+  assert.equal(formatSearchMatchKindLabel("decision", false), "Decision");
+  assert.equal(formatSearchMatchKindLabel("dead_end", true), "避坑");
+  assert.equal(formatSearchMatchKindLabel("dead_end", false), "Dead End");
+  assert.equal(formatSearchMatchKindLabel("handoff", true), "交接");
+  assert.equal(formatSearchMatchKindLabel("handoff", false), "Handoff");
+  assert.equal(formatSearchMatchKindLabel("subagent", true), "子 Agent");
+  assert.equal(formatSearchMatchKindLabel("subagent", false), "Subagent");
+  assert.equal(formatSearchMatchKindLabel("error", true), "报错");
+  assert.equal(formatSearchMatchKindLabel("error", false), "Error");
+
+  // Exact [matchIndex, matchIndex + matchLength] highlight segmentation
+  const segs = splitSearchSnippetHighlight(
+    sampleHit.snippet,
+    sampleHit.matchIndex,
+    sampleHit.matchLength,
+  );
+  assert.deepEqual(segs, [
+    { text: "read_file: packages/daemon/src/", matched: false },
+    { text: "harness-runner", matched: true },
+    { text: ".ts", matched: false },
+  ]);
+
+  // Localized EN snippet fallback highlight when prefix length shifts
+  const delegatedSegsEn = splitSearchSnippetHighlight(
+    "[NEW_TASK] 父会话委派子任务 (/root/worker_7)",
+    21,
+    14,
+    { fallbackQuery: "worker_7", isZh: false },
+  );
+  assert.deepEqual(delegatedSegsEn, [
+    { text: "[NEW_TASK] Delegated subagent task (", matched: false },
+    { text: "/root/worker_7", matched: true },
+    { text: ")", matched: false },
+  ]);
+
+  // Multi-token search query matching
+  assert.equal(
+    matchesSearchQuery("Checked harness-runner retry queue handling", "harness retry"),
+    true,
+  );
+  assert.equal(
+    matchesSearchQuery("Checked harness-runner retry queue handling", "harness missing"),
+    false,
+  );
+});
+
+test("timelineRetryHelpers: resolves preceding user prompt and classifies error/interrupted banners & standalone turn failures", () => {
+  const events: UnifiedEvent[] = [
+    {
+      id: "u_first",
+      taskId: "t_retry",
+      harnessId: "codex",
+      timestamp: "2026-12-30T05:00:00.000Z",
+      type: "user_message",
+      content: "第一轮成功的指令",
+    },
+    {
+      id: "a_first",
+      taskId: "t_retry",
+      harnessId: "codex",
+      timestamp: "2026-12-30T05:00:04.000Z",
+      type: "assistant_message",
+      content: "第一轮已完成。",
+    },
+    {
+      id: "u_second",
+      taskId: "t_retry",
+      harnessId: "codex",
+      timestamp: "2026-12-30T05:01:00.000Z",
+      type: "user_message",
+      content: "  请重构 WebSocket 重连退避逻辑并补齐单测  ",
+    },
+    {
+      id: "tc_fail",
+      taskId: "t_retry",
+      harnessId: "codex",
+      timestamp: "2026-12-30T05:01:02.000Z",
+      type: "tool_call",
+      toolName: "run_command",
+      inputSummary: "pnpm test",
+    },
+    {
+      id: "tr_fail",
+      taskId: "t_retry",
+      harnessId: "codex",
+      timestamp: "2026-12-30T05:01:03.000Z",
+      type: "tool_result",
+      toolName: "run_command",
+      ok: false,
+      outputSummary: "ERR_SOCKET_TIMEOUT",
+    },
+    {
+      id: "err_notice",
+      taskId: "t_retry",
+      harnessId: "codex",
+      timestamp: "2026-12-30T05:01:04.000Z",
+      type: "system_notice",
+      level: "error",
+      message: "Codex CLI 执行结束（异常）：退出码 1",
+    },
+  ];
+
+  const items = groupTimelineEvents(events);
+  // items: [0]=u_first, [1]=turn_1, [2]=u_second, [3]=turn_2 (failed tool), [4]=err_notice
+  assert.equal(items.length, 5);
+  assert.equal(
+    findPrecedingUserPrompt(items, 4),
+    "请重构 WebSocket 重连退避逻辑并补齐单测",
+  );
+  assert.equal(findPrecedingUserPrompt(items, 1), "第一轮成功的指令");
+  assert.equal(findPrecedingUserPrompt(items, 0), null);
+
+  assert.deepEqual(classifyNoticeRecovery(events[5]), {
+    isErrorBanner: true,
+    isInterruptedBanner: false,
+  });
+  assert.deepEqual(
+    classifyNoticeRecovery({
+      id: "warn_stop",
+      taskId: "t_retry",
+      harnessId: "codex",
+      timestamp: "2026-12-30T05:02:00.000Z",
+      type: "system_notice",
+      level: "warn",
+      message: "已手动停止当前 Agent 执行。",
+    }),
+    {
+      isErrorBanner: false,
+      isInterruptedBanner: true,
+    },
+  );
+  assert.deepEqual(
+    classifyNoticeRecovery({
+      id: "info_wt",
+      taskId: "t_retry",
+      harnessId: "codex",
+      timestamp: "2026-12-30T05:02:00.000Z",
+      type: "system_notice",
+      level: "info",
+      message: "已创建独立 Git Worktree 隔离工作区…",
+    }),
+    {
+      isErrorBanner: false,
+      isInterruptedBanner: false,
+    },
+  );
+
+  // Because items[4] IS an error system_notice right after items[3], standalone turn failure returns null (no duplicate banner!)
+  assert.equal(getStandaloneTurnFailureText(items, 3, false, false), null);
+
+  // Without trailing system_notice (e.g. imported aborted CLI session), standalone turn failure surfaces the tool error cleanly
+  const importedAbortedItems = groupTimelineEvents(events.slice(0, 5));
+  assert.equal(
+    getStandaloneTurnFailureText(importedAbortedItems, 3, false, false),
+    "run_command: ERR_SOCKET_TIMEOUT",
+  );
+  // While still running, do not show premature failure banner
+  assert.equal(getStandaloneTurnFailureText(importedAbortedItems, 3, true, false), null);
 });

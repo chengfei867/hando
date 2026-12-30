@@ -190,12 +190,39 @@ const EXACT_SYSTEM_NOTICE_EN: Record<string, string> = {
   "原生会话已结束。": "Native session ended.",
   "原生会话已结束…": "Native session ended…",
   "子 Agent 执行遇到异常错误": "Subagent encountered an execution error",
+  "子 Agent 启动超时未响应": "Subagent timed out during startup",
   "子 Agent 超时未完成": "Subagent timed out before completion",
   已被主控会话终止: "Terminated by parent session",
   "子 Agent 执行中断": "Subagent execution interrupted",
   子任务执行失败: "Subtask execution failed",
   执行返回错误结果: "Execution returned an error result",
 };
+
+/**
+ * Translates Codex / cross-harness subagent delegation system prefixes
+ * (such as `[NEW_TASK] 父会话委派子任务 (/root/worker_1)` or `[FINAL_ANSWER] ...`)
+ * into clean English when `!isZh`, while preserving user/agent payload text verbatim.
+ */
+export function localizeDelegationPrefix(content: string, isZh: boolean): string {
+  if (isZh || !content) return content;
+  if (!content.includes("[") && !/父会话|主会话|委派子任务|子任务/.test(content)) {
+    return content;
+  }
+
+  return content
+    .replace(
+      /^(\s*\[[A-Z0-9_:-]+\]\s*)(?:父会话委派子任务|主会话委派子任务|父会话派发子任务|委派子任务)(?=\s|\(|（|[:：]|$)/gm,
+      "$1Delegated subagent task",
+    )
+    .replace(
+      /^(\s*\[FINAL_ANSWER\]\s*)(?:子\s*Agent\s*|子任务)?(?:已完成并)?(?:向[主父]会话)?(?:回传|汇报)(?:最终)?(?:结果|结论)(?=\s|\(|（|[:：]|$)/gm,
+      "$1Subagent final answer",
+    )
+    .replace(
+      /^(\s*\[(?:FOLLOW_UP|TASK_UPDATE|UPDATE|MESSAGE)\]\s*)(?:父会话|主会话)(?:补充指令|追问子任务|发送消息)(?=\s|\(|（|[:：]|$)/gm,
+      "$1Delegated follow-up instruction",
+    );
+}
 
 function normalizeNoticeErrorTail(detail: string): string {
   return detail
@@ -288,5 +315,5 @@ export function localizeSystemNotice(content: string, isZh: boolean): string {
     return `Clean-slate Fork Compare ${forkCleanMatch[1].trim()} (branch ${forkCleanMatch[2].trim()})`;
   }
 
-  return content;
+  return localizeDelegationPrefix(content, false);
 }

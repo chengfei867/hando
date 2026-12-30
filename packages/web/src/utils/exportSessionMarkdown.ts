@@ -8,7 +8,7 @@ import type {
   AssistantTurnGroup,
   TimelineRenderItem,
 } from "../utils/groupTimelineEvents.js";
-import { localizeSystemNotice } from "../i18n.js";
+import { localizeDelegationPrefix, localizeSystemNotice } from "../i18n.js";
 import {
   formatSubagentActivity,
   formatSubagentDuration,
@@ -92,7 +92,7 @@ function appendTimelineItemsMarkdown(options: {
           lines.push("");
         }
         if (trimmed) {
-          lines.push(evt.content);
+          lines.push(localizeDelegationPrefix(evt.content, isZh));
           lines.push("");
         }
         continue;
@@ -219,7 +219,7 @@ function appendTimelineItemsMarkdown(options: {
 
     if (item.replies.length > 0) {
       for (const reply of item.replies) {
-        lines.push(reply.content.trim());
+        lines.push(localizeDelegationPrefix(reply.content.trim(), isZh));
         lines.push("");
       }
     }
@@ -357,23 +357,31 @@ export function downloadSessionMarkdown(filename: string, markdown: string): voi
   window.setTimeout(() => URL.revokeObjectURL(url), 1200);
 }
 
+export function matchesSearchQuery(haystack: string, rawQuery: string): boolean {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query || !haystack) return false;
+  const lower = haystack.toLowerCase();
+  if (lower.includes(query)) return true;
+  if (!query.includes(" ")) return false;
+  const tokens = query.split(/\s+/).filter(Boolean);
+  return tokens.length > 1 && tokens.every((tk) => lower.includes(tk));
+}
+
 export function doesTurnTraceMatchQuery(
   turn: AssistantTurnGroup,
   rawQuery: string,
 ): boolean {
-  const query = rawQuery.trim().toLowerCase();
+  const query = rawQuery.trim();
   if (!query) return false;
   for (const t of turn.traceEntries) {
-    if (t.kind === "thinking" && t.text.toLowerCase().includes(query)) {
+    if (t.kind === "thinking" && matchesSearchQuery(t.text, query)) {
       return true;
     }
-    if (
-      t.kind === "tool" &&
-      (t.toolName.toLowerCase().includes(query) ||
-        Boolean(t.inputSummary && t.inputSummary.toLowerCase().includes(query)) ||
-        Boolean(t.outputSummary && t.outputSummary.toLowerCase().includes(query)))
-    ) {
-      return true;
+    if (t.kind === "tool") {
+      const combined = `${t.toolName} ${t.inputSummary ?? ""} ${t.outputSummary ?? ""}`;
+      if (matchesSearchQuery(combined, query)) {
+        return true;
+      }
     }
   }
   return false;
@@ -383,9 +391,9 @@ export function doesPlanStepsMatchQuery(
   steps: readonly PlanStepItem[] | undefined,
   rawQuery: string,
 ): boolean {
-  const query = rawQuery.trim().toLowerCase();
+  const query = rawQuery.trim();
   if (!query || !steps || steps.length === 0) return false;
-  return steps.some((s) => s.title.toLowerCase().includes(query));
+  return steps.some((s) => matchesSearchQuery(s.title, query));
 }
 
 /**
@@ -393,7 +401,7 @@ export function doesPlanStepsMatchQuery(
  * assistant replies, thinking blocks, tool names/summaries, plan steps, and handoff packets).
  */
 export function matchTimelineItems(items: TimelineRenderItem[], rawQuery: string): number[] {
-  const query = rawQuery.trim().toLowerCase();
+  const query = rawQuery.trim();
   if (!query) return [];
 
   const matched: number[] = [];
@@ -402,7 +410,7 @@ export function matchTimelineItems(items: TimelineRenderItem[], rawQuery: string
     if (item.kind === "assistant_turn") {
       let hit = false;
       for (const r of item.replies) {
-        if (r.content.toLowerCase().includes(query)) {
+        if (matchesSearchQuery(r.content, query)) {
           hit = true;
           break;
         }
@@ -419,22 +427,20 @@ export function matchTimelineItems(items: TimelineRenderItem[], rawQuery: string
 
     const evt = item.event;
     if (evt.type === "user_message") {
-      if (
-        evt.content.toLowerCase().includes(query) ||
-        evt.attachments?.some((a) => a.name.toLowerCase().includes(query))
-      ) {
+      const attNames = evt.attachments?.map((a) => a.name).join(" ") ?? "";
+      if (matchesSearchQuery(`${evt.content} ${attNames}`, query)) {
         matched.push(idx);
       }
     } else if (evt.type === "handoff_created") {
-      const hay = `${evt.packetId} ${evt.fromHarnessId} ${evt.toHarnessId} ${evt.markdown ?? ""}`.toLowerCase();
-      if (hay.includes(query)) matched.push(idx);
+      const hay = `${evt.packetId} ${evt.fromHarnessId} ${evt.toHarnessId} ${evt.markdown ?? ""}`;
+      if (matchesSearchQuery(hay, query)) matched.push(idx);
     } else if (evt.type === "approval_request") {
-      const hay = `${evt.action} ${evt.detail}`.toLowerCase();
-      if (hay.includes(query)) matched.push(idx);
+      const hay = `${evt.action} ${evt.detail}`;
+      if (matchesSearchQuery(hay, query)) matched.push(idx);
     } else if (evt.type === "system_notice" && evt.id !== "evt_welcome_1") {
       if (
-        evt.message.toLowerCase().includes(query) ||
-        localizeSystemNotice(evt.message, false).toLowerCase().includes(query)
+        matchesSearchQuery(evt.message, query) ||
+        matchesSearchQuery(localizeSystemNotice(evt.message, false), query)
       ) {
         matched.push(idx);
       }

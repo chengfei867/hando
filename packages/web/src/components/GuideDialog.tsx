@@ -20,47 +20,47 @@ interface GuideDialogProps {
 
 const STEPS_ZH = [
   {
-    title: "1. 多 Harness 流式协同与外部 CLI 实时同步",
-    desc: "自动探测本机 Codex CLI、Claude Code、Antigravity、DeepSeek Harness 与 OpenCode，支持流式对话、粘贴截图、折叠思考与工具轨迹、步骤进度条及实时剩余额度监控；支持「一键导入」本机历史会话，并在打开会话时按需实时同步外部 CLI 最新进展。",
+    title: "1. 工作台总览、多 Harness 协同与外部 CLI 实时同步",
+    desc: "点击左上角 Hando 标志随时进入「工作台总览」仪表盘，一屏总览本机已探测的 Codex CLI、Claude Code、Antigravity、DeepSeek Harness 与 OpenCode 状态、实时剩余配额与活跃会话。支持会话置顶（Pin）、粘贴截图、失败/中断轮次「一键重试 & 复制报错」，以及「一键导入」本机历史会话并按需实时同步外部 CLI 最新进展。",
   },
   {
-    title: "2. 三种跨 Agent 无损上下文交接模式",
-    desc: "随时在输入框底部用「+ 决策 / + 避坑」沉淀关键上下文；点右上角「跨 Agent 交接」可按需选择「原 Agent 深度总结」、「新 Agent 读取清洗历史自主消化」或「快速快照」三种策略（支持 Fork 复制交接或完全转移），自动打包实时 Git 现场一键接力。",
+    title: "2. 跨 Harness 子 Agent 实时追踪与侧滑透视抽屉",
+    desc: "自动识别并聚合主会话派生的 92+ 并行子 Agent（Codex spawn_agent、Antigravity invoke_subagent、Claude Code Task/Agent）。点击顶部徽章或底部协作栏即可打开「子 Agent 实时工作透视」抽屉：支持按状态与关键词秒级筛选、按 [ / ] 键循环切换兄弟子 Agent、查看执行耗时，并一键复制完整 .md 执行报告。",
   },
   {
-    title: "3. 主画布双栏「分叉对比竞技场」与胜出采纳",
-    desc: "开启独立 Git Worktree 分支隔离，让两个 Agent 在主画布左右并排同台解题；支持底部双路广播追问开启多轮同台比拼，完成后一键「🏆 采纳此方案」（直达胜出会话深耕，或自动清理另一分支的临时 Worktree）。",
+    title: "3. 三种跨 Agent 无损交接模式与双栏分叉对比竞技场",
+    desc: "随时用「+ 决策 / + 避坑」沉淀关键上下文；发起「跨 Agent 交接」可任选「原 Agent 深度总结」、「新 Agent 自主消化 100% 清洗历史」或「0 Token 快速快照」一键接力。开启「分叉对比竞技场」让双 Agent 在独立 Git Worktree 并排同台解题，支持双路广播追问、右侧舞台 A/B 分支 Diff 一键切换及「🏆 采纳胜出方案」。",
   },
   {
-    title: "4. 交互式单文件 Git Diff 审阅与共享托管浏览器",
-    desc: "右侧舞台提供按文件切换的双行号 Git Diff 代码审阅台（支持 Hunk 折叠、复制单文件 Diff、一键引用填入输入框让 Agent 审查/修改），以及内置 Browser MCP 的持久化 Chromium 舞台（随时人工接管登录与调试再无损交还）与宽屏交互终端。",
+    title: "4. 四合一可扩展右侧舞台（浏览器 · 终端 · Git Diff · 代码浏览）",
+    desc: "右侧舞台提供：① 内置 Browser MCP 与随时人工接管登录的持久化共享 Chromium；② 保活宽屏 PTY 交互终端；③ 支持 Hunk 折叠与一键召唤 Agent 审查的双行号单文件 Git Diff；④ 第四舞台「代码浏览 (Files)」，支持工作区文件模糊检索、点击对话内 file://...#L10-L25 胶囊直达源码，以及 Shift+Click 选行一键引用到输入框。",
   },
   {
-    title: "5. 高效快捷键与指令模板",
-    desc: "按 ⌘K 唤起全局命令面板秒跳会话或分叉竞技场；按 ⌘F 在对话内全文检索，并支持一键导出结构化 .md 对话记录；在输入框键入 / 唤起或自定义快捷指令模板；Agent 运行时按 Enter 加入待发队列，按 ⌘+Enter 即时打断并发送补充指令。",
+    title: "5. 跨会话全文搜索、@file 引用、动态 / 模板与快捷键",
+    desc: "按 ⌘K 或 ⌘⇧F 跨所有会话全文检索消息、思考过程、工具调用、交接包与子 Agent（命中子 Agent 直接打开透视抽屉，命中对话自动展开折叠轨迹）；按 ⌘F 在当前会话内检索；输入 @file 模糊引用工作区文件，输入 / 唤起支持 {{branch}}、{{workspace}}、{{changed_files}} 动态变量的指令模板；支持导出 .md / .json 归档，按 ? 随时查看全部快捷键。",
   },
 ];
 
 const STEPS_EN = [
   {
-    title: "1. Multi-Harness Streaming & Live External CLI Sync",
-    desc: "Auto-detects Codex CLI, Claude Code, Antigravity, DeepSeek Harness, and OpenCode with live quota tracking. Stream replies, paste images, inspect collapsible thinking/tool traces & step checklists, and one-click import local sessions with on-demand live CLI transcript sync.",
+    title: "1. Workbench Overview, Multi-Harness Streaming & Turn Retry",
+    desc: "Click the top-left Hando logo anytime to open the Workbench Overview dashboard showing detected harnesses (Codex CLI, Claude Code, Antigravity, DeepSeek Harness, OpenCode), live remaining quotas, and active sessions. Pin key sessions, paste images, 1-click Retry Turn or Copy Error on failed/interrupted turns, and import local CLI transcripts with on-demand live sync.",
   },
   {
-    title: "2. Three Lossless Cross-Agent Handoff Modes",
-    desc: "Capture key context anytime via + Decision / + Dead End. Click Handoff to choose Source Agent Deep Summary, Target Agent Self-Digest (full cleaned history), or Quick Snapshot — via Fork Copy or Full Transfer — bundled with live Git state and shared runtime handles.",
+    title: "2. Live Cross-Harness Subagent Tracking & Inspector Drawer",
+    desc: "Automatically discovers 92+ parallel subagents across Codex (spawn_agent), Antigravity (invoke_subagent), and Claude Code (Task/Agent). Open the real-time Subagent Inspector Drawer to filter by status or keyword, cycle sibling subagents via [ / ], inspect execution duration, and copy full .md execution reports in one click.",
   },
   {
-    title: "3. Side-by-Side Fork Arena & Winner Adoption",
-    desc: "Isolate branches in dedicated Git Worktrees and compare two agents side-by-side on the main canvas. Use the bottom Broadcast Composer for multi-round showdowns, then click 🏆 Pick Winner to jump into the winning session or clean up the other branch's temporary worktree.",
+    title: "3. Three Lossless Handoff Modes & Side-by-Side Fork Arena",
+    desc: "Record + Decision / + Dead End notes anytime, then hand off via Source Agent Deep Summary, Target Agent Self-Digest (100% cleaned turn history), or 0-Token Quick Snapshot. Launch the Fork Arena to pit two agents side-by-side in isolated Git Worktrees with broadcast follow-ups, A/B Stage Diff switching, and 1-click 🏆 Pick Winner adoption.",
   },
   {
-    title: "4. Interactive Single-File Git Diff & Shared Browser Stage",
-    desc: "Inspect per-file dual-line-number Git diffs with collapsible hunks, one-click diff copy, and direct Agent review prompts. Launch the persistent Chromium stage (with built-in Browser MCP & instant human takeover) or a wide interactive PTY terminal anytime.",
+    title: "4. 4-Tab Right Stage: Browser, PTY Terminal, Git Diff & Files",
+    desc: "Expand the Right Stage for: (1) Persistent Chromium with built-in Browser MCP & instant human takeover; (2) Keep-alive wide PTY terminal; (3) Dual-line-number Git Diff reviewer with collapsible hunks; and (4) Files Code Viewer — click any file://...#L10-L25 pill in chat to jump straight to source lines, or Shift+Click line numbers to cite code ranges.",
   },
   {
-    title: "5. Keyboard-First Shortcuts & Slash Templates",
-    desc: "Press ⌘K for the Command Palette (jump to sessions or Fork Arenas), ⌘F for in-session search plus structured .md export, type / for built-in or custom prompt templates, Enter to queue follow-ups while running, and ⌘+Enter to interrupt & send immediately.",
+    title: "5. Global Full-Text Search (⌘K / ⌘⇧F), @file, Dynamic / Templates & ?",
+    desc: "Press ⌘K or ⌘⇧F to search full-text across all sessions' messages, thoughts, tools, handoffs, and subagents; press ⌘F for in-chat search (auto-expanding matched traces). Type @file to fuzzy-pick workspace files, / for prompt templates with live {{branch}}, {{workspace}}, and {{changed_files}} variables, export .md / .json archives, and press ? for the shortcuts cheat-sheet.",
   },
 ];
 

@@ -24,6 +24,7 @@ Hando manages heterogeneous local coding agents through a unified two-tier adapt
 Each adapter implements non-intrusive local inspection methods:
 - **Model Discovery**: Parses local CLI configuration files and model caches (for example `~/.codex/config.toml` & `models_cache.json`, Claude settings, Antigravity brain transcripts, `~/.dsh/config.json`, `~/.config/opencode/opencode.json`) so users can pick real installed model slugs per harness.
 - **Live Quota & Local Token Telemetry**: Aggregates remaining rate-limit window percentages (5-hour, daily, weekly buckets with reset timestamps) and local token usage metrics (today's tokens, 7-day totals, output & cache breakdown) refreshed automatically after runs or on demand via `GET /api/quotas`.
+- **Cross-Harness Subagent Observability**: Normalizes parallel child agent trees across `Codex CLI` (`spawn_agent` / child rollouts), `Antigravity` (`invoke_subagent` / subagent brain logs), and `Claude Code` (`Task` / `Agent` tool transcripts) into unified `SubagentSummary` and `UnifiedEvent` timelines for live inspection.
 
 ---
 

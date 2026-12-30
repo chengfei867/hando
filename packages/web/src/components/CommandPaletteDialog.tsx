@@ -53,14 +53,25 @@ import type { EffectiveTaskStatus } from "./AgentWorkspaceTree.js";
 import { normalizeSlashCommand } from "./SlashTemplateMenu.js";
 import { isImeComposing } from "../utils/keyboardHelpers.js";
 import { sortWorkspaceTasks } from "../utils/workspaceFileHelpers.js";
+import {
+  formatSearchMatchKindLabel,
+  parseCrossTaskSearchResponse,
+  splitSearchSnippetHighlight,
+  type CrossTaskSearchHit,
+  type CrossTaskSearchMatchKind,
+} from "../utils/crossTaskSearchHelpers.js";
 
-type CommandGroupKey = "sessions" | "agent" | "conversation" | "workbench";
+export type { CrossTaskSearchHit, CrossTaskSearchMatchKind };
+
+type CommandGroupKey = "sessions" | "content" | "agent" | "conversation" | "workbench";
 
 interface CommandItem {
   id: string;
   group: CommandGroupKey;
   title: string;
+  titleNode?: React.ReactNode;
   subtitle?: string;
+  subtitleNode?: React.ReactNode;
   searchText: string;
   icon: React.ReactNode;
   badge?: React.ReactNode;
@@ -107,6 +118,8 @@ interface CommandPaletteDialogProps {
   onOpenGuide: () => void;
   onOpenShortcuts?: () => void;
   onOpenOverview?: () => void;
+  focusSignal?: number;
+  onJumpToSearchHit?: (hit: CrossTaskSearchHit, query: string) => void;
 }
 
 function repoBaseName(repoPath: string): string {
@@ -182,9 +195,13 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
   onOpenGuide,
   onOpenShortcuts,
   onOpenOverview,
+  focusSignal = 0,
+  onJumpToSearchHit,
 }: CommandPaletteDialogProps) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const [searchHits, setSearchHits] = useState<CrossTaskSearchHit[]>([]);
+  const [searchingContent, setSearchingContent] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const keyboardNavRef = useRef(false);
@@ -193,10 +210,66 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     if (open) {
       setQuery("");
       setActiveIndex(0);
+      setSearchHits([]);
+      setSearchingContent(false);
       const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
       return () => window.clearTimeout(timer);
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open || focusSignal <= 0) return;
+    const timer = window.setTimeout(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }, 20);
+    return () => window.clearTimeout(timer);
+  }, [open, focusSignal]);
+
+  // Debounced (120ms + AbortController) cross-session full-text search via GET /api/tasks/search
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!open || trimmed.length < 2) {
+      setSearchHits([]);
+      setSearchingContent(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    let started = false;
+    setSearchingContent(true);
+
+    const timer = window.setTimeout(() => {
+      started = true;
+      fetch(`/api/tasks/search?q=${encodeURIComponent(trimmed)}&limit=15`, {
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          if (!res.ok) return [];
+          const data = (await res.json()) as unknown;
+          return parseCrossTaskSearchResponse(data);
+        })
+        .then((hits) => {
+          if (!controller.signal.aborted) {
+            setSearchHits(hits);
+            setSearchingContent(false);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setSearchHits([]);
+            setSearchingContent(false);
+          }
+        });
+    }, 120);
+
+    return () => {
+      window.clearTimeout(timer);
+      if (started) {
+        controller.abort();
+      }
+    };
+  }, [open, query]);
 
   const sortedTasks = useMemo(
     () => sortWorkspaceTasks(tasks, latestTimestampByTask),
@@ -681,8 +754,8 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
         group: "workbench",
         title: isZh ? "键盘快捷键一览 (?)" : "Keyboard Shortcuts (?)",
         subtitle: isZh
-          ? "查看 ⌘K、⌘F、@file、/template、[ / ] 等全部快捷键"
-          : "View all keyboard shortcuts (⌘K, ⌘F, @file, /template, [ / ], ?)",
+          ? "查看 ⌘K、⌘⇧F、⌘F、@file、/template、[ / ] 等全部快捷键"
+          : "View all keyboard shortcuts (⌘K, ⌘⇧F, ⌘F, @file, /template, [ / ], ?)",
         searchText: "shortcuts hotkeys keybindings keyboard 键盘 快捷键 一览 热键 ?",
         icon: <KeyboardRoundedIcon fontSize="small" />,
         shortcut: "?",
@@ -764,14 +837,167 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
 
   const groupMeta: Record<CommandGroupKey, string> = {
     sessions: isZh ? "会话跳转" : "Sessions",
+    content: isZh ? "跨会话内容命中" : "Message & Trace Matches",
     agent: isZh ? "Agent 与协同" : "Agent & Handoff",
     conversation: isZh ? "对话工具与模板" : "Conversation & Templates",
     workbench: isZh ? "工作台与视图" : "Stage & View",
   };
 
+  const contentCommandItems = useMemo<CommandItem[]>(() => {
+    const trimmedQuery = query.trim();
+    if (trimmedQuery.length < 2 || searchHits.length === 0) return [];
+
+    return searchHits.map((hit, idx) => {
+      const acc = HARNESS_ACCENTS[hit.harnessId as HarnessId] ?? HARNESS_ACCENTS.custom;
+      const dirName = hit.repoPath ? repoBaseName(hit.repoPath) : "";
+      const kindLabel = formatSearchMatchKindLabel(hit.matchKind, isZh);
+      const isErrorKind = hit.matchKind === "error";
+      const isSubagentKind = hit.matchKind === "subagent";
+      const segments = splitSearchSnippetHighlight(
+        hit.snippet,
+        hit.matchIndex,
+        hit.matchLength,
+        { fallbackQuery: trimmedQuery, isZh },
+      );
+
+      return {
+        id: `content:${hit.taskId}:${hit.subagentId ?? ""}:${hit.eventId ?? idx}:${hit.matchKind}`,
+        group: "content",
+        title: hit.taskTitle,
+        titleNode: (
+          <Stack direction="row" spacing={0.75} alignItems="center" sx={{ minWidth: 0 }}>
+            <Typography
+              component="span"
+              variant="body2"
+              fontWeight="inherit"
+              fontSize={13.5}
+              color="inherit"
+              noWrap
+              sx={{ minWidth: 0, flexShrink: 1 }}
+            >
+              {hit.taskTitle}
+            </Typography>
+            <Chip
+              size="small"
+              label={kindLabel}
+              sx={{
+                height: 18,
+                fontSize: 10,
+                fontWeight: 600,
+                borderRadius: "6px",
+                flexShrink: 0,
+                color: isErrorKind
+                  ? "error.main"
+                  : isSubagentKind
+                    ? "primary.main"
+                    : "text.secondary",
+                bgcolor: (t) =>
+                  isErrorKind
+                    ? t.palette.mode === "dark"
+                      ? "rgba(242, 139, 130, 0.16)"
+                      : "rgba(217, 48, 37, 0.09)"
+                    : isSubagentKind
+                      ? t.palette.mode === "dark"
+                        ? "rgba(138, 180, 248, 0.16)"
+                        : "rgba(26, 115, 232, 0.09)"
+                      : t.palette.mode === "dark"
+                        ? "rgba(255, 255, 255, 0.08)"
+                        : "rgba(15, 23, 42, 0.06)",
+                "& .MuiChip-label": { px: 0.65 },
+              }}
+            />
+          </Stack>
+        ),
+        subtitle: hit.snippet,
+        subtitleNode: (
+          <Typography
+            variant="caption"
+            color="text.secondary"
+            noWrap
+            sx={{ display: "block", fontSize: 11.5, lineHeight: 1.4, mt: 0.15 }}
+          >
+            {segments.map((seg, sIdx) =>
+              seg.matched ? (
+                <Box
+                  key={sIdx}
+                  component="mark"
+                  sx={{
+                    px: 0.35,
+                    py: 0.05,
+                    borderRadius: "4px",
+                    fontWeight: 700,
+                    color: (t) => (t.palette.mode === "dark" ? "#A8C7FA" : "#0B57D0"),
+                    bgcolor: (t) =>
+                      t.palette.mode === "dark"
+                        ? "rgba(138, 180, 248, 0.22)"
+                        : "rgba(26, 115, 232, 0.14)",
+                  }}
+                >
+                  {seg.text}
+                </Box>
+              ) : (
+                <span key={sIdx}>{seg.text}</span>
+              ),
+            )}
+          </Typography>
+        ),
+        searchText: `${hit.taskTitle} ${hit.snippet}`,
+        icon: (
+          <Avatar
+            sx={{
+              width: 24,
+              height: 24,
+              bgcolor: acc.bg,
+              color: acc.fg,
+              fontSize: 10,
+              fontWeight: 700,
+            }}
+          >
+            {acc.short}
+          </Avatar>
+        ),
+        badge:
+          hit.pinned || dirName ? (
+            <Stack direction="row" spacing={0.6} alignItems="center">
+              {hit.pinned && (
+                <PushPinRoundedIcon
+                  sx={{
+                    fontSize: 12.5,
+                    color: "primary.main",
+                    transform: "rotate(32deg)",
+                  }}
+                />
+              )}
+              {dirName && (
+                <Chip
+                  size="small"
+                  icon={<FolderOutlinedIcon sx={{ fontSize: "11.5px !important" }} />}
+                  label={dirName}
+                  variant="outlined"
+                  sx={{
+                    height: 19,
+                    fontSize: 10,
+                    maxWidth: 112,
+                    "& .MuiChip-label": { px: 0.6 },
+                  }}
+                />
+              )}
+            </Stack>
+          ) : undefined,
+        onExecute: () => {
+          if (onJumpToSearchHit) {
+            onJumpToSearchHit(hit, trimmedQuery);
+          } else {
+            onSelectTask(hit.taskId);
+          }
+        },
+      };
+    });
+  }, [query, searchHits, isZh, onJumpToSearchHit, onSelectTask]);
+
   // Group items preserving flat index mapping
   const groupedSections = useMemo(() => {
-    const order: CommandGroupKey[] = ["sessions", "agent", "conversation", "workbench"];
+    const order: CommandGroupKey[] = ["sessions", "content", "agent", "conversation", "workbench"];
     const sections: Array<{
       key: CommandGroupKey;
       label: string;
@@ -779,7 +1005,8 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
     }> = [];
     let cursor = 0;
     for (const gk of order) {
-      const groupItems = filteredItems.filter((i) => i.group === gk);
+      const groupItems =
+        gk === "content" ? contentCommandItems : filteredItems.filter((i) => i.group === gk);
       if (groupItems.length === 0) continue;
       sections.push({
         key: gk,
@@ -788,7 +1015,15 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       });
     }
     return sections;
-  }, [filteredItems, groupMeta.sessions, groupMeta.agent, groupMeta.conversation, groupMeta.workbench]);
+  }, [
+    filteredItems,
+    contentCommandItems,
+    groupMeta.sessions,
+    groupMeta.content,
+    groupMeta.agent,
+    groupMeta.conversation,
+    groupMeta.workbench,
+  ]);
 
   // Single source of truth for rendered order -> guarantees ArrowUp / ArrowDown / Enter always match visual flatIdx!
   const visualItems = useMemo(
@@ -886,8 +1121,8 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
           onChange={(e) => setQuery(e.target.value)}
           placeholder={
             isZh
-              ? "搜索会话、切换 Agent、导出 Markdown 或执行工作台动作…"
-              : "Jump to session, switch agent, export Markdown, or run action…"
+              ? "跨会话检索消息/思考/工具，或跳转会话与执行工作台动作…"
+              : "Search messages, traces & subagents across sessions, or run action…"
           }
           sx={{
             fontSize: 15,
@@ -898,6 +1133,9 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
             },
           }}
         />
+        {searchingContent && (
+          <CircularProgress size={14} thickness={5} sx={{ flexShrink: 0 }} />
+        )}
         {query && (
           <IconButton
             size="small"
@@ -925,14 +1163,31 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
       >
         {groupedSections.length === 0 ? (
           <Box sx={{ py: 6, px: 3, textAlign: "center" }}>
-            <Typography variant="body2" color="text.secondary" fontWeight={500}>
-              {isZh ? `未找到与「${query}」匹配的会话或动作` : `No sessions or commands matching "${query}"`}
-            </Typography>
-            <Typography variant="caption" color="text.disabled" sx={{ mt: 0.5, display: "block" }}>
-              {isZh
-                ? "试试输入仓库目录名、Agent 名称（如 Codex / Claude）或动作关键词"
-                : "Try searching by workspace folder, harness name, or command"}
-            </Typography>
+            {searchingContent ? (
+              <Stack spacing={1.25} alignItems="center">
+                <CircularProgress size={20} />
+                <Typography variant="body2" color="text.secondary" fontWeight={500}>
+                  {isZh ? "正在跨所有会话检索全文内容…" : "Searching across all session transcripts…"}
+                </Typography>
+              </Stack>
+            ) : (
+              <>
+                <Typography variant="body2" color="text.secondary" fontWeight={500}>
+                  {isZh
+                    ? `未找到与「${query}」匹配的会话、内容或动作`
+                    : `No sessions, messages, or commands matching "${query}"`}
+                </Typography>
+                <Typography
+                  variant="caption"
+                  color="text.disabled"
+                  sx={{ mt: 0.5, display: "block" }}
+                >
+                  {isZh
+                    ? "试试输入对话关键词、工具名、仓库目录名或动作指令"
+                    : "Try searching by message keyword, tool name, workspace folder, or command"}
+                </Typography>
+              </>
+            )}
           </Box>
         ) : (
           <Stack spacing={1}>
@@ -1001,16 +1256,30 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
                         </Box>
 
                         <Box sx={{ flex: 1, minWidth: 0 }}>
-                          <Typography
-                            variant="body2"
-                            fontWeight={selected ? 600 : 500}
-                            fontSize={13.5}
-                            noWrap
-                            color={selected ? "primary.main" : "text.primary"}
-                          >
-                            {item.title}
-                          </Typography>
-                          {item.subtitle && (
+                          {item.titleNode ? (
+                            <Box
+                              sx={{
+                                fontWeight: selected ? 600 : 500,
+                                color: selected ? "primary.main" : "text.primary",
+                                minWidth: 0,
+                              }}
+                            >
+                              {item.titleNode}
+                            </Box>
+                          ) : (
+                            <Typography
+                              variant="body2"
+                              fontWeight={selected ? 600 : 500}
+                              fontSize={13.5}
+                              noWrap
+                              color={selected ? "primary.main" : "text.primary"}
+                            >
+                              {item.title}
+                            </Typography>
+                          )}
+                          {item.subtitleNode ? (
+                            item.subtitleNode
+                          ) : item.subtitle ? (
                             <Typography
                               variant="caption"
                               color="text.secondary"
@@ -1019,7 +1288,7 @@ export const CommandPaletteDialog = memo(function CommandPaletteDialog({
                             >
                               {item.subtitle}
                             </Typography>
-                          )}
+                          ) : null}
                         </Box>
 
                         {item.badge && <Box sx={{ flexShrink: 0 }}>{item.badge}</Box>}

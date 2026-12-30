@@ -96,6 +96,11 @@ export const ShortcutsDialog = memo(function ShortcutsDialog({
           labelEn: "Open Global Command & Session Palette",
         },
         {
+          keys: [mod, "Shift", "F"],
+          labelZh: "跨会话全文检索（搜索所有历史对话、思考轨迹、工具与子 Agent）",
+          labelEn: "Global Cross-Session Search (messages, thoughts, tools & subagents)",
+        },
+        {
           keys: [mod, "F"],
           labelZh: "在当前对话内全文搜索（自动展开命中的折叠轨迹）",
           labelEn: "Search in Conversation (auto-expands matched traces)",

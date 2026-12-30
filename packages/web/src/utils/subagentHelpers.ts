@@ -191,6 +191,7 @@ const SUBAGENT_ACTIVITY_EXACT_EN: Record<string, string> = {
   已完成任务: "Task completed",
   已完成并向主会话回传结果: "Completed and reported results to main session",
   "子 Agent 执行遇到异常错误": "Subagent encountered an execution error",
+  "子 Agent 启动超时未响应": "Subagent timed out during startup",
   "子 Agent 超时未完成": "Subagent timed out before completion",
   已被主控会话终止: "Terminated by parent session",
   "正在启动子 Agent…": "Starting subagent…",

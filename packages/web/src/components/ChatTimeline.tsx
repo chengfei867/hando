@@ -32,6 +32,7 @@ import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import TerminalOutlinedIcon from "@mui/icons-material/TerminalOutlined";
 import GppMaybeOutlinedIcon from "@mui/icons-material/GppMaybeOutlined";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import ReplayRoundedIcon from "@mui/icons-material/ReplayRounded";
 import type {
   ChatAttachment,
   HarnessModelConfig,
@@ -39,12 +40,18 @@ import type {
   UnifiedEvent,
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
-import { localizeSystemNotice } from "../i18n.js";
+import { localizeDelegationPrefix, localizeSystemNotice } from "../i18n.js";
 import { ChatMarkdown } from "./ChatMarkdown.js";
 import {
   doesPlanStepsMatchQuery,
   doesTurnTraceMatchQuery,
+  matchesSearchQuery,
 } from "../utils/exportSessionMarkdown.js";
+import {
+  classifyNoticeRecovery,
+  findPrecedingUserPrompt,
+  getStandaloneTurnFailureText,
+} from "../utils/timelineRetryHelpers.js";
 import {
   groupTimelineEvents,
   type AssistantTurnGroup,
@@ -390,8 +397,11 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   searchHitInTrace = false,
   searchHitInPlan = false,
   traceMatchQuery = "",
+  standaloneFailureText = null,
+  precedingUserPrompt = null,
   getHarnessLabel,
   onCopy,
+  onRetryPrompt,
   isZh,
 }: {
   turn: AssistantTurnGroup;
@@ -401,8 +411,11 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   searchHitInTrace?: boolean;
   searchHitInPlan?: boolean;
   traceMatchQuery?: string;
+  standaloneFailureText?: string | null;
+  precedingUserPrompt?: string | null;
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
+  onRetryPrompt?: (promptText: string) => void;
   isZh: boolean;
 }) {
   const acc = HARNESS_ACCENTS[turn.harnessId] ?? HARNESS_ACCENTS.custom;
@@ -638,10 +651,10 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
                         autoExpand={Boolean(
                           searchHitInTrace &&
                             traceMatchQuery &&
-                            ((entry.inputSummary &&
-                              entry.inputSummary.toLowerCase().includes(traceMatchQuery)) ||
-                              (entry.outputSummary &&
-                                entry.outputSummary.toLowerCase().includes(traceMatchQuery))),
+                            matchesSearchQuery(
+                              `${entry.inputSummary ?? ""} ${entry.outputSummary ?? ""}`,
+                              traceMatchQuery,
+                            ),
                         )}
                       />
                     ),
@@ -685,9 +698,88 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
         {turn.replies.length > 0 && (
           <Stack spacing={1.25}>
             {turn.replies.map((reply) => (
-              <ChatMarkdown key={reply.id} content={reply.content} onCopy={onCopy} isZh={isZh} />
+              <ChatMarkdown
+                key={reply.id}
+                content={localizeDelegationPrefix(reply.content, isZh)}
+                onCopy={onCopy}
+                isZh={isZh}
+              />
             ))}
           </Stack>
+        )}
+
+        {/* Standalone recovery banner for imported turns ending in tool/step failure without a system_notice */}
+        {standaloneFailureText && (
+          <Alert
+            severity="error"
+            variant="outlined"
+            action={
+              <Stack
+                direction="row"
+                spacing={0.6}
+                alignItems="center"
+                sx={{ flexShrink: 0, ml: 0.5 }}
+              >
+                <Button
+                  size="small"
+                  color="inherit"
+                  startIcon={<ContentCopyRoundedIcon sx={{ fontSize: "13.5px !important" }} />}
+                  onClick={() => onCopy(standaloneFailureText)}
+                  sx={{
+                    height: 25,
+                    px: 1,
+                    borderRadius: "8px",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    whiteSpace: "nowrap",
+                    opacity: 0.88,
+                    "&:hover": { opacity: 1, bgcolor: "action.hover" },
+                  }}
+                >
+                  {isZh ? "复制报错" : "Copy Error"}
+                </Button>
+                {onRetryPrompt && precedingUserPrompt && !isTaskRunning && (
+                  <Button
+                    size="small"
+                    color="error"
+                    variant="outlined"
+                    startIcon={<ReplayRoundedIcon sx={{ fontSize: "14px !important" }} />}
+                    onClick={() => onRetryPrompt(precedingUserPrompt)}
+                    sx={{
+                      height: 25,
+                      px: 1.05,
+                      borderRadius: "8px",
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {isZh ? "重试本轮" : "Retry Turn"}
+                  </Button>
+                )}
+              </Stack>
+            }
+            sx={{
+              mt: 1,
+              borderRadius: "12px",
+              fontSize: 12.5,
+              alignItems: "center",
+              "& .MuiAlert-action": { pt: 0, alignItems: "center" },
+            }}
+          >
+            <Typography
+              variant="caption"
+              sx={{
+                fontSize: 12.5,
+                display: "-webkit-box",
+                WebkitLineClamp: 2,
+                WebkitBoxOrient: "vertical",
+                overflow: "hidden",
+              }}
+            >
+              {standaloneFailureText}
+            </Typography>
+          </Alert>
         )}
       </Box>
     </Stack>
@@ -697,22 +789,28 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
 const TimelineEventRow = memo(function TimelineEventRow({
   evt,
   isLatest,
+  isTaskRunning = false,
   selectedTaskId,
   searchHitInHandoff = false,
+  precedingUserPrompt = null,
   getHarnessLabel,
   onCopy,
   onSelectTask,
   onPreviewImage,
+  onRetryPrompt,
   isZh,
 }: {
   evt: UnifiedEvent;
   isLatest: boolean;
+  isTaskRunning?: boolean;
   selectedTaskId: string;
   searchHitInHandoff?: boolean;
+  precedingUserPrompt?: string | null;
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
   onSelectTask: (taskId: string) => void;
   onPreviewImage: (att: ChatAttachment) => void;
+  onRetryPrompt?: (promptText: string) => void;
   isZh: boolean;
 }) {
   const [handoffExpanded, setHandoffExpanded] = useState(searchHitInHandoff);
@@ -728,7 +826,8 @@ const TimelineEventRow = memo(function TimelineEventRow({
     : undefined;
 
   if (evt.type === "user_message") {
-    const trimmed = evt.content.trim();
+    const displayContent = localizeDelegationPrefix(evt.content, isZh);
+    const trimmed = displayContent.trim();
     const looksLikeHandoff =
       evt.isHandoffPayload ||
       trimmed.startsWith("# 跨 Agent 交接包") ||
@@ -860,7 +959,7 @@ const TimelineEventRow = memo(function TimelineEventRow({
                 fontSize: 14,
               }}
             >
-              {evt.content}
+              {displayContent}
             </Typography>
           )}
         </Paper>
@@ -1018,15 +1117,80 @@ const TimelineEventRow = memo(function TimelineEventRow({
   }
 
   if (evt.type === "system_notice" && evt.id !== "evt_welcome_1") {
+    const localizedMessage = localizeSystemNotice(evt.message, isZh);
+    const { isErrorBanner, isInterruptedBanner } = classifyNoticeRecovery(evt);
+    const canRetry = Boolean(
+      (isErrorBanner || isInterruptedBanner) &&
+        onRetryPrompt &&
+        precedingUserPrompt &&
+        !isTaskRunning,
+    );
+
     return (
       <Alert
         severity={
           evt.level === "error" ? "error" : evt.level === "warn" ? "warning" : "info"
         }
         variant="outlined"
-        sx={{ ...perfSx, borderRadius: "12px", fontSize: 13 }}
+        action={
+          isErrorBanner || canRetry ? (
+            <Stack
+              direction="row"
+              spacing={0.6}
+              alignItems="center"
+              sx={{ flexShrink: 0, ml: 0.5 }}
+            >
+              {isErrorBanner && (
+                <Button
+                  size="small"
+                  color="inherit"
+                  startIcon={<ContentCopyRoundedIcon sx={{ fontSize: "13.5px !important" }} />}
+                  onClick={() => onCopy(localizedMessage)}
+                  sx={{
+                    height: 25,
+                    px: 1,
+                    borderRadius: "8px",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    whiteSpace: "nowrap",
+                    opacity: 0.88,
+                    "&:hover": { opacity: 1, bgcolor: "action.hover" },
+                  }}
+                >
+                  {isZh ? "复制报错" : "Copy Error"}
+                </Button>
+              )}
+              {canRetry && (
+                <Button
+                  size="small"
+                  color={isErrorBanner ? "error" : "warning"}
+                  variant="outlined"
+                  startIcon={<ReplayRoundedIcon sx={{ fontSize: "14px !important" }} />}
+                  onClick={() => onRetryPrompt!(precedingUserPrompt!)}
+                  sx={{
+                    height: 25,
+                    px: 1.05,
+                    borderRadius: "8px",
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {isZh ? "重试本轮" : "Retry Turn"}
+                </Button>
+              )}
+            </Stack>
+          ) : undefined
+        }
+        sx={{
+          ...perfSx,
+          borderRadius: "12px",
+          fontSize: 13,
+          alignItems: "center",
+          "& .MuiAlert-action": { pt: 0, alignItems: "center" },
+        }}
       >
-        {localizeSystemNotice(evt.message, isZh)}
+        {localizedMessage}
       </Alert>
     );
   }
@@ -1038,7 +1202,7 @@ const EMPTY_MATCH_SET: ReadonlySet<number> = new Set<number>();
 
 interface ChatTimelineProps {
   items: TimelineRenderItem[];
-  isTaskRunning: boolean;
+  isTaskRunning?: boolean;
   selectedTaskId: string;
   harnessModels: HarnessModelConfig;
   matchedIdxSet?: ReadonlySet<number>;
@@ -1047,12 +1211,13 @@ interface ChatTimelineProps {
   getHarnessLabel: (id: string) => string;
   onCopy: (text: string) => void;
   onSelectTask: (taskId: string) => void;
+  onRetryPrompt?: (promptText: string) => void;
   isZh: boolean;
 }
 
 export const ChatTimeline = memo(function ChatTimeline({
   items,
-  isTaskRunning,
+  isTaskRunning = false,
   selectedTaskId,
   harnessModels,
   matchedIdxSet = EMPTY_MATCH_SET,
@@ -1061,6 +1226,7 @@ export const ChatTimeline = memo(function ChatTimeline({
   getHarnessLabel,
   onCopy,
   onSelectTask,
+  onRetryPrompt,
   isZh,
 }: ChatTimelineProps) {
   const [previewAttachment, setPreviewAttachment] = useState<ChatAttachment | null>(null);
@@ -1127,45 +1293,69 @@ export const ChatTimeline = memo(function ChatTimeline({
               }}
             >
               {item.kind === "assistant_turn" ? (
-                <AssistantTurnRow
-                  turn={item}
-                  isLatestTurn={isLatest}
-                  isTaskRunning={isLatest ? isTaskRunning : false}
-                  fallbackModel={harnessModels[item.harnessId]}
-                  searchHitInTrace={
-                    Boolean(normalizedQuery) &&
-                    (isActiveMatch || isPassiveMatch) &&
-                    doesTurnTraceMatchQuery(item, normalizedQuery)
-                  }
-                  searchHitInPlan={
-                    Boolean(normalizedQuery) &&
-                    (isActiveMatch || isPassiveMatch) &&
-                    doesPlanStepsMatchQuery(item.latestPlanSteps, normalizedQuery)
-                  }
-                  traceMatchQuery={
-                    normalizedQuery && (isActiveMatch || isPassiveMatch)
-                      ? normalizedQuery
-                      : ""
-                  }
-                  getHarnessLabel={getHarnessLabel}
-                  onCopy={onCopy}
-                  isZh={isZh}
-                />
+                (() => {
+                  const standaloneErr = getStandaloneTurnFailureText(
+                    items,
+                    idx,
+                    isTaskRunning,
+                    isZh,
+                  );
+                  return (
+                    <AssistantTurnRow
+                      turn={item}
+                      isLatestTurn={isLatest}
+                      isTaskRunning={isLatest ? isTaskRunning : false}
+                      fallbackModel={harnessModels[item.harnessId]}
+                      searchHitInTrace={
+                        Boolean(normalizedQuery) &&
+                        (isActiveMatch || isPassiveMatch) &&
+                        doesTurnTraceMatchQuery(item, normalizedQuery)
+                      }
+                      searchHitInPlan={
+                        Boolean(normalizedQuery) &&
+                        (isActiveMatch || isPassiveMatch) &&
+                        doesPlanStepsMatchQuery(item.latestPlanSteps, normalizedQuery)
+                      }
+                      traceMatchQuery={
+                        normalizedQuery && (isActiveMatch || isPassiveMatch)
+                          ? normalizedQuery
+                          : ""
+                      }
+                      standaloneFailureText={standaloneErr}
+                      precedingUserPrompt={
+                        standaloneErr && onRetryPrompt
+                          ? findPrecedingUserPrompt(items, idx)
+                          : null
+                      }
+                      getHarnessLabel={getHarnessLabel}
+                      onCopy={onCopy}
+                      onRetryPrompt={onRetryPrompt}
+                      isZh={isZh}
+                    />
+                  );
+                })()
               ) : (
                 <TimelineEventRow
                   evt={item.event}
                   isLatest={true}
+                  isTaskRunning={isTaskRunning}
                   selectedTaskId={selectedTaskId}
                   searchHitInHandoff={
                     Boolean(normalizedQuery) &&
                     (isActiveMatch || isPassiveMatch) &&
                     item.event.type === "user_message" &&
-                    item.event.content.toLowerCase().includes(normalizedQuery)
+                    matchesSearchQuery(item.event.content, normalizedQuery)
+                  }
+                  precedingUserPrompt={
+                    item.event.type === "system_notice" && onRetryPrompt
+                      ? findPrecedingUserPrompt(items, idx)
+                      : null
                   }
                   getHarnessLabel={getHarnessLabel}
                   onCopy={onCopy}
                   onSelectTask={onSelectTask}
                   onPreviewImage={setPreviewAttachment}
+                  onRetryPrompt={onRetryPrompt}
                   isZh={isZh}
                 />
               )}

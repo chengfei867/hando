@@ -48,6 +48,7 @@ import { SessionWatcher } from "./session-watcher.js";
 import { StateStore } from "./store.js";
 import { discoverTaskSubagents, getSubagentTimeline } from "./subagent-inspector.js";
 import { renderTaskArchiveMarkdown, type TaskArchivePayload } from "./task-exporter.js";
+import { searchTasks } from "./task-search.js";
 import { listWorkspaceFiles, readWorkspaceFile } from "./workspace-files.js";
 import { createTaskWorktree, removeTaskWorktree } from "./worktree-manager.js";
 
@@ -562,6 +563,19 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           harnessModels: store.getHarnessModels(),
           promptTemplates: store.getPromptTemplates(),
         });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/tasks/search") {
+        const q = url.searchParams.get("q") ?? "";
+        const rawLimit = url.searchParams.get("limit");
+        const parsedLimit =
+          rawLimit !== null && rawLimit.trim() !== "" ? Number(rawLimit) : undefined;
+        const result = searchTasks(store, {
+          query: q,
+          limit: parsedLimit,
+        });
+        sendJson(res, 200, result);
         return;
       }
 

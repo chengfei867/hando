@@ -87,7 +87,9 @@ import { ChatTimeline, groupTimelineEvents } from "./components/ChatTimeline.js"
 import type { GitSnapshotData } from "./components/DiffStagePane.js";
 import type { FileOpenRequest } from "./components/FileExplorerStagePane.js";
 import { QuotaPopover, getQuotaColor } from "./components/QuotaPopover.js";
+import { PanelErrorBoundary } from "./components/PanelErrorBoundary.js";
 import { WorkbenchOverviewCard } from "./components/WorkbenchOverviewCard.js";
+import type { CrossTaskSearchHit } from "./utils/crossTaskSearchHelpers.js";
 import { FileLinkContext } from "./utils/fileLinkContext.js";
 import {
   isEditableElement,
@@ -443,6 +445,12 @@ export function App() {
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandPaletteFocusSignal, setCommandPaletteFocusSignal] = useState(0);
+  const pendingSearchJumpRef = useRef<{
+    taskId: string;
+    query: string;
+    expandNotes?: boolean;
+  } | null>(null);
   const [promptTemplates, setPromptTemplates] = useState<PromptTemplate[]>(() =>
     mergeWithBuiltinTemplates(readFallbackCustomTemplates()),
   );
@@ -599,7 +607,8 @@ export function App() {
           e.type === "handoff_created" ||
           e.type === "approval_request" ||
           e.type === "tool_call" ||
-          e.type === "plan_steps",
+          e.type === "plan_steps" ||
+          (e.type === "system_notice" && e.id !== "evt_welcome_1"),
       ),
     [currentEvents],
   );
@@ -1095,6 +1104,19 @@ export function App() {
         return;
       }
 
+      // Global cross-session full-text search: Cmd+Shift+F / Ctrl+Shift+F
+      const isGlobalSearchKey =
+        key === "f" &&
+        e.shiftKey &&
+        ((e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey && !inXterm));
+
+      if (isGlobalSearchKey) {
+        e.preventDefault();
+        setCommandPaletteOpen(true);
+        setCommandPaletteFocusSignal((v) => v + 1);
+        return;
+      }
+
       if (key === "f" && !e.shiftKey) {
         if (inXterm) {
           return;
@@ -1517,6 +1539,22 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    const pendingJump = pendingSearchJumpRef.current;
+    if (selectedTask?.id && pendingJump && pendingJump.taskId === selectedTask.id) {
+      pendingSearchJumpRef.current = null;
+      if (pendingJump.expandNotes) {
+        setExpandedNotes(true);
+      }
+      shouldAutoScrollRef.current = false;
+      setShowScrollBottomBtn(false);
+      setChatSearchQuery(pendingJump.query);
+      setChatSearchOrdinal(0);
+      setChatSearchOpen(true);
+      setChatSearchFocusSignal((v) => v + 1);
+      setSearchStepTick((v) => v + 1);
+      return;
+    }
+
     setChatSearchOpen(false);
     setChatSearchQuery("");
     setChatSearchOrdinal(0);
@@ -1770,6 +1808,7 @@ export function App() {
   }
 
   const handleSelectTask = useCallback((id: string) => {
+    pendingSearchJumpRef.current = null;
     setOverviewOpen(false);
     setActiveArenaGroupId(null);
     setSelectedTaskId(id);
@@ -1781,6 +1820,57 @@ export function App() {
       return next;
     });
   }, []);
+
+  const handleJumpToSearchHit = useCallback(
+    (hit: CrossTaskSearchHit, rawQuery: string) => {
+      const cleanQuery = rawQuery.trim();
+      setOverviewOpen(false);
+      setActiveArenaGroupId(null);
+      setUnreadCompleted((prev) => {
+        if (!prev[hit.taskId]) return prev;
+        const next = { ...prev };
+        delete next[hit.taskId];
+        return next;
+      });
+
+      if (hit.matchKind === "subagent" && hit.subagentId) {
+        pendingSearchJumpRef.current = null;
+        setSelectedTaskId(hit.taskId);
+        setInspectorState({ taskId: hit.taskId, subagentId: hit.subagentId });
+        return;
+      }
+
+      setInspectorState(null);
+      const shouldExpandNotes =
+        hit.matchKind === "decision" || hit.matchKind === "dead_end";
+      if (shouldExpandNotes) {
+        setExpandedNotes(true);
+      }
+
+      if (selectedTaskIdRef.current === hit.taskId) {
+        pendingSearchJumpRef.current = null;
+        setSelectedTaskId(hit.taskId);
+        if (cleanQuery) {
+          shouldAutoScrollRef.current = false;
+          setChatSearchQuery(cleanQuery);
+          setChatSearchOrdinal(0);
+          setChatSearchOpen(true);
+          setChatSearchFocusSignal((v) => v + 1);
+          setSearchStepTick((v) => v + 1);
+        }
+      } else {
+        pendingSearchJumpRef.current = cleanQuery
+          ? {
+              taskId: hit.taskId,
+              query: cleanQuery,
+              expandNotes: shouldExpandNotes,
+            }
+          : null;
+        setSelectedTaskId(hit.taskId);
+      }
+    },
+    [],
+  );
 
   // Unified client state cleanup + explicit PTY shutdown for single & batch session deletions
   const purgeTasksFromClientState = useCallback(
@@ -2326,6 +2416,13 @@ export function App() {
       await dispatchPrompt(trimmed, attachments, deliveryMode);
     },
     [dispatchPrompt],
+  );
+
+  const handleRetryTurnPrompt = useCallback(
+    (promptText: string) => {
+      void handleComposerSubmit("run", promptText);
+    },
+    [handleComposerSubmit],
   );
 
   const handleRemoveNote = useCallback(
@@ -3196,7 +3293,13 @@ export function App() {
 
             <Box sx={{ flex: 1, minWidth: 4 }} />
 
-            <Tooltip title={isZh ? "全局命令与会话秒跳面板 (⌘K)" : "Command Palette (⌘K)"}>
+            <Tooltip
+              title={
+                isZh
+                  ? "全局命令与跨会话全文检索 (⌘K / ⌘⇧F)"
+                  : "Command Palette & Global Search (⌘K / ⌘⇧F)"
+              }
+            >
               <Button
                 size="small"
                 variant="outlined"
@@ -3597,46 +3700,54 @@ export function App() {
           {/* Main Serene Conversation Canvas OR Dual-Column Fork Compare Arena */}
           {stageSize !== "fullscreen" &&
             (activeArenaGroup ? (
-              <Suspense
-                fallback={
-                  <Paper
-                    elevation={0}
-                    sx={{
-                      flex: 1,
-                      borderRadius: "18px",
-                      border: "1px solid",
-                      borderColor: "divider",
-                      display: "grid",
-                      placeItems: "center",
-                    }}
-                  >
-                    <CircularProgress size={24} />
-                  </Paper>
-                }
+              <PanelErrorBoundary
+                panelNameZh="分叉对比竞技场"
+                panelNameEn="Fork Compare Arena"
+                isZh={isZh}
+                resetKey={activeArenaGroup.id}
+                onClose={handleExitArena}
               >
-                <LazyForkArenaView
-                  group={activeArenaGroup}
-                  forkGroups={forkGroups}
-                  tasks={tasks}
-                  eventsByTask={eventsByTask}
-                  runningTaskIds={runningTaskIds}
-                  harnessModels={harnessModels}
-                  inspectedDiffSide={
-                    stageOpen && stageTab === "diff" ? arenaStageSide : null
+                <Suspense
+                  fallback={
+                    <Paper
+                      elevation={0}
+                      sx={{
+                        flex: 1,
+                        borderRadius: "18px",
+                        border: "1px solid",
+                        borderColor: "divider",
+                        display: "grid",
+                        placeItems: "center",
+                      }}
+                    >
+                      <CircularProgress size={24} />
+                    </Paper>
                   }
-                  getHarnessLabel={getHarnessLabel}
-                  onSwitchGroup={handleOpenForkGroup}
-                  onSelectTask={handleSelectTask}
-                  onStopTask={(id) => void handleStopTaskById(id)}
-                  onInspectBranchDiff={handleInspectArenaBranchDiff}
-                  onPickWinner={handlePickArenaWinner}
-                  onBroadcastPrompt={handleArenaBroadcastPrompt}
-                  onOpenNewFork={() => setForkOpen(true)}
-                  onExitArena={handleExitArena}
-                  onCopy={(text) => void copyText(text)}
-                  isZh={isZh}
-                />
-              </Suspense>
+                >
+                  <LazyForkArenaView
+                    group={activeArenaGroup}
+                    forkGroups={forkGroups}
+                    tasks={tasks}
+                    eventsByTask={eventsByTask}
+                    runningTaskIds={runningTaskIds}
+                    harnessModels={harnessModels}
+                    inspectedDiffSide={
+                      stageOpen && stageTab === "diff" ? arenaStageSide : null
+                    }
+                    getHarnessLabel={getHarnessLabel}
+                    onSwitchGroup={handleOpenForkGroup}
+                    onSelectTask={handleSelectTask}
+                    onStopTask={(id) => void handleStopTaskById(id)}
+                    onInspectBranchDiff={handleInspectArenaBranchDiff}
+                    onPickWinner={handlePickArenaWinner}
+                    onBroadcastPrompt={handleArenaBroadcastPrompt}
+                    onOpenNewFork={() => setForkOpen(true)}
+                    onExitArena={handleExitArena}
+                    onCopy={(text) => void copyText(text)}
+                    isZh={isZh}
+                  />
+                </Suspense>
+              </PanelErrorBoundary>
             ) : overviewOpen || !selectedTask ? (
               <Paper
                 elevation={0}
@@ -4128,6 +4239,7 @@ export function App() {
                       getHarnessLabel={getHarnessLabel}
                       onCopy={copyText}
                       onSelectTask={handleSelectTask}
+                      onRetryPrompt={handleRetryTurnPrompt}
                       isZh={isZh}
                     />
                   )}
@@ -4479,6 +4591,12 @@ export function App() {
                 )}
 
                 <Box sx={{ flex: 1, minHeight: 0, p: 1.75, display: "flex", flexDirection: "column" }}>
+                  <PanelErrorBoundary
+                    panelNameZh="右侧舞台面板"
+                    panelNameEn="Stage Panel"
+                    isZh={isZh}
+                    resetKey={`${stageTab}::${stageTask?.id ?? ""}`}
+                  >
                   {stageTab === "browser" && (
                     <Suspense
                       fallback={
@@ -4654,6 +4772,7 @@ export function App() {
                       </Suspense>
                     </Box>
                   )}
+                  </PanelErrorBoundary>
                 </Box>
               </Paper>
             )}
@@ -4945,37 +5064,48 @@ export function App() {
               onOpenGuide={() => setGuideOpen(true)}
               onOpenShortcuts={() => setShortcutsOpen(true)}
               onOpenOverview={handleOpenOverview}
+              focusSignal={commandPaletteFocusSignal}
+              onJumpToSearchHit={handleJumpToSearchHit}
             />
           </Suspense>
         )}
 
         {inspectorState && (
-          <Suspense fallback={null}>
-            <LazySubagentInspectorDrawer
-              open={Boolean(inspectorState)}
-              taskId={inspectorState.taskId}
-              parentTaskTitle={
-                tasks.find((t) => t.id === inspectorState.taskId)?.title
-              }
-              subagentId={inspectorState.subagentId}
-              subagents={subagentsByTask[inspectorState.taskId] ?? EMPTY_SUBAGENTS}
-              harnessModels={harnessModels}
-              wsConnected={wsConnected}
-              sendWs={sendWs}
-              getCachedSubagentSync={getCachedSubagentSync}
-              subscribeSubagentSync={subscribeSubagentSync}
-              onSelectSubagent={(nextSubId) =>
-                setInspectorState((prev) =>
-                  prev ? { ...prev, subagentId: nextSubId } : null,
-                )
-              }
-              onSelectTask={handleSelectTask}
-              onClose={() => setInspectorState(null)}
-              onCopy={(text) => void copyText(text)}
-              getHarnessLabel={getHarnessLabel}
-              isZh={isZh}
-            />
-          </Suspense>
+          <PanelErrorBoundary
+            variant="drawer"
+            panelNameZh="子 Agent 透视抽屉"
+            panelNameEn="Subagent Inspector"
+            isZh={isZh}
+            resetKey={`${inspectorState.taskId}::${inspectorState.subagentId}`}
+            onClose={() => setInspectorState(null)}
+          >
+            <Suspense fallback={null}>
+              <LazySubagentInspectorDrawer
+                open={Boolean(inspectorState)}
+                taskId={inspectorState.taskId}
+                parentTaskTitle={
+                  tasks.find((t) => t.id === inspectorState.taskId)?.title
+                }
+                subagentId={inspectorState.subagentId}
+                subagents={subagentsByTask[inspectorState.taskId] ?? EMPTY_SUBAGENTS}
+                harnessModels={harnessModels}
+                wsConnected={wsConnected}
+                sendWs={sendWs}
+                getCachedSubagentSync={getCachedSubagentSync}
+                subscribeSubagentSync={subscribeSubagentSync}
+                onSelectSubagent={(nextSubId) =>
+                  setInspectorState((prev) =>
+                    prev ? { ...prev, subagentId: nextSubId } : null,
+                  )
+                }
+                onSelectTask={handleSelectTask}
+                onClose={() => setInspectorState(null)}
+                onCopy={(text) => void copyText(text)}
+                getHarnessLabel={getHarnessLabel}
+                isZh={isZh}
+              />
+            </Suspense>
+          </PanelErrorBoundary>
         )}
 
         <Snackbar

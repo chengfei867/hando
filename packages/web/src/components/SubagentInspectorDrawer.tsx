@@ -35,7 +35,7 @@ import type {
   WsClientMessage,
 } from "@hando/protocol";
 import { HARNESS_ACCENTS } from "../theme.js";
-import { localizeSystemNotice } from "../i18n.js";
+import { localizeDelegationPrefix, localizeSystemNotice } from "../i18n.js";
 import { ChatTimeline, groupTimelineEvents } from "./ChatTimeline.js";
 import { buildSubagentReportMarkdown } from "../utils/exportSessionMarkdown.js";
 import { isEditableElement, isImeComposing } from "../utils/keyboardHelpers.js";
@@ -357,6 +357,10 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
     const localizedBase = isZh
       ? events
       : events.map((evt) => {
+          if (evt.type === "user_message") {
+            const nextContent = localizeDelegationPrefix(evt.content, false);
+            return nextContent === evt.content ? evt : { ...evt, content: nextContent };
+          }
           if (evt.type === "system_notice") {
             const msg = localizeSubagentActivityText(
               localizeSystemNotice(evt.message, false),
@@ -364,16 +368,21 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
             );
             return msg === evt.message ? evt : { ...evt, message: msg };
           }
-          if (
-            evt.type === "assistant_message" &&
-            (evt.id.startsWith("evt_sub_reply_") || evt.id.startsWith("evt_sub_running_"))
-          ) {
+          if (evt.type === "assistant_message") {
+            const isSyntheticSubEvt =
+              evt.id.startsWith("evt_sub_reply_") || evt.id.startsWith("evt_sub_running_");
             const nextContent = evt.content
-              ? localizeSubagentActivityText(evt.content, false)
+              ? localizeDelegationPrefix(
+                  isSyntheticSubEvt
+                    ? localizeSubagentActivityText(evt.content, false)
+                    : evt.content,
+                  false,
+                )
               : evt.content;
-            const nextThinking = evt.thinking
-              ? localizeSubagentActivityText(evt.thinking, false)
-              : evt.thinking;
+            const nextThinking =
+              isSyntheticSubEvt && evt.thinking
+                ? localizeSubagentActivityText(evt.thinking, false)
+                : evt.thinking;
             if (nextContent === evt.content && nextThinking === evt.thinking) {
               return evt;
             }
@@ -382,7 +391,10 @@ export const SubagentInspectorDrawer = memo(function SubagentInspectorDrawer({
           return evt;
         });
 
-    const promptText = effectiveSubagent?.prompt?.trim();
+    const rawPromptText = effectiveSubagent?.prompt?.trim();
+    const promptText = rawPromptText
+      ? localizeDelegationPrefix(rawPromptText, isZh)
+      : undefined;
     if (!promptText) return localizedBase;
     const alreadyHasUserMsg = localizedBase.some((e) => e.type === "user_message");
     if (alreadyHasUserMsg) return localizedBase;
