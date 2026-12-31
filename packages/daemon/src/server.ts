@@ -75,6 +75,8 @@ export interface DaemonOptions {
   maxJsonBodyBytes?: number;
   runnerOptions?: HarnessRunnerOptions;
   ptyKillGraceMs?: number;
+  allowLocalTakeover?: boolean;
+  onTakeoverShutdown?: () => void;
 }
 
 const STATIC_MIME_TYPES: Record<string, string> = {
@@ -496,6 +498,31 @@ export function createDaemonServer(options: DaemonOptions = {}): DaemonHandle {
           workspaceRoot,
           mcpConfigPath,
           activeSessionWatchers: sessionWatcher.getActiveWatchCount(),
+        });
+        return;
+      }
+
+      if (
+        options.allowLocalTakeover &&
+        req.method === "POST" &&
+        pathname === "/api/shutdown"
+      ) {
+        const remote = req.socket.remoteAddress ?? "";
+        const isLoopback =
+          remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+        if (
+          !isLoopback ||
+          req.headers.origin !== undefined ||
+          req.headers["x-hando-takeover"] !== "1"
+        ) {
+          sendJson(res, 403, { error: "Forbidden" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, shuttingDown: true });
+        setImmediate(() => {
+          void shutdown().finally(() => {
+            options.onTakeoverShutdown?.();
+          });
         });
         return;
       }

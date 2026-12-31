@@ -1,6 +1,9 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
+const daemonHost = process.env.HANDO_HOST || "127.0.0.1";
+const daemonPort = Number(process.env.HANDO_PORT || "4310");
+
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -84,11 +87,11 @@ export default defineConfig({
     port: 4311,
     proxy: {
       "/api": {
-        target: "http://127.0.0.1:4310",
+        target: `http://${daemonHost}:${daemonPort}`,
         changeOrigin: true,
       },
       "/ws": {
-        target: "ws://127.0.0.1:4310",
+        target: `ws://${daemonHost}:${daemonPort}`,
         ws: true,
       },
     },
